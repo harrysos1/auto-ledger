@@ -1316,8 +1316,29 @@ function registerServiceWorker() {
   }
 }
 
+function applyHashSetup() {
+  const hash = window.location.hash;
+  if (!hash || hash.length < 2) return { imported: false };
+
+  const params = new URLSearchParams(hash.slice(1));
+  const gas = params.get('gas');
+  const token = params.get('token');
+
+  if (gas && gas.trim().startsWith('https://script.google.com/macros/s/')) {
+    saveStoredConfig(
+      token
+        ? { gasUrl: gas.trim(), apiToken: token.trim(), mode: 'live' }
+        : { gasUrl: gas.trim() }
+    );
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    return { imported: true, hasToken: Boolean(token) };
+  }
+  return { imported: false };
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   registerServiceWorker();
+  const hashSetup = applyHashSetup();
   await initPinGate();
 
   document.querySelectorAll('[data-view]').forEach((btn) => {
@@ -1361,4 +1382,13 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   await loadInitialData();
+
+  if (hashSetup.imported && !hashSetup.hasToken) {
+    setView('settings');
+    const tokenInput = document.getElementById('cfg-api-token');
+    if (tokenInput) tokenInput.focus();
+    showToast('已自動填入 Apps Script 網址，請輸入你的 API Token 並測試連線');
+  } else if (hashSetup.imported && hashSetup.hasToken) {
+    showToast('已一鍵完成連線設定！');
+  }
 });
