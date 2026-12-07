@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <title>Auto Ledger 單元測試</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+      background: #06080E;
+      color: #F8FAFC;
+      padding: 32px;
+      max-width: 820px;
+      margin: 0 auto;
+    }
+    .summary {
+      padding: 16px 20px;
+      border-radius: 14px;
+      margin-bottom: 20px;
+      font-weight: 700;
+      font-size: 16px;
+    }
+    .summary.pass { background: rgba(16, 185, 129, 0.16); border: 1px solid rgba(16, 185, 129, 0.4); color: #6EE7B7; }
+    .summary.fail { background: rgba(244, 63, 94, 0.16); border: 1px solid rgba(244, 63, 94, 0.4); color: #FDA4AF; }
+    .row {
+      padding: 10px 14px;
+      border-radius: 10px;
+      margin-bottom: 8px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 13.5px;
+    }
+    .ok { color: #34D399; font-weight: 700; margin-right: 8px; }
+    .err { color: #FB7185; font-weight: 700; margin-right: 8px; }
+  </style>
+</head>
+<body>
+  <h1 style="margin-top:0;">Auto Ledger 核心邏輯自動化單元測試</h1>
+  <div id="summary" class="summary">執行中...</div>
+  <div id="results"></div>
+
+  <script type="module">
+    import { runAllTests } from './parser-core.test.js';
+
+    const results = runAllTests();
+    const passed = results.filter((r) => r.passed).length;
+    const failed = results.length - passed;
+
+    const sumEl = document.getElementById('summary');
+    sumEl.className = `summary ${failed === 0 ? 'pass' : 'fail'}`;
+    sumEl.textContent = `測試完成：${passed} / ${results.length} 通過，${failed} 失敗`;
+
+    const resEl = document.getElementById('results');
+    resEl.innerHTML = results
+      .map(
+        (r) => `
+      <div class="row">
+        <span class="${r.passed ? 'ok' : 'err'}">${r.passed ? 'PASS' : 'FAIL'}</span>
+        <span>${r.name}</span>
+        ${r.error ? `<div style="color:#FDA4AF;margin-top:6px;font-family:monospace;">${r.error}</div>` : ''}
+      </div>
+    `
+      )
+      .join('');
+
+    window.__TEST_SUMMARY__ = { total: results.length, passed, failed };
+  </script>
+</body>
+</html>

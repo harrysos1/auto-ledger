@@ -1,0 +1,26 @@
+{
+  "name": "Auto Ledger 自動記帳",
+  "short_name": "Auto Ledger",
+  "description": "專為香港 iPhone 八達通、Apple Pay 及 HSBC / PayMe 打造的自動化記帳儀表板",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#06080E",
+  "background_color": "#06080E",
+  "lang": "zh-HK",
+  "icons": [
+    {
+      "src": "./assets/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./assets/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,125 @@
+function csvEscape(val) {
+  const s = val === null || val === undefined ? '' : String(val);
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+const CSV_HEADERS = [
+  '日期',
+  '時間',
+  '類型',
+  '商戶',
+  '分類',
+  '個人實付(HKD)',
+  '帳單總額(HKD)',
+  '已收AA款項(HKD)',
+  '原幣金額',
+  '幣別',
+  '匯率',
+  '付款方式',
+  '來源',
+  '狀態',
+  '備註'
+];
+
+function mapTxToRow(t) {
+  const typeLabel =
+    t.type === 'income' ? '收入' : t.type === 'transfer' ? '內部轉帳' : t.type === 'refund' ? '退款' : '支出';
+  return [
+    t.date || '',
+    t.timestamp ? t.timestamp.slice(11, 16) : '',
+    typeLabel,
+    t.merchant || '',
+    t.category || '',
+    t.my_share_hkd ?? t.amount_hkd ?? 0,
+    t.amount_hkd ?? 0,
+    t.recovered_hkd ?? 0,
+    t.amount_orig ?? t.amount_hkd ?? 0,
+    t.currency || 'HKD',
+    t.fx_rate || 1,
+    t.payment_method || '',
+    t.source || '',
+    t.status || '',
+    t.note || ''
+  ];
+}
+
+/**
+ * Build RFC-4180 CSV with UTF-8 BOM so Excel renders Traditional Chinese cleanly.
+ */
+export function buildCsvContent(transactions = []) {
+  const lines = [CSV_HEADERS.map(csvEscape).join(',')];
+  for (const t of transactions) {
+    lines.push(mapTxToRow(t).map(csvEscape).join(','));
+  }
+  return '\uFEFF' + lines.join('\r\n');
+}
+
+function triggerDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function exportCsv(transactions, filename = 'auto-ledger.csv') {
+  const content = buildCsvContent(transactions);
+  const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
+  triggerDownload(blob, filename);
+}
+
+export function exportJson(payload, filename = 'auto-ledger-backup.json') {
+  const jsonStr = JSON.stringify(payload, null, 2);
+  const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8;' });
+  triggerDownload(blob, filename);
+}
+
+export function exportExcel(transactions, stats, filename = 'auto-ledger.xlsx') {
+  const XLSX = typeof window !== 'undefined' ? window.XLSX : null;
+  if (!XLSX) {
+    throw new Error('Excel 匯出套件 (SheetJS) 尚未載入，請改用 CSV 匯出或檢查網絡連線。');
+  }
+
+  const wb = XLSX.utils.book_new();
+
+  // Sheet 1: Transactions
+  const txSheetData = [CSV_HEADERS, ...transactions.map(mapTxToRow)];
+  const wsTx = XLSX.utils.aoa_to_sheet(txSheetData);
+  XLSX.utils.book_append_sheet(wb, wsTx, '帳目明細');
+
+  // Sheet 2: Monthly Summary
+  const summaryRows = [
+    ['項目', '數值'],
+    ['統計月份', stats.yearMonth || '全部篩選區間'],
+    ['總淨支出 (HKD)', stats.totalExpense],
+    ['總收入 (HKD)', stats.totalIncome],
+    ['淨結餘 (HKD)', stats.netSavings],
+    ['儲蓄率 (%)', `${stats.savingsRate}%`],
+    ['已扣減 AA 代付 (HKD)', stats.totalRecovered],
+    ['內部轉帳總額 (HKD)', stats.transferTotal]
+  ];
+  const wsSummary = XLSX.utils.aoa_to_sheet(summaryRows);
+  XLSX.utils.book_append_sheet(wb, wsSummary, '月度摘要');
+
+  // Sheet 3: Category Breakdown
+  const catRows = [
+    ['分類', '個人淨支出 (HKD)', '佔比 (%)', '月度預算 (HKD)', '預算使用率 (%)'],
+    ...(stats.categoryBreakdown || []).map((c) => [
+      c.category,
+      c.amount,
+      `${c.pctOfExpense}%`,
+      c.limit || '未設定',
+      c.limit ? `${c.budgetPct}%` : '-'
+    ])
+  ];
+  const wsCat = XLSX.utils.aoa_to_sheet(catRows);
+  XLSX.utils.book_append_sheet(wb, wsCat, '分類統計');
+
+  XLSX.writeFile(wb, filename);
+}

@@ -1,0 +1,65 @@
+# Auto Ledger 安裝與自動化設定指南
+
+只需約 **5 分鐘** 完成以下 3 個步驟，即可實現 **iPhone 八達通 + Apple Pay + HSBC Email/SMS 全自動記帳**。
+
+---
+
+## 第一步：建立 Google Sheets 與 Apps Script 後端（零月費）
+
+1. 開啟 [Google Sheets](https://sheets.new) 建立一個新試算表，命名為 `Auto Ledger`。
+2. 選單列按 **擴充功能 (Extensions) → Apps Script**。
+3. 刪除預設程式碼，將本專案 [gas/Code.gs](../gas/Code.gs) 的全部內容貼上並按 **儲存 (⌘S)**。
+4. 於上方函式下拉選單選擇 `setupSpreadsheet`，按 **執行 (Run)**（首次會要求授權存取你的 Google Sheets 與 Gmail，按進階 → 前往專案 → 允許）。
+   - 執行後，試算表會自動建立 `Transactions`、`MerchantRules`、`Budgets`、`Recurring`、`Settings` 5 個工作表，並預置 40+ 香港常見商戶規則。
+5. 設定安全金鑰：
+   - 左側選單按 **專案設定 (Project Settings)** → 捲到底部 **指令碼屬性 (Script Properties)** → 新增：
+     - `API_TOKEN`：自訂一組密碼（例如 `al_2026_mysecret`）
+     - `GEMINI_API_KEY`：（選填，建議填入）前往 [Google AI Studio](https://aistudio.google.com/apikey) 免費取得，用於新商戶 AI 分類與月度消費洞察。
+6. 部署 Web App：
+   - 右上角按 **部署 (Deploy) → 新增部署作業 (New deployment)**。
+   - 類型選 **網頁應用程式 (Web app)**。
+   - **執行身分**：`我 (Me)`；**誰可以存取**：`所有人 (Anyone)`（實際請求會透過你的 `API_TOKEN` 嚴格驗證）。
+   - 按部署後，複製 **網頁應用程式網址 (Web app URL)**（結尾為 `/exec`）。
+7. 啟用背景自動排程：
+   - 回到編輯器，上方函式選單選擇 `installTriggers` 並按 **執行 (Run)**。
+   - 系統會自動建立每 10 分鐘掃描 HSBC/PayMe Gmail，以及每日 08:00 檢查固定支出的排程。
+
+---
+
+## 第二步：設定 iPhone 捷徑 (Shortcuts) 全自動記帳
+
+### 自動化 A：Apple Pay & 八達通拍卡即記
+1. 打開 iPhone 內建 **「捷徑 (Shortcuts)」App** → 底部切到 **「自動化 (Automation)」** → 右上角 **「+」**。
+2. 搜尋並選擇 **「交易 (Transaction)」**。
+3. **卡片 (Cards)**：全選你常用的 Apple Pay 信用卡及 Apple Wallet 八達通。
+4. 選擇 **「立即執行 (Run Immediately)」**（關閉「執行前詢問」），按下一步 → **「新增空白自動化操作」**。
+5. 加入動作 **「辭典 (Dictionary)」**，填入以下欄位：
+   - `token` (文字)：你的 `API_TOKEN`
+   - `action` (文字)：`ingest`
+   - `merchant` (文字)：點選捷徑輸入變數 **「交易」→「商戶 (Merchant)」**
+   - `amount` (文字)：點選捷徑輸入變數 **「交易」→「金額 (Amount)」**
+   - `card` (文字)：點選捷徑輸入變數 **「交易」→「卡片或證件 (Card or Pass)」**
+6. 加入動作 **「取得 URL 內容 (Get Contents of URL)」**：
+   - URL：貼上第一步複製的 Apps Script Web App URL
+   - 展開「顯示更多」→ 方法 (Method) 選 **POST**
+   - 要求內文 (Request Body) 選 **JSON** → 整個欄位設為上一步的 **「辭典 (Dictionary)」**（或改用 File/Text 傳送 JSON 字串）。
+
+> 完成！下次用 iPhone 八達通搭港鐵或 Apple Pay 買咖啡，無須開任何 App 就會自動入帳。
+
+### 自動化 B：HSBC 銀行 SMS 即時解析（選填）
+1. **捷徑 → 自動化 → + →「訊息 (Message)」**。
+2. **寄件人 (Sender)** 填 `HSBC`（或 **訊息包含** `HKD`），設為 **「立即執行」**。
+3. 加入動作 **「取得 URL 內容 (Get Contents of URL)」** → **POST** → JSON 傳送：
+   - `token`：你的 `API_TOKEN`
+   - `action`：`ingest`
+   - `source`：`sms`
+   - `raw_text`：捷徑輸入變數 **「捷徑輸入 (Shortcut Input)」**
+
+---
+
+## 第三步：連接 Dashboard 與加入 iPhone 主畫面
+
+1. 打開你的 Dashboard（GitHub Pages HTTPS 網址或本機預覽）。
+2. 前往 **「匯出與設定」** → 貼上 Apps Script **Web App URL** 與 **API Token** → 按 **「儲存並測試 Live 連線」**。
+3. （選填）設定 4–6 位數 **App 解鎖 PIN 碼**。
+4. 在 iPhone Safari 打開 Dashboard 網址 → 點擊底部 **分享按鈕** → **「加入主畫面 (Add to Home Screen)」**，即成為獨立深色金融風 App！
