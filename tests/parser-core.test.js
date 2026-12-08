@@ -245,6 +245,160 @@ test('buildCsvContent includes UTF-8 BOM and escapes commas/quotes', () => {
   assertTrue(csv.includes('"Cafe, ""Central"""'), 'Must escape commas and quotes');
 });
 
+// 17. PayMe P2P incoming ("Alex Chan paid you" + "+ HKD 85.00" + note)
+test('parseHsbcOrPaymeText parses PayMe incoming as income with needs_review & note', () => {
+  const body = `Transaction\nAlex Chan\npaid you.\n+ HKD 85.00\nDinner split\n14:20 03/12/2026\nIf you have any questions, please contact our Customer Service team.`;
+  const res = parseHsbcOrPaymeText(body, 'Alex Chan paid you', 'PayMe by HSBC <no-reply-payme@notification.hsbc.com.hk>');
+  assertTrue(res !== null);
+  assertEqual(res.source, 'payme');
+  assertEqual(res.type, 'income');
+  assertEqual(res.merchant, 'PayMe 收款 - Alex Chan');
+  assertEqual(res.amount_orig, 85);
+  assertEqual(res.category_hint, '收入');
+  assertEqual(res.status_hint, 'needs_review');
+  assertEqual(res.note, 'Dinner split');
+});
+
+// 18. PayMe P2P outgoing ("You paid Emily Wong" + "- HKD 66.00" + "Lunch")
+test('parseHsbcOrPaymeText parses PayMe P2P outgoing with note', () => {
+  const body = `Transaction\nYou paid\nEmily Wong\n- HKD 66.00\nLunch\n13:52 30/11/2026`;
+  const res = parseHsbcOrPaymeText(body, 'You paid Emily Wong', 'PayMe by HSBC <no-reply-payme@notification.hsbc.com.hk>');
+  assertTrue(res !== null);
+  assertEqual(res.type, 'expense');
+  assertEqual(res.merchant, 'Emily Wong');
+  assertEqual(res.amount_orig, 66);
+  assertEqual(res.note, 'Lunch');
+});
+
+// 19. PayMe business payment with FX & transaction fee
+test('parseHsbcOrPaymeText parses PayMe business FX payment and preserves HKD billed total', () => {
+  const body = `Transaction\nYou paid the business\nSuica Charge\nvia PayMe\n- HKD 372.28\n(- JPY 7516)\nTransaction ID\nU195003442026\nTransaction fee\nHKD 3.69\nPayment status\nAPPROVED`;
+  const res = parseHsbcOrPaymeText(body, "You've paid the business Suica Charge", 'PayMe by HSBC <no-reply-payme@notification.hsbc.com.hk>');
+  assertTrue(res !== null);
+  assertEqual(res.type, 'expense');
+  assertEqual(res.merchant, 'Suica Charge');
+  assertEqual(res.amount_orig, 372.28);
+  assertEqual(res.currency, 'HKD');
+  assertTrue(res.note.includes('JPY 7516'));
+  assertTrue(res.note.includes('HK$3.69'));
+});
+
+// 20. PayMe withdrawal to bank -> transfer
+test('parseHsbcOrPaymeText parses PayMe bank withdrawal as internal transfer', () => {
+  const body = `Transaction\nHi User,\nYou've successfully transferred HKD 5000.0 from your PayMe wallet to your bank account.`;
+  const res = parseHsbcOrPaymeText(body, 'Your bank transfer was successful', 'PayMe by HSBC <no-reply-payme@notification.hsbc.com.hk>');
+  assertTrue(res !== null);
+  assertEqual(res.type, 'transfer');
+  assertEqual(res.amount_orig, 5000);
+  assertEqual(res.category_hint, '內部轉帳');
+});
+
+// 21. PayMe zero-amount top-up email skipped (HSBC card alert records PAYME FROM HSBC)
+test('parseHsbcOrPaymeText skips PayMe wallet top-up notice without amount', () => {
+  const body = `Transaction\nHi User,\nYou've successfully topped up your PayMe account from your credit card!`;
+  const res = parseHsbcOrPaymeText(body, 'You topped up your PayMe wallet', 'PayMe by HSBC <no-reply-payme@notification.hsbc.com.hk>');
+  assertEqual(res, null);
+});
+
+// 22. PayMe marketing/rebate promo email rejected
+test('parseHsbcOrPaymeText rejects PayMe promotional emails with HKD amounts', () => {
+  const body = `Offer 1: Get a 3% rebate.\nOffer 2: Enjoy 50% off, up to HKD 2, on a single transaction of HKD 3 or above.\nShould you prefer not to receive promotional emails from PayMe, click unsubscribe.`;
+  const res = parseHsbcOrPaymeText(body, 'Get a 3% rebate plus HKD 2 off on the MTR at weekends!', 'PayMe by HSBC <no-reply@mail.payme.hsbc.com.hk>');
+  assertEqual(res, null);
+});
+
+// 23. PayMe failed transaction rejected
+test('parseHsbcOrPaymeText rejects PayMe failed payment limit notice', () => {
+  const body = `Unable to pay Suica Charge as you've reached your top up limit\nHKD 989.82\nPlease wait until the next month.`;
+  const res = parseHsbcOrPaymeText(body, "Unable to pay Suica Charge as you've reached your top up limit", 'PayMe by HSBC <no-reply@secure-app.payme.hsbc.com.hk>');
+  assertEqual(res, null);
+});
+
+// 24. HSBC CNP multiline table format + footer boilerplate
+test('parseHsbcOrPaymeText extracts merchant from HSBC CNP multiline table and ignores footer', () => {
+  const body = `HSBC Credit Card Transaction Notification\nDear Customer\nWe have recorded the following card-not-present* transaction:\nCredit card number\nEnding with 0905\nMerchant\nfp Food Panda\nDate\n5 Dec\nAmount\nHKD147.50\n* Card-not-present transactions refer to credit card payments.\nFor questions about this transaction, chat with us instantly in the HSBC HK App at any time.`;
+  const res = parseHsbcOrPaymeText(body, 'HSBC Credit Card Transaction Notification / 滙豐信用卡交易通知', 'HSBC <HSBC_CNP@notification.hsbc.com.hk>');
+  assertTrue(res !== null);
+  assertEqual(res.type, 'expense');
+  assertEqual(res.merchant, 'fp Food Panda');
+  assertEqual(res.amount_orig, 147.5);
+});
+
+// 25. HSBC CNP PAYME FROM HSBC -> internal transfer
+test('parseHsbcOrPaymeText classifies PAYME FROM HSBC card charge as internal transfer', () => {
+  const body = `HSBC Credit Card Transaction Notification\nCredit card number\nEnding with 3985\nMerchant\nPAYME FROM HSBC\nDate\n22 Oct\nAmount\nHKD67.00`;
+  const res = parseHsbcOrPaymeText(body, 'HSBC Credit Card Transaction Notification', 'HSBC <HSBC_CNP@notification.hsbc.com.hk>');
+  assertTrue(res !== null);
+  assertEqual(res.type, 'transfer');
+  assertEqual(res.category_hint, '內部轉帳');
+  assertEqual(res.amount_orig, 67);
+});
+
+// 26. HSBC credit card repayment -> transfer
+test('parseHsbcOrPaymeText classifies HSBC credit card repayment email as internal transfer', () => {
+  const body = `親愛的客戶：\n按照您的付款指示，您已繳付您的信用卡款項。詳情如下：\n付款日期：2026-12-03 13:52\n信用卡結尾號碼為: 3985\n付款金額：HKD15,281.89`;
+  const res = parseHsbcOrPaymeText(body, '您已繳付信用卡款項 Ref:[ZC330155426]', 'HSBC <HSBC@notification.hsbc.com.hk>');
+  assertTrue(res !== null);
+  assertEqual(res.type, 'transfer');
+  assertEqual(res.category_hint, '內部轉帳');
+  assertEqual(res.amount_orig, 15281.89);
+  assertTrue(res.merchant.includes('3985'));
+});
+
+// 27. HSBC RewardCash conversion rejected
+test('parseHsbcOrPaymeText rejects RewardCash to MoneyBack Points notice', () => {
+  const body = `You've converted 600 RewardCash to 30,000 MoneyBack Points via HSBC Reward+ on 2026-12-02.`;
+  const res = parseHsbcOrPaymeText(body, 'You’ve converted RewardCash to MoneyBack Points', 'HSBC <HSBC@notification.hsbc.com.hk>');
+  assertEqual(res, null);
+});
+
+// 28. HSBC Fund transfer credit advice (bilingual multiline) + rule override to transfer
+test('parseHsbcOrPaymeText parses bilingual Fund transfer credit advice and supports own-name transfer rule', () => {
+  const body = `Fund transfer credit advice 轉賬存款通知書\nPayment date:\n付款日期：\n2026-12-03\nPayer:\n付款人：\nCHAN T** M**\nPayer bank/payment service provider:\n付款銀行／付款服務供應商：\nChong Hing Bank Limited\nPayment amount:\n付款金額：\nHKD49,000.00`;
+  const res = parseHsbcOrPaymeText(body, 'Fund transfer credit advice 轉賬存款通知書 Ref: [DC300053777]', 'HSBC <HSBC@notification.hsbc.com.hk>');
+  assertTrue(res !== null);
+  assertEqual(res.source, 'fps');
+  assertEqual(res.type, 'income');
+  assertEqual(res.merchant, 'CHAN T** M**');
+  assertEqual(res.amount_orig, 49000);
+  assertEqual(res.status_hint, 'needs_review');
+  assertTrue(res.note.includes('Chong Hing Bank Limited'));
+
+  const ruleHit = matchMerchantRule(res.merchant, res.merchant_raw, [
+    { pattern: 'CHAN T** M**', match_type: 'contains', category: '內部轉帳', type: 'transfer' }
+  ]);
+  assertTrue(ruleHit !== null);
+  assertEqual(ruleHit.type, 'transfer');
+});
+
+// 30. Gmail getPlainBody() [image: ...] placeholders & inline card-not-present footnote
+test('parseHsbcOrPaymeText strips [image: ...] placeholders and inline CNP footnote', () => {
+  const paymeBody = `Transaction\n[image: PayMe from HSBC Logo]\nTransaction\n[image: sender avator image]\nJason Chan\npaid you.\n+ HKD 85.00\n[image: icon]\nLunch\n14:20 03/12/2026`;
+  const p = parseHsbcOrPaymeText(paymeBody, 'Jason Chan paid you', 'PayMe by HSBC <no-reply-payme@notification.hsbc.com.hk>');
+  assertTrue(p !== null);
+  assertEqual(p.type, 'income');
+  assertEqual(p.note, 'Lunch');
+  assertTrue(!p.merchant_raw.includes('[image:'));
+
+  const cnpBody = `HSBC Credit Card Transaction Notification\nMerchant\nfp Food Panda\nDate\n5 Dec\nAmount\nHKD147.50 * Card-not-present transactions refer to credit card payments without presenting physical card.`;
+  const c = parseHsbcOrPaymeText(cnpBody, 'HSBC Credit Card Transaction Notification', 'HSBC <HSBC_CNP@notification.hsbc.com.hk>');
+  assertTrue(c !== null);
+  assertEqual(c.type, 'expense');
+  assertEqual(c.merchant, 'fp Food Panda');
+});
+
+// 29. HSBC Successful payment transfer
+test('parseHsbcOrPaymeText parses HSBC Successful payment transfer email', () => {
+  const body = `Successful payment transfer\nPayment date: 2026-12-04\nPayee account / FPS proxy: +852-5117****\nPayee name: CHU T** Y**\nPayment amount: HKD45.00`;
+  const res = parseHsbcOrPaymeText(body, 'Successful payment transfer/付款轉賬成功 Ref:[DC401460486]', 'HSBC <HSBC@notification.hsbc.com.hk>');
+  assertTrue(res !== null);
+  assertEqual(res.source, 'fps');
+  assertEqual(res.type, 'expense');
+  assertEqual(res.merchant, 'CHU T** Y**');
+  assertEqual(res.amount_orig, 45);
+  assertEqual(res.status_hint, 'needs_review');
+});
+
 export function runAllTests() {
   return results;
 }

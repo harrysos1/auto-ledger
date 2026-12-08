@@ -655,11 +655,25 @@ function renderAnalytics(root) {
 
   document.getElementById('btn-add-recurring').addEventListener('click', openAddRecurringModal);
   document.querySelectorAll('[data-del-rec]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const next = state.recurring.filter((r) => r.id !== btn.dataset.delRec);
-      state.recurring = await LedgerApi.saveRecurring(next);
-      showToast('已移除固定支出項目');
-      renderAnalytics(root);
+    btn.addEventListener('click', () => {
+      const targetRec = state.recurring.find((r) => r.id === btn.dataset.delRec);
+      if (!targetRec) return;
+      openConfirmModal({
+        title: '移除固定支出項目',
+        message: '移除後每月將不再自動入帳此項目，已入帳的歷史紀錄不會受影響。',
+        detailsHtml: `
+          <div class="confirm-summary-row"><span class="confirm-summary-label">項目</span><span class="confirm-summary-val">${escapeHtml(targetRec.name)}</span></div>
+          <div class="confirm-summary-row"><span class="confirm-summary-label">扣款日</span><span class="confirm-summary-val">每月 ${escapeHtml(targetRec.day_of_month)} 號</span></div>
+          <div class="confirm-summary-row"><span class="confirm-summary-label">金額</span><span class="confirm-summary-val num">${formatHKD(targetRec.amount)}</span></div>
+        `,
+        confirmLabel: '確認移除',
+        onConfirm: async () => {
+          const next = state.recurring.filter((r) => r.id !== targetRec.id);
+          state.recurring = await LedgerApi.saveRecurring(next);
+          showToast('已移除固定支出項目');
+          renderAnalytics(root);
+        }
+      });
     });
   });
 }
@@ -860,23 +874,37 @@ function renderSettings(root) {
     showToast('已切換至 Demo 預覽模式');
   });
 
-  document.getElementById('btn-reset-demo').addEventListener('click', async () => {
-    const fresh = resetDemoState();
-    state.transactions = fresh.transactions;
-    state.rules = fresh.rules;
-    state.budgets = fresh.budgets;
-    state.recurring = fresh.recurring;
-    updateTopbarChrome();
-    renderSettings(root);
-    showToast('Demo 示範資料已重設');
+  document.getElementById('btn-reset-demo').addEventListener('click', () => {
+    openConfirmModal({
+      title: '重設 Demo 示範資料',
+      message: '這會清除你目前在 Demo 模式新增、修改或刪除的所有本機資料，並還原為預設示範帳本。',
+      confirmLabel: '確認重設',
+      onConfirm: async () => {
+        const fresh = resetDemoState();
+        state.transactions = fresh.transactions;
+        state.rules = fresh.rules;
+        state.budgets = fresh.budgets;
+        state.recurring = fresh.recurring;
+        updateTopbarChrome();
+        renderSettings(root);
+        showToast('Demo 示範資料已重設');
+      }
+    });
   });
 
   const clearPinBtn = document.getElementById('btn-clear-pin');
   if (clearPinBtn) {
     clearPinBtn.addEventListener('click', () => {
-      saveStoredConfig({ pinHash: '' });
-      renderSettings(root);
-      showToast('已清除 PIN 碼鎖定');
+      openConfirmModal({
+        title: '清除 PIN 碼鎖定',
+        message: '清除後開啟 Auto Ledger 將不再需要輸入解鎖 PIN 碼。',
+        confirmLabel: '確認清除',
+        onConfirm: async () => {
+          saveStoredConfig({ pinHash: '' });
+          renderSettings(root);
+          showToast('已清除 PIN 碼鎖定');
+        }
+      });
     });
   }
 
@@ -894,15 +922,32 @@ function renderSettings(root) {
 
   // Delete rule
   document.querySelectorAll('[data-del-rule]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      state.rules = await LedgerApi.deleteRule(btn.dataset.delRule);
-      showToast('已刪除商戶規則');
-      renderSettings(root);
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.delRule;
+      const rule = state.rules.find((r) => (r.id || r.pattern) === key);
+      openConfirmModal({
+        title: '刪除商戶自動分類規則',
+        message: '刪除後系統將不再自動套用此關鍵字規則，需由 AI 重新判斷。',
+        detailsHtml: rule
+          ? `
+            <div class="confirm-summary-row"><span class="confirm-summary-label">關鍵字</span><span class="confirm-summary-val">${escapeHtml(rule.pattern)}</span></div>
+            <div class="confirm-summary-row"><span class="confirm-summary-label">類型 / 分類</span><span class="confirm-summary-val">${escapeHtml(rule.type || 'expense')} · ${escapeHtml(rule.category || '其他')}</span></div>
+          `
+          : '',
+        confirmLabel: '確認刪除',
+        onConfirm: async () => {
+          state.rules = await LedgerApi.deleteRule(key);
+          showToast('已刪除商戶規則');
+          renderSettings(root);
+        }
+      });
     });
   });
 }
 
 /* ==================== Modals ==================== */
+let isConfirmBusy = false;
+
 function openModal(html) {
   const backdrop = document.getElementById('modal-backdrop');
   const panel = document.getElementById('modal-panel');
@@ -912,6 +957,65 @@ function openModal(html) {
 
 function closeModal() {
   document.getElementById('modal-backdrop').classList.remove('open');
+}
+
+function closeConfirmModal() {
+  if (isConfirmBusy) return;
+  document.getElementById('confirm-backdrop').classList.remove('open');
+}
+
+function openConfirmModal({
+  title,
+  message,
+  detailsHtml = '',
+  confirmLabel = '確認刪除',
+  cancelLabel = '取消',
+  danger = true,
+  onConfirm
+}) {
+  const backdrop = document.getElementById('confirm-backdrop');
+  const panel = document.getElementById('confirm-panel');
+  isConfirmBusy = false;
+
+  panel.innerHTML = `
+    <div class="confirm-icon ${danger ? '' : 'warn'}" aria-hidden="true">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>
+      </svg>
+    </div>
+    <h3 id="confirm-title" class="modal-title" style="margin-bottom:6px;">${escapeHtml(title)}</h3>
+    <p style="margin:0;font-size:13px;line-height:1.55;color:var(--text-secondary);">${escapeHtml(message)}</p>
+    ${detailsHtml ? `<div class="confirm-summary">${detailsHtml}</div>` : '<div style="height:18px;"></div>'}
+    <div class="confirm-actions">
+      <button id="confirm-cancel-btn" class="btn" type="button">${escapeHtml(cancelLabel)}</button>
+      <button id="confirm-ok-btn" class="btn ${danger ? 'btn-danger-solid' : 'btn-primary'}" type="button">${escapeHtml(confirmLabel)}</button>
+    </div>
+  `;
+
+  backdrop.classList.add('open');
+
+  const cancelBtn = document.getElementById('confirm-cancel-btn');
+  const okBtn = document.getElementById('confirm-ok-btn');
+
+  cancelBtn.addEventListener('click', closeConfirmModal);
+  okBtn.addEventListener('click', async () => {
+    if (isConfirmBusy) return;
+    isConfirmBusy = true;
+    okBtn.disabled = true;
+    cancelBtn.disabled = true;
+    okBtn.textContent = '處理中...';
+    try {
+      await onConfirm();
+      isConfirmBusy = false;
+      closeConfirmModal();
+    } catch (err) {
+      isConfirmBusy = false;
+      okBtn.disabled = false;
+      cancelBtn.disabled = false;
+      okBtn.textContent = confirmLabel;
+      showToast(err.message || '操作失敗', 'error');
+    }
+  });
 }
 
 function openEditModal(tx) {
@@ -972,10 +1076,25 @@ function openEditModal(tx) {
       </div>
     </div>
 
-    <div class="form-field full" style="margin-bottom:18px;">
+    <div class="form-field full" style="margin-bottom:14px;">
       <label class="field-label">備註</label>
       <input id="edit-note" class="input" value="${escapeHtml(tx.note || '')}" placeholder="例如：3人晚餐、已收 PayMe" />
     </div>
+
+    ${
+      tx.source || tx.payment_method || tx.merchant_raw
+        ? `
+      <div class="raw-preview-box">
+        <div class="raw-preview-meta">
+          <span class="tag">${escapeHtml(getSourceMeta(tx.source).label)}</span>
+          ${tx.payment_method ? `<span>${escapeHtml(tx.payment_method)}</span>` : ''}
+          ${tx.date ? `<span>· ${escapeHtml(tx.date)}${tx.timestamp && tx.timestamp.length >= 16 ? ` ${escapeHtml(tx.timestamp.slice(11, 16))}` : ''}</span>` : ''}
+        </div>
+        ${tx.merchant_raw ? `<div class="raw-preview-text">${escapeHtml(tx.merchant_raw)}</div>` : ''}
+      </div>
+    `
+        : ''
+    }
 
     <div style="display:flex;justify-content:space-between;gap:10px;">
       <button id="btn-delete-tx" class="btn btn-danger" type="button">刪除</button>
@@ -1046,17 +1165,26 @@ function openEditModal(tx) {
     }
   });
 
-  document.getElementById('btn-delete-tx').addEventListener('click', async () => {
-    try {
-      await LedgerApi.deleteTransaction(tx.id);
-      state.transactions = state.transactions.filter((item) => item.id !== tx.id);
-      closeModal();
-      updateTopbarChrome();
-      renderCurrentView();
-      showToast('已刪除帳目');
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
+  document.getElementById('btn-delete-tx').addEventListener('click', () => {
+    const net = tx.my_share_hkd ?? calculateNetShare(tx.amount_hkd, tx.recovered_hkd);
+    openConfirmModal({
+      title: '確認刪除此筆帳目？',
+      message: '刪除後將會從帳本與統計報表中永久移除，無法復原。',
+      detailsHtml: `
+        <div class="confirm-summary-row"><span class="confirm-summary-label">商戶 / 項目</span><span class="confirm-summary-val">${escapeHtml(tx.merchant || '未知商戶')}</span></div>
+        <div class="confirm-summary-row"><span class="confirm-summary-label">日期 / 分類</span><span class="confirm-summary-val">${escapeHtml(tx.date || '')} · ${escapeHtml(tx.category || '其他')}</span></div>
+        <div class="confirm-summary-row"><span class="confirm-summary-label">金額</span><span class="confirm-summary-val num">${formatHKD(net)}</span></div>
+      `,
+      confirmLabel: '確認永久刪除',
+      onConfirm: async () => {
+        await LedgerApi.deleteTransaction(tx.id);
+        state.transactions = state.transactions.filter((item) => item.id !== tx.id);
+        closeModal();
+        updateTopbarChrome();
+        renderCurrentView();
+        showToast('已刪除帳目');
+      }
+    });
   });
 }
 
@@ -1367,7 +1495,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         showToast('正在同步 Gmail 銀行通知...');
         const res = await LedgerApi.syncGmail();
         await loadInitialData();
-        showToast(`同步完成：新增 ${res.added || 0} 筆、合併 ${res.merged || 0} 筆`);
+        const skippedText = res.skipped ? `、略過 ${res.skipped} 封非交易信件` : '';
+        showToast(`同步完成：新增 ${res.added || 0} 筆、合併 ${res.merged || 0} 筆${skippedText}`);
       } else {
         await loadInitialData();
         showToast('Demo 資料已重新整理');
@@ -1379,6 +1508,23 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('modal-backdrop').addEventListener('click', (e) => {
     if (e.target.id === 'modal-backdrop') closeModal();
+  });
+
+  document.getElementById('confirm-backdrop').addEventListener('click', (e) => {
+    if (e.target.id === 'confirm-backdrop') closeConfirmModal();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const confirmBackdrop = document.getElementById('confirm-backdrop');
+    if (confirmBackdrop && confirmBackdrop.classList.contains('open')) {
+      closeConfirmModal();
+      return;
+    }
+    const modalBackdrop = document.getElementById('modal-backdrop');
+    if (modalBackdrop && modalBackdrop.classList.contains('open')) {
+      closeModal();
+    }
   });
 
   await loadInitialData();

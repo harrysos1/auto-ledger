@@ -329,6 +329,24 @@ button, input, select, textarea {
   color: #FDA4AF;
 }
 
+.btn-danger-solid {
+  background: linear-gradient(135deg, #F43F5E, #E11D48);
+  border-color: rgba(251, 113, 133, 0.45);
+  color: #FFFFFF;
+  font-weight: 700;
+  box-shadow: 0 8px 24px -6px rgba(244, 63, 94, 0.45);
+}
+
+.btn-danger-solid:hover:not(:disabled) {
+  background: linear-gradient(135deg, #FB7185, #F43F5E);
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+}
+
 .btn-sm {
   padding: 7px 12px;
   font-size: 12px;
@@ -971,6 +989,103 @@ button, input, select, textarea {
   border: 1px solid rgba(99, 102, 241, 0.25);
 }
 
+/* Raw Notification Preview Box */
+.raw-preview-box {
+  padding: 12px 14px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border-subtle);
+  margin-bottom: 16px;
+}
+
+.raw-preview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+
+.raw-preview-text {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  word-break: break-word;
+  white-space: pre-wrap;
+  max-height: 84px;
+  overflow-y: auto;
+}
+
+/* Stacked Confirmation Modal */
+.confirm-backdrop {
+  z-index: 110;
+  background: rgba(3, 5, 10, 0.82);
+}
+
+.confirm-panel {
+  max-width: 400px;
+  border-color: rgba(244, 63, 94, 0.32);
+}
+
+.confirm-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-rose-soft);
+  color: #FDA4AF;
+  margin-bottom: 12px;
+}
+
+.confirm-icon.warn {
+  background: var(--accent-amber-soft);
+  color: #FCD34D;
+}
+
+.confirm-summary {
+  margin: 14px 0 18px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.confirm-summary-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.confirm-summary-label {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.confirm-summary-val {
+  color: var(--text-primary);
+  font-weight: 600;
+  text-align: right;
+  word-break: break-word;
+}
+
+.confirm-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.confirm-actions .btn {
+  flex: 1;
+}
+
 /* Mobile Floating Dock & FAB */
 .mobile-dock {
   display: none;
@@ -1161,5 +1276,14 @@ button, input, select, textarea {
     border-radius: 24px 24px 0 0;
     max-width: 100%;
     padding-bottom: calc(24px + env(safe-area-inset-bottom));
+  }
+  .confirm-backdrop {
+    align-items: center;
+    padding: 16px;
+  }
+  .confirm-panel {
+    border-radius: 22px;
+    max-width: 400px;
+    padding-bottom: 22px;
   }
 }

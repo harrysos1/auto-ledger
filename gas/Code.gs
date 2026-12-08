@@ -89,7 +89,10 @@ function setupSpreadsheet() {
       ['OCTOPUS ADD VALUE', 'contains', '內部轉帳', 'transfer', '八達通增值'],
       ['八達通增值', 'contains', '內部轉帳', 'transfer', '八達通增值'],
       ['PAYME TOP', 'contains', '內部轉帳', 'transfer', 'PayMe 增值'],
-      ['CARD PAYMENT', 'contains', '內部轉帳', 'transfer', '信用卡還款']
+      ['PAYME FROM HSBC', 'contains', '內部轉帳', 'transfer', 'PayMe 增值'],
+      ['CARD PAYMENT', 'contains', '內部轉帳', 'transfer', '信用卡還款'],
+      ['FOOD PANDA', 'contains', '餐飲', 'expense', 'foodpanda'],
+      ['SUICA', 'contains', '交通', 'expense', 'Suica Charge']
     ];
     const rows = starterRules.map((r, idx) => [
       'rule_' + (idx + 1), r[0], r[1], r[2], r[3], r[4], 0, now
@@ -250,9 +253,15 @@ function processIncomingTransaction_(payload) {
     // Raw SMS or Email body sent from iPhone Shortcut or Gmail
     if (payload.raw_text || payload.sms || payload.text) {
       const txt = payload.raw_text || payload.sms || payload.text;
-      parsed = parseHsbcOrPaymeText_(txt, payload.subject || '');
-      if (!parsed) {
-        parsed = parseWithGeminiFallback_(txt, payload.subject || '');
+      const subj = payload.subject || '';
+      const sender = payload.sender || '';
+      if (isNonTransactionEmail_(txt, subj, sender)) {
+        return { ok: true, skipped: true, reason: '非交易通知或推廣電郵，已略過' };
+      }
+      parsed = parseHsbcOrPaymeText_(txt, subj, sender);
+      if (!parsed && (!sender || String(sender).toLowerCase().indexOf('notification.hsbc.com.hk') !== -1)) {
+        parsed = parseWithGeminiFallback_(txt, subj);
+        if (parsed) parsed.status_hint = 'needs_review';
       }
       if (!parsed) {
         return { ok: true, skipped: true, reason: '未能識別為有效銀行交易通知' };
@@ -307,7 +316,7 @@ function processIncomingTransaction_(payload) {
       my_share_hkd: fx.amount_hkd,
       recovered_hkd: 0,
       payment_method: parsed.payment_method || '',
-      status: 'auto',
+      status: parsed.status_hint || 'auto',
       note: parsed.note || '',
       dedup_key: dateStr + '_' + fx.amount_hkd.toFixed(2),
       source_ref: parsed.source_ref || ''
@@ -326,19 +335,28 @@ function processIncomingTransaction_(payload) {
       return { ok: true, action: 'merged', id: dup.id };
     }
 
+    // Check MerchantRules first so user-defined transfer rules (e.g. own masked name) override income/expense
+    const matchedRule = matchRuleOnly_(incoming.merchant, incoming.merchant_raw + ' ' + incoming.note);
+
     // Classification (MerchantRules -> Gemini -> Fallback)
-    if (incoming.type === 'transfer') {
+    if (incoming.type === 'transfer' || (matchedRule && matchedRule.type === 'transfer')) {
+      incoming.type = 'transfer';
       incoming.category = '內部轉帳';
+      if (matchedRule && matchedRule.normalized_name) incoming.merchant = matchedRule.normalized_name;
       incoming.status = 'auto';
     } else if (incoming.type === 'income') {
       incoming.category = '收入';
-      incoming.status = 'auto';
+      incoming.status = parsed.status_hint || 'auto';
     } else if (!incoming.category) {
-      const cls = classifyTransaction_(incoming.merchant, incoming.merchant_raw, incoming.amount_hkd);
+      const cls = classifyTransaction_(incoming.merchant, incoming.merchant_raw + ' ' + incoming.note, incoming.amount_hkd);
       incoming.category = cls.category;
       if (cls.normalized_name) incoming.merchant = cls.normalized_name;
       if (cls.type) incoming.type = cls.type;
-      incoming.status = cls.confidence < 0.75 ? 'needs_review' : 'auto';
+      if (parsed.status_hint === 'needs_review') {
+        incoming.status = 'needs_review';
+      } else {
+        incoming.status = cls.confidence < 0.75 ? 'needs_review' : 'auto';
+      }
     }
 
     appendObject_(SHEETS.TX, incoming);
@@ -378,7 +396,7 @@ function addManualTransaction_(payload) {
   return { ok: true, transaction: tx };
 }
 
-function classifyTransaction_(merchant, rawText, amountHkd) {
+function matchRuleOnly_(merchant, rawText) {
   const rules = readObjects_(SHEETS.RULES);
   const target = String(merchant || '').toLowerCase();
   const combined = (target + ' ' + String(rawText || '').toLowerCase());
@@ -405,6 +423,12 @@ function classifyTransaction_(merchant, rawText, amountHkd) {
       };
     }
   }
+  return null;
+}
+
+function classifyTransaction_(merchant, rawText, amountHkd) {
+  const ruleHit = matchRuleOnly_(merchant, rawText);
+  if (ruleHit) return ruleHit;
 
   const aiRes = classifyWithGemini_(merchant, rawText, amountHkd);
   if (aiRes) return aiRes;
@@ -414,16 +438,40 @@ function classifyTransaction_(merchant, rawText, amountHkd) {
 
 /* ==================== HSBC / PayMe & Gmail Sync ==================== */
 
+function extractCleanEmailText_(msg) {
+  let plain = '';
+  try { plain = msg.getPlainBody() || ''; } catch (e) { plain = ''; }
+  if (plain && !/<html|<table|<body|<div/i.test(plain)) {
+    return plain;
+  }
+  let htmlBody = '';
+  try { htmlBody = msg.getBody() || ''; } catch (e) { htmlBody = ''; }
+  if (!htmlBody) return plain;
+  return htmlBody
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|tr|td|li|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#39;/gi, "'")
+    .replace(/&quot;/gi, '"');
+}
+
 function syncHsbcPaymeEmails() {
   const labelName = 'AutoLedger/Processed';
   let label = GmailApp.getUserLabelByName(labelName);
   if (!label) label = GmailApp.createLabel(labelName);
 
-  const query = 'from:(hsbc.com.hk OR payme.hsbc.com.hk) -label:' + labelName + ' newer_than:7d';
+  const query = 'from:(no-reply-payme@notification.hsbc.com.hk OR HSBC_CNP@notification.hsbc.com.hk OR HSBC@notification.hsbc.com.hk) -label:' + labelName + ' newer_than:7d';
   const threads = GmailApp.search(query, 0, 25);
 
   let added = 0;
   let merged = 0;
+  let skipped = 0;
 
   for (let i = 0; i < threads.length; i++) {
     const msgs = threads[i].getMessages();
@@ -431,90 +479,295 @@ function syncHsbcPaymeEmails() {
       const m = msgs[j];
       const msgId = m.getId();
       const subject = m.getSubject() || '';
-      const body = m.getPlainBody() || '';
+      const sender = m.getFrom() || '';
+      const body = extractCleanEmailText_(m);
       const dateIso = m.getDate().toISOString();
 
       const res = processIncomingTransaction_({
         raw_text: body,
         subject: subject,
+        sender: sender,
         timestamp: dateIso,
         source_ref: 'gmail_' + msgId
       });
       if (res && res.action === 'created') added++;
-      if (res && res.action === 'merged') merged++;
+      else if (res && res.action === 'merged') merged++;
+      else skipped++;
     }
     threads[i].addLabel(label);
   }
 
   setSetting_('last_gmail_sync', new Date().toISOString());
-  return { ok: true, added: added, merged: merged };
+  return { ok: true, added: added, merged: merged, skipped: skipped };
 }
 
-function parseHsbcOrPaymeText_(text, subject) {
-  const full = ((subject ? subject + '\n' : '') + (text || '')).trim();
+/**
+ * One-time helper to re-scan recent emails after updating parsing rules.
+ * Run manually from Apps Script editor after deleting misclassified rows in Sheets.
+ */
+function reprocessRecentEmails(days) {
+  const lookback = Number(days) || 7;
+  const labelName = 'AutoLedger/Processed';
+  const label = GmailApp.getUserLabelByName(labelName);
+  if (label) {
+    const query = 'from:(no-reply-payme@notification.hsbc.com.hk OR HSBC_CNP@notification.hsbc.com.hk OR HSBC@notification.hsbc.com.hk) label:' + labelName + ' newer_than:' + lookback + 'd';
+    const threads = GmailApp.search(query, 0, 50);
+    for (let i = 0; i < threads.length; i++) {
+      threads[i].removeLabel(label);
+    }
+  }
+  return syncHsbcPaymeEmails();
+}
+
+function stripEmailBoilerplate_(raw) {
+  if (!raw) return '';
+  let text = String(raw)
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\[image:[^\]]*\]/gi, ' ');
+
+  const footerMarkers = [
+    /\*?\s*card-not-present transactions refer to/i,
+    /\n\s*you may check further details of the above transaction/i,
+    /\n\s*if you have any questions,\s*please contact our customer service/i,
+    /\n\s*if you didn't make this (?:payment|top up|bank transfer)/i,
+    /\n\s*thank you for choosing hsbc/i,
+    /\n\s*this is a servicing email from hsbc/i,
+    /\n\s*這封是來自滙豐的服務電郵/,
+    /\n\s*please do not reply to this email/i,
+    /\n\s*請勿回覆此電郵/,
+    /\n\s*please log on to hsbc online/i,
+    /\n\s*©\s*copyright\.?\s*the hongkong/i
+  ];
+
+  for (let i = 0; i < footerMarkers.length; i++) {
+    const idx = text.search(footerMarkers[i]);
+    if (idx !== -1) text = text.slice(0, idx);
+  }
+
+  return text
+    .split('\n')
+    .map(function (line) { return line.replace(/[ \t]+/g, ' ').trim(); })
+    .filter(function (line) { return line.length > 0; })
+    .join('\n')
+    .trim();
+}
+
+function isNonTransactionEmail_(text, subject, sender) {
+  const s = String(sender || '').toLowerCase();
+  if (
+    s.indexOf('mail.payme.hsbc.com.hk') !== -1 ||
+    s.indexOf('secure-app.payme.hsbc.com.hk') !== -1 ||
+    s.indexOf('hsbc.communications') !== -1 ||
+    s.indexOf('hsbc.notification') !== -1
+  ) {
+    return true;
+  }
+
+  const combined = String(subject || '') + '\n' + String(text || '');
+  if (/unable\s+to\s+pay|reached\s+your\s+top[- ]?up\s+limit|payment\s+(?:failed|declined|unsuccessful)|transaction\s+(?:declined|failed|unsuccessful)|未能付款|交易失敗|付款失敗|已被拒絕/i.test(combined)) {
+    return true;
+  }
+  if (/converted\s+rewardcash|rewardcash\s+to\s+moneyback|獎賞錢.{0,12}易賞錢|system\s+maintenance|系統維護|complete\s+your\s+mobile\s+wallet\s+setup|one[- ]time\s+password|\botp\b|一次性密碼|驗證碼|estatement|電子結單|「個人預算」/i.test(combined)) {
+    return true;
+  }
+  if (/\bunsubscribe\b|promotional\s+emails|取消訂閱|推廣電郵|offer\s+extended|save\s+big|final\s+call!|don't\s+miss\s+out|promotion\s+period|earn\s+hsbc\s+redcoin|redcoin\s+(?:reward|mission)|mystery\s+voucher|\b\d+%\s*(?:rebate|off)\b|抽獎|優惠期/i.test(combined)) {
+    return true;
+  }
+  return false;
+}
+
+function extractCurrencyAmount_(str) {
+  if (!str) return null;
+  const m = str.match(/(HKD|USD|JPY|GBP|EUR|TWD|CNY|RMB)\s*([\d,]+(?:\.\d{1,2})?)/i)
+    || str.match(/(?:HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
+  if (!m) return null;
+  const currency = m[2] ? m[1].toUpperCase().replace('RMB', 'CNY') : 'HKD';
+  const amount = parseAmount_(m[2] || m[1]);
+  if (!amount || amount <= 0) return null;
+  return { currency: currency, amount: amount };
+}
+
+function parseHsbcOrPaymeText_(text, subject, sender) {
+  if (isNonTransactionEmail_(text, subject, sender)) return null;
+
+  const cleanSubj = String(subject || '').replace(/\s+/g, ' ').trim();
+  const cleanBody = stripEmailBoilerplate_(text || '');
+  const full = ((cleanSubj ? cleanSubj + '\n' : '') + cleanBody).trim();
   if (!full) return null;
   const lower = full.toLowerCase();
+  const senderLower = String(sender || '').toLowerCase();
 
-  if (/\bpayme\b/i.test(full)) {
-    const amtMatch = full.match(/(?:HK\$|HKD|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
-    const amount = amtMatch ? parseAmount_(amtMatch[1]) : 0;
-    if (/top[- ]?up|增值|added\s+.*to\s+your\s+payme/i.test(full)) {
+  const isCardNotice =
+    senderLower.indexOf('hsbc_cnp@notification.hsbc.com.hk') !== -1 ||
+    /credit\s+card\s+transaction\s+notification|滙豐信用卡交易通知|card-not-present/i.test(full);
+  const isPaymeSender = senderLower.indexOf('no-reply-payme@notification.hsbc.com.hk') !== -1;
+  const isPaymeText = /\bpayme\b/i.test(full) || /\bpaid\s+you\b/i.test(cleanSubj) || /^you(?:'ve)?\s+paid\b/i.test(cleanSubj);
+
+  if (!isCardNotice && (isPaymeSender || isPaymeText)) {
+    if (/your\s+bank\s+transfer\s+was\s+successful|from\s+your\s+payme\s+wallet\s+to\s+your\s+bank\s+account/i.test(full)) {
+      const amt = extractCurrencyAmount_(cleanBody) || extractCurrencyAmount_(full);
+      if (!amt) return null;
+      return {
+        source: 'payme', type: 'transfer', merchant: 'PayMe 提現至銀行',
+        merchant_raw: full.slice(0, 160), amount_orig: amt.amount, currency: 'HKD',
+        payment_method: 'PayMe', category_hint: '內部轉帳', status_hint: 'auto'
+      };
+    }
+
+    if (/you\s+topped\s+up\s+your\s+payme\s+wallet|top[- ]?up|增值|added\s+.*to\s+your\s+payme/i.test(full)) {
+      const amt = extractCurrencyAmount_(cleanBody) || extractCurrencyAmount_(full);
+      if (!amt) return null;
       return {
         source: 'payme', type: 'transfer', merchant: 'PayMe 增值',
-        merchant_raw: full.slice(0, 120), amount_orig: amount, currency: 'HKD',
-        payment_method: 'PayMe', category_hint: '內部轉帳'
+        merchant_raw: full.slice(0, 160), amount_orig: amt.amount, currency: 'HKD',
+        payment_method: 'PayMe', category_hint: '內部轉帳', status_hint: 'auto'
       };
     }
-    const recMatch = full.match(/(?:received|收到)\s*(?:HK\$|HKD|\$)\s*[\d,.]+\s*(?:from|來自)\s*([^\n.,]+)/i);
-    if (recMatch) {
+
+    const subjPaidYou = cleanSubj.match(/^(.+?)\s+paid\s+you\.?$/i);
+    const bodyPaidYou = cleanBody.match(/(?:^|\n)([^\n]{1,60}?)\s*\n+\s*paid\s+you\.?/i);
+    const legacyRec = full.match(/(?:received|收到)\s*(?:HK\$|HKD|\$)\s*[\d,.]+\s*(?:from|來自)\s*([^\n.,]+)/i);
+    if (subjPaidYou || bodyPaidYou || legacyRec) {
+      const payer = normalizeMerchant_((subjPaidYou && subjPaidYou[1]) || (bodyPaidYou && bodyPaidYou[1]) || (legacyRec && legacyRec[1]));
+      const signedAmt = cleanBody.match(/\+\s*(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i) || extractCurrencyAmount_(full);
+      const amount = signedAmt ? (typeof signedAmt.amount === 'number' ? signedAmt.amount : parseAmount_(signedAmt[1])) : 0;
+      if (!amount || amount <= 0) return null;
+
+      let p2pNote = '';
+      const noteAfterAmt = cleanBody.match(/\+\s*(?:HKD|HK\$|\$)\s*[\d,]+(?:\.\d{1,2})?\s*\n+([^\n]+)/i);
+      if (noteAfterAmt && !/^\d{2}:\d{2}\s+\d{2}\/\d{2}\/\d{4}$/.test(noteAfterAmt[1].trim())) {
+        p2pNote = noteAfterAmt[1].trim();
+      }
       return {
-        source: 'payme', type: 'income', merchant: 'PayMe 收款 - ' + normalizeMerchant_(recMatch[1]),
-        merchant_raw: full.slice(0, 120), amount_orig: amount, currency: 'HKD',
-        payment_method: 'PayMe', category_hint: '收入'
+        source: 'payme', type: 'income', merchant: 'PayMe 收款 - ' + payer,
+        merchant_raw: full.slice(0, 160), amount_orig: amount, currency: 'HKD',
+        payment_method: 'PayMe', category_hint: '收入', status_hint: 'needs_review', note: p2pNote
       };
     }
-    const paidMatch = full.match(/(?:paid|sent|付款|轉帳)\s*(?:HK\$|HKD|\$)?\s*[\d,.]*\s*(?:to|給|予)\s*([^\n.,(]+)/i);
+
+    const subjBiz = cleanSubj.match(/^you(?:'ve)?\s+paid\s+the\s+business\s+(.+)$/i);
+    const bodyBiz = cleanBody.match(/you(?:'ve)?\s+paid\s+the\s+business\s*\n+\s*([^\n]+)/i);
+    if (subjBiz || bodyBiz) {
+      if (/payment\s+status\s*\n?\s*(?:declined|failed|cancelled|rejected|unsuccessful)/i.test(cleanBody)) return null;
+      const bizName = normalizeMerchant_((subjBiz && subjBiz[1]) || (bodyBiz && bodyBiz[1]));
+      const billedMatch = cleanBody.match(/-\s*(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i) || extractCurrencyAmount_(cleanBody);
+      const amount = billedMatch ? (typeof billedMatch.amount === 'number' ? billedMatch.amount : parseAmount_(billedMatch[1])) : 0;
+      if (!amount || amount <= 0) return null;
+
+      const noteParts = [];
+      const fxMatch = cleanBody.match(/\(-\s*(USD|JPY|GBP|EUR|TWD|CNY|RMB)\s*([\d,]+(?:\.\d{1,2})?)\)/i);
+      if (fxMatch) noteParts.push('原幣 ' + fxMatch[1].toUpperCase() + ' ' + fxMatch[2]);
+      const feeMatch = cleanBody.match(/transaction\s+fee\s*\n?\s*(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
+      if (feeMatch) noteParts.push('手續費 HK$' + feeMatch[1]);
+
+      return {
+        source: 'payme', type: 'expense', merchant: bizName,
+        merchant_raw: full.slice(0, 160), amount_orig: amount, currency: 'HKD',
+        payment_method: 'PayMe', note: noteParts.join(' · ')
+      };
+    }
+
+    const subjP2pOut = cleanSubj.match(/^you(?:'ve)?\s+paid\s+(?!the\s+business\b)(.+)$/i);
+    const bodyP2pOut = cleanBody.match(/(?:^|\n)you(?:'ve)?\s+paid\s*\n+\s*(?!the\s+business\b)([^\n]+)/i);
+    const legacyPaid = full.match(/(?:paid|sent|付款|轉帳)\s*(?:HK\$|HKD|\$)?\s*[\d,.]*\s*(?:to|給|予)\s*([^\n.,(]+)/i);
+    if (subjP2pOut || bodyP2pOut || legacyPaid) {
+      const recipient = normalizeMerchant_((subjP2pOut && subjP2pOut[1]) || (bodyP2pOut && bodyP2pOut[1]) || (legacyPaid && legacyPaid[1]));
+      const amtMatch = cleanBody.match(/-\s*(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i) || extractCurrencyAmount_(full);
+      const amount = amtMatch ? (typeof amtMatch.amount === 'number' ? amtMatch.amount : parseAmount_(amtMatch[1])) : 0;
+      if (!amount || amount <= 0) return null;
+
+      let p2pNote = '';
+      const noteAfterAmt = cleanBody.match(/-\s*(?:HKD|HK\$|\$)\s*[\d,]+(?:\.\d{1,2})?\s*\n+([^\n]+)/i);
+      if (noteAfterAmt && !/^\d{2}:\d{2}\s+\d{2}\/\d{2}\/\d{4}$/.test(noteAfterAmt[1].trim())) {
+        p2pNote = noteAfterAmt[1].trim();
+      }
+      return {
+        source: 'payme', type: 'expense', merchant: recipient,
+        merchant_raw: (recipient + (p2pNote ? ' - ' + p2pNote : '') + ' | ' + full).slice(0, 160),
+        amount_orig: amount, currency: 'HKD', payment_method: 'PayMe', note: p2pNote
+      };
+    }
+
+    return null;
+  }
+
+  if (/您已繳付信用卡款項|繳付您的信用卡款項|credit\s+card\s+payment\s+confirmation/i.test(full)) {
+    const amt = extractCurrencyAmount_(cleanBody) || extractCurrencyAmount_(full);
+    if (!amt) return null;
+    const cardMatch = cleanBody.match(/(?:結尾號碼為|ending\s+(?:with|in))[:：\s]*(\d{4})/i);
     return {
-      source: 'payme', type: 'expense',
-      merchant: paidMatch ? normalizeMerchant_(paidMatch[1]) : 'PayMe 付款',
-      merchant_raw: full.slice(0, 120), amount_orig: amount, currency: 'HKD',
-      payment_method: 'PayMe'
+      source: 'email', type: 'transfer',
+      merchant: cardMatch ? '信用卡還款 (*' + cardMatch[1] + ')' : '信用卡還款',
+      merchant_raw: full.slice(0, 160), amount_orig: amt.amount, currency: amt.currency,
+      payment_method: 'HSBC 戶口', category_hint: '內部轉帳', status_hint: 'auto'
     };
   }
 
-  if (lower.indexOf('faster payment') !== -1 || lower.indexOf('fps') !== -1 || full.indexOf('轉數快') !== -1) {
-    const amtMatch = full.match(/(HKD|USD|CNY|RMB|GBP|EUR|JPY|TWD)\s*([\d,]+(?:\.\d{1,2})?)/i)
-      || full.match(/(?:HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
-    const currency = (amtMatch && amtMatch[2]) ? amtMatch[1].toUpperCase().replace('RMB', 'CNY') : 'HKD';
-    const amount = amtMatch ? parseAmount_(amtMatch[2] || amtMatch[1]) : 0;
-    const isIncoming = /credited|received|存入|收到/i.test(full);
-    const partyMatch = full.match(/(?:to|from|收款人|付款人)[:\s]+([^\n\r,]+)/i);
+  if (/fund\s+transfer\s+credit\s+advice|轉賬存款通知書|已將一筆轉賬存款存入您的戶口/i.test(full)) {
+    const amtLine = cleanBody.match(/(?:payment\s+amount|付款金額)[:：\s]*\n?\s*(?:[A-Z]{3}\s*[\d,.]+|HK\$[\d,.]+)/i);
+    const amt = (amtLine && extractCurrencyAmount_(amtLine[0])) || extractCurrencyAmount_(cleanBody);
+    if (!amt) return null;
+
+    const payerMatch = cleanBody.match(/(?:payer|付款人)[:：\s]*\n+(?:付款人[:：\s]*\n+)?([^\n]+)/i);
+    const bankMatch = cleanBody.match(/(?:payer\s+bank[^\n]*|付款銀行[^\n]*)[:：\s]*\n+(?:付款銀行[^\n]*\n+)?([^\n]+)/i);
+    const payer = payerMatch ? normalizeMerchant_(payerMatch[1]) : 'FPS 轉數快入帳';
+    const bankName = bankMatch ? bankMatch[1].trim() : '';
+
+    return {
+      source: 'fps', type: 'income', merchant: payer,
+      merchant_raw: full.slice(0, 160), amount_orig: amt.amount, currency: amt.currency,
+      payment_method: 'HSBC FPS', category_hint: '收入', status_hint: 'needs_review',
+      note: bankName ? '來源銀行：' + bankName : ''
+    };
+  }
+
+  if (
+    /successful\s+payment\s+transfer|付款轉賬成功/i.test(full) ||
+    ((lower.indexOf('faster payment') !== -1 || lower.indexOf('fps') !== -1 || full.indexOf('轉數快') !== -1) &&
+      /credited|received|存入|收到|debited|transferred|轉出|轉賬/i.test(full))
+  ) {
+    const amtLine = cleanBody.match(/(?:payment\s+amount|付款金額)[:：\s]*\n?\s*(?:[A-Z]{3}\s*[\d,.]+|HK\$[\d,.]+)/i);
+    const amt = (amtLine && extractCurrencyAmount_(amtLine[0])) || extractCurrencyAmount_(full);
+    if (!amt) return null;
+
+    const isIncoming = /credited|received|存入|收到/i.test(full) && !/debited|payee\s+name/i.test(full);
+    const partyMatch = cleanBody.match(/(?:payee\s+name|收款人|付款人)[:：\s]+([^\n\r]+)/i)
+      || full.match(/(?:to|from|收款人|付款人)[:\s]+([^\n\r,]+)/i);
     return {
       source: 'fps', type: isIncoming ? 'income' : 'expense',
       merchant: partyMatch ? normalizeMerchant_(partyMatch[1]) : (isIncoming ? 'FPS 轉數快入帳' : 'FPS 轉數快轉出'),
-      merchant_raw: full.slice(0, 120), amount_orig: amount, currency: currency,
-      payment_method: 'HSBC FPS', category_hint: isIncoming ? '收入' : ''
+      merchant_raw: full.slice(0, 160), amount_orig: amt.amount, currency: amt.currency,
+      payment_method: 'HSBC FPS', category_hint: isIncoming ? '收入' : '', status_hint: 'needs_review'
     };
   }
 
-  const cardAmt = full.match(/(HKD|USD|JPY|GBP|EUR|TWD|CNY|RMB)\s*([\d,]+(?:\.\d{1,2})?)/i)
-    || full.match(/(?:HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
-  if (cardAmt) {
-    const currency = cardAmt[2] ? cardAmt[1].toUpperCase().replace('RMB', 'CNY') : 'HKD';
-    const amount = parseAmount_(cardAmt[2] || cardAmt[1]);
-    const merchMatch = full.match(/(?:\bat\b|於)\s+([A-Za-z0-9\u4e00-\u9fff'&.*\-/ ]{2,45}?)(?:\s+(?:on|on your|using|Card|於|\d{2}\/\d{2}|\d{4}-\d{2}|has been)|[.,\n]|$)/i)
-      || full.match(/Merchant[:\s]+([^\n\r]+)/i);
-    const merchant = merchMatch ? normalizeMerchant_(merchMatch[1]) : 'HSBC 信用卡消費';
-    const transferType = detectTransferType_(merchant, full);
+  const isCardSignal =
+    senderLower.indexOf('hsbc_cnp@notification.hsbc.com.hk') !== -1 ||
+    /credit\s+card\s+transaction\s+notification|滙豐信用卡交易通知|card-not-present|transaction\s+alert|was\s+used\s+for|has\s+been\s+approved|已批核|已授權|hsbc\s+sms|^hsbc:/i.test(full);
+
+  if (isCardSignal) {
+    const amtLine = cleanBody.match(/(?:^|\n)amount\s*[:：]?\s*\n?\s*([^\n]+)/i);
+    const amt = (amtLine && extractCurrencyAmount_(amtLine[1])) || extractCurrencyAmount_(cleanBody) || extractCurrencyAmount_(full);
+    if (!amt) return null;
+
+    const tableMerch = cleanBody.match(/(?:^|\n)merchant\s*[:：]?\s*\n+\s*([^\n\r]+)/i);
+    const inlineMerch = cleanBody.match(/(?:\bat\b|於)\s*([A-Za-z0-9\u4e00-\u9fff'&.*\-/ ]{2,45}?)(?=\s*(?:on|on your|using|Card|於|\d{2}\/\d{2}|\d{4}-\d{2}|has been|已批核|已授權)|[.,\n]|$)/i)
+      || cleanBody.match(/Merchant[:\s]+([^\n\r]+)/i);
+    const rawMerch = (tableMerch && tableMerch[1]) || (inlineMerch && inlineMerch[1]) || 'HSBC 信用卡消費';
+    const merchant = normalizeMerchant_(rawMerch);
+    const transferType = detectTransferType_(merchant, cleanBody);
+
     return {
-      source: full.length < 220 ? 'sms' : 'email',
+      source: lower.indexOf('sms') !== -1 || full.length < 220 ? 'sms' : 'email',
       type: transferType || 'expense',
       merchant: merchant,
       merchant_raw: full.slice(0, 160),
-      amount_orig: amount,
-      currency: currency,
+      amount_orig: amt.amount,
+      currency: amt.currency,
       payment_method: 'HSBC 信用卡',
-      category_hint: transferType ? '內部轉帳' : ''
+      category_hint: transferType ? '內部轉帳' : '',
+      status_hint: transferType ? 'auto' : ''
     };
   }
   return null;
@@ -586,9 +839,15 @@ function parseWithGeminiFallback_(rawText, subject) {
   const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
   if (!apiKey) return null;
 
-  const prompt = '從以下銀行通知抽取消費資料。如果不是實際金錢交易（例如純推廣或驗證碼OTP），回覆 {"is_transaction":false}。\n主旨：' +
-    subject + '\n內容：' + String(rawText).slice(0, 600) +
-    '\n只回覆純 JSON：{"is_transaction":true,"merchant":"商戶","amount_orig":0,"currency":"HKD","type":"expense或income或transfer","payment_method":"HSBC"}';
+  const cleanText = stripEmailBoilerplate_(rawText).slice(0, 800);
+  const prompt = '你是香港個人記帳解析助手。請判斷以下銀行電郵是否為「已完成且涉及實際金錢流動」的交易。\n' +
+    '凡屬以下情況一律回覆 {"is_transaction":false}：\n' +
+    '- 推廣優惠、回贈宣傳、優惠券、RedCoin 活動\n' +
+    '- 扣款失敗、達交易/增值上限 (Unable to pay / top up limit)\n' +
+    '- 獎賞錢/積分轉換 (RewardCash to MoneyBack)\n' +
+    '- 一次性密碼 OTP、系統維護、電子結單或錢包設定提示\n' +
+    '主旨：' + subject + '\n內容：' + cleanText +
+    '\n只回覆純 JSON：{"is_transaction":true,"merchant":"商戶或對方姓名","amount_orig":0,"currency":"HKD","type":"expense或income或transfer或refund","payment_method":"HSBC或PayMe"}';
 
   const text = callGeminiText_(apiKey, prompt);
   if (!text) return null;
@@ -596,7 +855,7 @@ function parseWithGeminiFallback_(rawText, subject) {
     const obj = JSON.parse(text.replace(/```json|```/g, '').trim());
     if (!obj.is_transaction) return null;
     obj.source = 'email';
-    obj.merchant_raw = String(rawText).slice(0, 120);
+    obj.merchant_raw = cleanText.slice(0, 160);
     return obj;
   } catch (e) {
     return null;
@@ -707,7 +966,12 @@ function normalizeMerchant_(raw) {
 
 function detectTransferType_(merchant, rawText) {
   const s = (String(merchant || '') + ' ' + String(rawText || '')).toLowerCase();
-  const kws = ['octopus add value', 'octopus top', 'aavs', '八達通增值', 'payme top', 'payme 增值', 'card payment', '信用卡還款'];
+  const kws = [
+    'octopus add value', 'octopus top', 'aavs', '八達通增值',
+    'payme top', 'payme 增值', 'payme from hsbc', 'payme 提現',
+    'bank transfer was successful', 'from your payme wallet to your bank account',
+    'card payment', '信用卡還款', '您已繳付信用卡款項', '繳付您的信用卡款項'
+  ];
   for (let i = 0; i < kws.length; i++) {
     if (s.indexOf(kws[i]) !== -1) return 'transfer';
   }
