@@ -413,6 +413,8 @@ test('HKT date/time helpers normalize UTC ISO strings and Sheets Date serializat
   // UTC timestamps convert to HKT HH:mm
   assertEqual(formatHktTime('2026-12-08T23:53:04.000Z'), '07:53');
   assertEqual(formatHktTime('2026-12-09T06:23:06.404Z'), '14:23');
+  assertEqual(formatHktTime('2026-12-03T06:20:32.000Z'), '14:20');
+  assertEqual(formatHktTime('2026-12-08T16:05:00.000Z'), '00:05');
   assertEqual(formatHktTime('2026-12-09T13:20:36+08:00'), '13:20');
 
   const normalized = normalizeTransactionDateTime({
@@ -421,6 +423,7 @@ test('HKT date/time helpers normalize UTC ISO strings and Sheets Date serializat
     timestamp: '2026-12-08T23:53:04.000Z'
   });
   assertEqual(normalized.date, '2026-12-09');
+  assertEqual(normalized.timestamp, '2026-12-09T07:53:04+08:00');
 
   const csv = buildCsvContent([
     {

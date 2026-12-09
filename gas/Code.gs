@@ -491,7 +491,7 @@ function syncHsbcPaymeEmails() {
       const subject = m.getSubject() || '';
       const sender = m.getFrom() || '';
       const body = extractCleanEmailText_(m);
-      const dateIso = m.getDate().toISOString();
+      const dateIso = formatTimestampHkt_(m.getDate());
 
       const res = processIncomingTransaction_({
         raw_text: body,
@@ -507,7 +507,7 @@ function syncHsbcPaymeEmails() {
     threads[i].addLabel(label);
   }
 
-  setSetting_('last_gmail_sync', new Date().toISOString());
+  setSetting_('last_gmail_sync', formatTimestampHkt_(new Date()));
   return { ok: true, added: added, merged: merged, skipped: skipped };
 }
 
@@ -1024,8 +1024,17 @@ function normalizeSheetCell_(header, val, ssTz) {
     }
     return formatTimestampHkt_(val);
   }
-  if (header === 'date' && typeof val === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(val)) {
-    return formatDateHkt_(new Date(val));
+  if (typeof val === 'string') {
+    const s = val.trim();
+    if (header === 'date' && /^\d{4}-\d{2}-\d{2}T/.test(s)) {
+      return formatDateHkt_(new Date(s));
+    }
+    if ((header === 'timestamp' || header === 'updated_at') && /^\d{4}-\d{2}-\d{2}T/.test(s)) {
+      const parsed = new Date(s);
+      if (!isNaN(parsed.getTime())) {
+        return formatTimestampHkt_(parsed);
+      }
+    }
   }
   return val;
 }
@@ -1076,6 +1085,10 @@ function updateTransactionById_(id, updates, learnRule) {
       });
       const merged = Object.assign({}, current, updates, { status: 'verified' });
       if (merged.date) merged.date = String(merged.date).slice(0, 10);
+      if (typeof merged.timestamp === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(merged.timestamp.trim())) {
+        const tsParsed = new Date(merged.timestamp.trim());
+        if (!isNaN(tsParsed.getTime())) merged.timestamp = formatTimestampHkt_(tsParsed);
+      }
       const gross = Number(merged.amount_hkd) || 0;
       const rec = Math.min(gross, Math.max(0, Number(merged.recovered_hkd) || 0));
       merged.recovered_hkd = rec;

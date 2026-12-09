@@ -194,7 +194,10 @@ export function formatHktDate(input = new Date()) {
 export function formatHktTime(input) {
   if (!input) return '';
   const p = getHktParts(input);
-  if (p) return `${p.hour}:${p.minute}`;
+  if (p) {
+    const hh = p.hour === '24' ? '00' : p.hour;
+    return `${hh}:${p.minute}`;
+  }
   if (typeof input === 'string') {
     const m = input.match(/T(\d{2}:\d{2})/);
     if (m) return m[1];
@@ -207,7 +210,17 @@ export function formatHktTime(input) {
  */
 export function formatHktTimeWithSeconds(input = new Date()) {
   const p = getHktParts(input);
-  return p ? `${p.hour}:${p.minute}:${p.second}` : '00:00:00';
+  if (!p) return '00:00:00';
+  const hh = p.hour === '24' ? '00' : p.hour;
+  return `${hh}:${p.minute}:${p.second}`;
+}
+
+export function formatHktTimestamp(input) {
+  if (!input) return '';
+  const p = getHktParts(input);
+  if (!p) return typeof input === 'string' ? input : '';
+  const hh = p.hour === '24' ? '00' : p.hour;
+  return `${p.year}-${p.month}-${p.day}T${hh}:${p.minute}:${p.second}+08:00`;
 }
 
 export function getCurrentHktYearMonth(input = new Date()) {
@@ -216,14 +229,15 @@ export function getCurrentHktYearMonth(input = new Date()) {
 }
 
 /**
- * Normalize a transaction's `date` into HKT YYYY-MM-DD so Google Sheets
- * Date serialization (e.g. "2026-12-08T16:00:00.000Z") never shifts days.
+ * Normalize a transaction's `date` and `timestamp` into HKT so Google Sheets
+ * Date serialization or UTC ISO strings never shift days or hours.
  */
 export function normalizeTransactionDateTime(tx) {
   if (!tx || typeof tx !== 'object') return tx;
   const normalizedDate = formatHktDate(tx.date) || formatHktDate(tx.timestamp) || '';
-  if (normalizedDate === tx.date) return tx;
-  return { ...tx, date: normalizedDate };
+  const normalizedTs = tx.timestamp ? formatHktTimestamp(tx.timestamp) : tx.timestamp;
+  if (normalizedDate === tx.date && normalizedTs === tx.timestamp) return tx;
+  return { ...tx, date: normalizedDate, timestamp: normalizedTs };
 }
 
 export function renderCategoryIcon(categoryId, size = 18) {
