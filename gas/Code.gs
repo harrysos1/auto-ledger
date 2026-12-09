@@ -177,7 +177,14 @@ function doPost(e) {
   try {
     const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
     const body = JSON.parse(raw);
-    const safeLog = Object.assign({}, body, { token: body.token ? '***' : '' });
+    const safePayload = (body.payload && typeof body.payload === 'object')
+      ? Object.assign({}, body.payload, { botToken: body.payload.botToken ? '***' : '' })
+      : body.payload;
+    const safeLog = Object.assign({}, body, {
+      token: body.token ? '***' : '',
+      botToken: body.botToken ? '***' : '',
+      payload: safePayload
+    });
     console.log('doPost received:', JSON.stringify(safeLog));
     verifyToken_(body.token);
     const action = body.action || 'ingest';
@@ -218,6 +225,7 @@ function routeAction_(action, payload) {
         rules: readObjects_(SHEETS.RULES),
         budgets: readObjects_(SHEETS.BUDGETS),
         recurring: readObjects_(SHEETS.RECURRING),
+        notifications: getNotificationSettingsSummary_(),
         lastSync: getSetting_('last_gmail_sync')
       };
     case 'ingest':
@@ -238,6 +246,10 @@ function routeAction_(action, payload) {
     case 'deleteRule':
       deleteRule_(payload.id, payload.pattern);
       return { ok: true, rules: readObjects_(SHEETS.RULES) };
+    case 'saveNotificationSettings':
+      return saveNotificationSettings_(payload || {});
+    case 'testTelegramNotification':
+      return testTelegramNotification_(payload || {});
     case 'syncGmail':
       return syncHsbcPaymeEmails();
     case 'generateInsight':
@@ -366,6 +378,12 @@ function processIncomingTransaction_(payload) {
     }
 
     appendObject_(SHEETS.TX, incoming);
+    try {
+      notifyNewTransactionIfEnabled_(incoming);
+      checkAndNotifyBudgetAlert_(incoming);
+    } catch (notifyErr) {
+      console.error('Telegram notification error:', notifyErr.message);
+    }
     return { ok: true, action: 'created', transaction: incoming };
   } finally {
     lock.releaseLock();
@@ -400,6 +418,11 @@ function addManualTransaction_(payload) {
     source_ref: ''
   };
   appendObject_(SHEETS.TX, tx);
+  try {
+    checkAndNotifyBudgetAlert_(tx);
+  } catch (notifyErr) {
+    console.error('Telegram budget alert error:', notifyErr.message);
+  }
   return { ok: true, transaction: tx };
 }
 
@@ -816,7 +839,7 @@ function runDailyRecurringCheck() {
     if (r.last_run_ym === ym) continue;
     const targetDay = Math.min(Number(r.day_of_month) || 1, lastDayOfMonth);
     if (todayDay >= targetDay) {
-      addManualTransaction_({
+      const created = addManualTransaction_({
         date: hktStr,
         timestamp: hktStr + 'T08:00:00+08:00',
         source: 'recurring',
@@ -829,6 +852,13 @@ function runDailyRecurringCheck() {
         note: '每月固定自動入帳'
       });
       sheet.getRange(i + 2, 10).setValue(ym);
+      try {
+        if (created && created.transaction) {
+          notifyNewTransactionIfEnabled_(created.transaction);
+        }
+      } catch (notifyErr) {
+        console.error('Telegram recurring notification error:', notifyErr.message);
+      }
     }
   }
 }
@@ -1210,3 +1240,304 @@ function setSetting_(key, value) {
   }
   sheet.appendRow([key, value]);
 }
+
+/* ==================== Telegram Push Notifications ==================== */
+
+const TG_PROPS = {
+  BOT_TOKEN: 'TG_BOT_TOKEN',
+  CHAT_ID: 'TG_CHAT_ID',
+  ENABLED: 'TG_NOTIFY_ENABLED',
+  SCOPE: 'TG_NOTIFY_SCOPE',
+  SKIP_TRANSFERS: 'TG_SKIP_TRANSFERS',
+  BUDGET_ALERT_ENABLED: 'TG_BUDGET_ALERT_ENABLED',
+  BUDGET_ALERTS_SENT: 'TG_BUDGET_ALERTS_SENT'
+};
+
+function maskChatId_(chatId) {
+  const s = String(chatId || '').trim();
+  if (!s) return '';
+  if (s.length <= 4) return '****';
+  return s.slice(0, 2) + '***' + s.slice(-3);
+}
+
+function escapeTelegramHtml_(val) {
+  return String(val === undefined || val === null ? '' : val)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function getNotificationSettingsSummary_() {
+  const props = PropertiesService.getScriptProperties();
+  const botToken = String(props.getProperty(TG_PROPS.BOT_TOKEN) || '').trim();
+  const chatId = String(props.getProperty(TG_PROPS.CHAT_ID) || '').trim();
+  const configured = Boolean(botToken && chatId);
+  return {
+    enabled: configured && props.getProperty(TG_PROPS.ENABLED) === 'true',
+    scope: props.getProperty(TG_PROPS.SCOPE) === 'review_only' ? 'review_only' : 'all',
+    skipTransfers: props.getProperty(TG_PROPS.SKIP_TRANSFERS) !== 'false',
+    budgetAlertEnabled: configured && props.getProperty(TG_PROPS.BUDGET_ALERT_ENABLED) === 'true',
+    configured: configured,
+    chatIdMasked: maskChatId_(chatId)
+  };
+}
+
+function saveNotificationSettings_(payload) {
+  const props = PropertiesService.getScriptProperties();
+
+  if (payload && payload.clearCredentials) {
+    props.deleteProperty(TG_PROPS.BOT_TOKEN);
+    props.deleteProperty(TG_PROPS.CHAT_ID);
+    props.setProperties({
+      [TG_PROPS.ENABLED]: 'false',
+      [TG_PROPS.BUDGET_ALERT_ENABLED]: 'false'
+    });
+    return { ok: true, notifications: getNotificationSettingsSummary_() };
+  }
+
+  const incomingToken = String((payload && payload.botToken) || '').trim();
+  const incomingChatId = String((payload && payload.chatId) || '').trim();
+  const existingToken = String(props.getProperty(TG_PROPS.BOT_TOKEN) || '').trim();
+  const existingChatId = String(props.getProperty(TG_PROPS.CHAT_ID) || '').trim();
+
+  if (incomingToken && !/^\d+:[A-Za-z0-9_-]+$/.test(incomingToken)) {
+    throw new Error('Telegram Bot Token 格式不正確（應類似 123456789:AAH...）');
+  }
+  if (incomingChatId && !/^-?\d+$/.test(incomingChatId)) {
+    throw new Error('Telegram Chat ID 必須為數字');
+  }
+
+  const finalToken = incomingToken || existingToken;
+  const finalChatId = incomingChatId || existingChatId;
+
+  const nextEnabled = (payload && payload.enabled !== undefined)
+    ? Boolean(payload.enabled)
+    : props.getProperty(TG_PROPS.ENABLED) === 'true';
+  const nextBudgetAlert = (payload && payload.budgetAlertEnabled !== undefined)
+    ? Boolean(payload.budgetAlertEnabled)
+    : props.getProperty(TG_PROPS.BUDGET_ALERT_ENABLED) === 'true';
+
+  if ((nextEnabled || nextBudgetAlert) && (!finalToken || !finalChatId)) {
+    throw new Error('請先填入 Telegram Bot Token 同 Chat ID');
+  }
+
+  const updates = {};
+  if (incomingToken) updates[TG_PROPS.BOT_TOKEN] = incomingToken;
+  if (incomingChatId) updates[TG_PROPS.CHAT_ID] = incomingChatId;
+  if (payload && payload.enabled !== undefined) {
+    updates[TG_PROPS.ENABLED] = nextEnabled ? 'true' : 'false';
+  }
+  if (payload && payload.scope !== undefined) {
+    updates[TG_PROPS.SCOPE] = payload.scope === 'review_only' ? 'review_only' : 'all';
+  }
+  if (payload && payload.skipTransfers !== undefined) {
+    updates[TG_PROPS.SKIP_TRANSFERS] = payload.skipTransfers ? 'true' : 'false';
+  }
+  if (payload && payload.budgetAlertEnabled !== undefined) {
+    updates[TG_PROPS.BUDGET_ALERT_ENABLED] = nextBudgetAlert ? 'true' : 'false';
+  }
+
+  if (Object.keys(updates).length > 0) {
+    props.setProperties(updates);
+  }
+
+  return { ok: true, notifications: getNotificationSettingsSummary_() };
+}
+
+function testTelegramNotification_(payload) {
+  const props = PropertiesService.getScriptProperties();
+  const botToken = String((payload && payload.botToken) || props.getProperty(TG_PROPS.BOT_TOKEN) || '').trim();
+  const chatId = String((payload && payload.chatId) || props.getProperty(TG_PROPS.CHAT_ID) || '').trim();
+
+  if (!botToken || !chatId) {
+    throw new Error('尚未設定 Telegram Bot Token 或 Chat ID');
+  }
+
+  const nowStr = Utilities.formatDate(new Date(), 'Asia/Hong_Kong', 'yyyy-MM-dd HH:mm');
+  const msg = [
+    '✅ <b>Auto Ledger 測試通知成功</b>',
+    '',
+    '你的 iPhone Telegram 自動入帳通知已成功連線！',
+    '時間：' + escapeTelegramHtml_(nowStr) + ' (HKT)'
+  ].join('\n');
+
+  sendTelegramMessage_(botToken, chatId, msg);
+  return { ok: true, message: '測試通知已發送至 Telegram！請檢查 iPhone 通知。' };
+}
+
+function sendTelegramMessage_(botToken, chatId, htmlText) {
+  const cleanToken = String(botToken || '').trim();
+  const cleanChatId = String(chatId || '').trim();
+  if (!/^\d+:[A-Za-z0-9_-]+$/.test(cleanToken)) {
+    throw new Error('Telegram Bot Token 格式不正確（應類似 123456789:AAH...）');
+  }
+  if (!/^-?\d+$/.test(cleanChatId)) {
+    throw new Error('Telegram Chat ID 必須為數字');
+  }
+
+  const url = 'https://api.telegram.org/bot' + cleanToken + '/sendMessage';
+  const res = UrlFetchApp.fetch(url, {
+    method: 'post',
+    contentType: 'application/json',
+    muteHttpExceptions: true,
+    payload: JSON.stringify({
+      chat_id: cleanChatId,
+      text: htmlText,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true
+    })
+  });
+
+  const code = res.getResponseCode();
+  let data = null;
+  try {
+    data = JSON.parse(res.getContentText() || '{}');
+  } catch (e) {
+    data = {};
+  }
+
+  if (code !== 200 || !data.ok) {
+    const desc = String(data.description || ('HTTP ' + code));
+    if (code === 401 || /unauthorized/i.test(desc)) {
+      throw new Error('Telegram Bot Token 無效，請檢查從 @BotFather 複製的 Token');
+    }
+    if (/chat not found/i.test(desc)) {
+      throw new Error('找不到 Telegram Chat ID，請先點入你的 Bot 對話按 Start 再重試');
+    }
+    if (/bot was blocked/i.test(desc)) {
+      throw new Error('Bot 已被封鎖，請先在 Telegram 解除封鎖後再重試');
+    }
+    throw new Error('Telegram 發送失敗：' + desc);
+  }
+  return data;
+}
+
+function formatSourceLabel_(source) {
+  const map = {
+    apple_pay: 'Apple Pay',
+    octopus: '八達通',
+    email: '銀行電郵',
+    sms: '銀行短訊',
+    fps: '轉數快 FPS',
+    recurring: '每月固定支出',
+    manual: '手動記帳'
+  };
+  return map[source] || source || '自動入帳';
+}
+
+function notifyNewTransactionIfEnabled_(tx) {
+  if (!tx) return;
+  const props = PropertiesService.getScriptProperties();
+  const botToken = String(props.getProperty(TG_PROPS.BOT_TOKEN) || '').trim();
+  const chatId = String(props.getProperty(TG_PROPS.CHAT_ID) || '').trim();
+  if (!botToken || !chatId) return;
+  if (props.getProperty(TG_PROPS.ENABLED) !== 'true') return;
+
+  const skipTransfers = props.getProperty(TG_PROPS.SKIP_TRANSFERS) !== 'false';
+  if (skipTransfers && tx.type === 'transfer') return;
+
+  const scope = props.getProperty(TG_PROPS.SCOPE) === 'review_only' ? 'review_only' : 'all';
+  if (scope === 'review_only' && tx.status !== 'needs_review') return;
+
+  let header = '💳 <b>自動入帳</b>';
+  if (tx.status === 'needs_review') {
+    header = '⚠️ <b>待核對自動入帳</b>';
+  } else if (tx.type === 'income') {
+    header = '💰 <b>自動入帳（收入）</b>';
+  } else if (tx.type === 'transfer') {
+    header = '🔄 <b>自動入帳（內部轉帳）</b>';
+  }
+
+  const currency = String(tx.currency || 'HKD').toUpperCase();
+  const amtOrig = Number(tx.amount_orig) || 0;
+  const amtHkd = Number(tx.amount_hkd) || 0;
+  const amountLine = currency !== 'HKD'
+    ? (currency + ' ' + amtOrig.toFixed(2) + ' (≈ HK$' + amtHkd.toFixed(2) + ')')
+    : ('HK$' + amtHkd.toFixed(2));
+
+  const timePart = String(tx.timestamp || '').length >= 16
+    ? String(tx.timestamp).slice(0, 16).replace('T', ' ')
+    : String(tx.date || '');
+
+  const lines = [
+    header,
+    '商戶：<b>' + escapeTelegramHtml_(tx.merchant || '未知商戶') + '</b>',
+    '金額：<b>' + escapeTelegramHtml_(amountLine) + '</b>',
+    '分類：' + escapeTelegramHtml_(tx.category || '其他'),
+    '來源：' + escapeTelegramHtml_(tx.payment_method || formatSourceLabel_(tx.source)),
+    '時間：' + escapeTelegramHtml_(timePart)
+  ];
+  if (tx.note) {
+    lines.push('備註：' + escapeTelegramHtml_(tx.note));
+  }
+
+  sendTelegramMessage_(botToken, chatId, lines.join('\n'));
+}
+
+function checkAndNotifyBudgetAlert_(tx) {
+  if (!tx || tx.type !== 'expense' || !tx.category) return;
+  const props = PropertiesService.getScriptProperties();
+  const botToken = String(props.getProperty(TG_PROPS.BOT_TOKEN) || '').trim();
+  const chatId = String(props.getProperty(TG_PROPS.CHAT_ID) || '').trim();
+  if (!botToken || !chatId) return;
+  if (props.getProperty(TG_PROPS.BUDGET_ALERT_ENABLED) !== 'true') return;
+
+  const budgets = readObjects_(SHEETS.BUDGETS);
+  let limit = 0;
+  for (let i = 0; i < budgets.length; i++) {
+    if (budgets[i].category === tx.category) {
+      limit = Number(budgets[i].monthly_limit_hkd) || 0;
+      break;
+    }
+  }
+  if (limit <= 0) return;
+
+  const ym = String(tx.date || formatDateHkt_(new Date())).slice(0, 7);
+  const allTx = readObjects_(SHEETS.TX);
+  let spent = 0;
+  for (let i = 0; i < allTx.length; i++) {
+    const row = allTx[i];
+    if (row.type !== 'expense') continue;
+    if (row.category !== tx.category) continue;
+    if (String(row.date || '').indexOf(ym) !== 0) continue;
+    spent += Number(row.my_share_hkd !== '' && row.my_share_hkd !== undefined ? row.my_share_hkd : row.amount_hkd) || 0;
+  }
+
+  const pct = (spent / limit) * 100;
+  if (pct < 80) return;
+
+  const level = pct >= 100 ? 100 : 80;
+  let sentMap = {};
+  try {
+    sentMap = JSON.parse(props.getProperty(TG_PROPS.BUDGET_ALERTS_SENT) || '{}') || {};
+  } catch (e) {
+    sentMap = {};
+  }
+
+  // Keep only current month to avoid property bloat
+  const monthSent = (sentMap[ym] && typeof sentMap[ym] === 'object') ? sentMap[ym] : {};
+  const key = tx.category + ':' + level;
+  if (monthSent[key]) return;
+
+  const title = level >= 100
+    ? '🚨 <b>分類預算已超支（' + pct.toFixed(0) + '%）</b>'
+    : '⚠️ <b>分類預算提醒（已達 ' + pct.toFixed(0) + '%）</b>';
+
+  const msg = [
+    title,
+    '分類：<b>' + escapeTelegramHtml_(tx.category) + '</b>（' + escapeTelegramHtml_(ym) + '）',
+    '本月累計：<b>HK$' + spent.toFixed(2) + '</b> / HK$' + limit.toFixed(0),
+    '最新入帳：' + escapeTelegramHtml_(tx.merchant || '') + ' HK$' + (Number(tx.my_share_hkd || tx.amount_hkd) || 0).toFixed(2)
+  ].join('\n');
+
+  sendTelegramMessage_(botToken, chatId, msg);
+
+  monthSent[key] = true;
+  if (level >= 100) {
+    monthSent[tx.category + ':80'] = true;
+  }
+  const nextSentMap = {};
+  nextSentMap[ym] = monthSent;
+  props.setProperty(TG_PROPS.BUDGET_ALERTS_SENT, JSON.stringify(nextSentMap));
+}
+
