@@ -65,7 +65,10 @@ export function stripEmailBoilerplate(raw) {
     /\n\s*please do not reply to this email/i,
     /\n\s*請勿回覆此電郵/,
     /\n\s*please log on to hsbc online/i,
-    /\n\s*©\s*copyright\.?\s*the hongkong/i
+    /\n\s*©\s*copyright\.?\s*the hongkong/i,
+    /\n\s*如需協助，請致電本行客戶服務熱線/,
+    /\n\s*多謝使用本行服務/,
+    /\n\s*創興銀行\s*謹啟/
   ];
 
   for (const marker of footerMarkers) {
@@ -115,7 +118,7 @@ export function isNonTransactionEmail(text, subject = '', sender = '') {
 function extractCurrencyAmount(str) {
   if (!str) return null;
   const m =
-    str.match(/(HKD|USD|JPY|GBP|EUR|TWD|CNY|RMB)\s*([\d,]+(?:\.\d{1,2})?)/i) ||
+    str.match(/(HKD|USD|JPY|GBP|EUR|TWD|CNY|RMB|KRW|THB|SGD|AUD)\s*([\d,]+(?:\.\d{1,2})?)/i) ||
     str.match(/(?:HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
   if (!m) return null;
   const currency = m[2] ? m[1].toUpperCase().replace('RMB', 'CNY') : 'HKD';
@@ -324,20 +327,29 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
     };
   }
 
-  // 4. HSBC Outgoing Payment Transfer / FPS
+  // 4. HSBC / Chong Hing Bank Outgoing Payment Transfer / FPS
   if (
     /successful\s+payment\s+transfer|付款轉賬成功/i.test(full) ||
     ((lower.includes('faster payment') || lower.includes('fps') || full.includes('轉數快')) &&
       /credited|received|存入|收到|debited|transferred|轉出|轉賬/i.test(full))
   ) {
-    const amtLine = cleanBody.match(/(?:payment\s+amount|付款金額)[:：\s]*\n?\s*(?:[A-Z]{3}\s*[\d,.]+|HK\$[\d,.]+)/i);
+    const amtLine = cleanBody.match(/(?:^|\n)(?:payment\s+amount|付款金額|金額)[:：\s]*\n?\s*(?:[A-Z]{3}\s*[\d,.]+|HK\$[\d,.]+)/i);
     const amt = (amtLine && extractCurrencyAmount(amtLine[0])) || extractCurrencyAmount(full);
     if (!amt) return null;
 
-    const isIncoming = /credited|received|存入|收到/i.test(full) && !/debited|payee\s+name/i.test(full);
+    const isChongHing = senderLower.includes('chbank') || /chong\s+hing\s+bank|創興銀行/i.test(`${full}\n${text || ''}`);
+    const isIncoming = /credited|received|存入|收到/i.test(full) && !/debited|payee\s+name|收款人|轉賬至|支付/i.test(full);
     const partyMatch =
-      cleanBody.match(/(?:payee\s+name|收款人|付款人)[:：\s]+([^\n\r]+)/i) ||
-      full.match(/(?:to|from|收款人|付款人)[:\s]+([^\n\r,]+)/i);
+      cleanBody.match(/(?:payee\s+name|收款人姓名|收款人|付款人姓名|付款人)[:：\s]+([^\n\r]+)/i) ||
+      full.match(/(?:to|from|收款人姓名|收款人|付款人姓名|付款人)[:：\s]+([^\n\r,]+)/i);
+
+    const noteParts = [];
+    const targetMatch = cleanBody.match(/(?:^|\n)轉賬至[:：\s]+([^\n\r]+)/i);
+    if (targetMatch) noteParts.push(`轉賬至 ${targetMatch[1].trim()}`);
+    const feeMatch = cleanBody.match(/(?:^|\n)手續費[:：\s]+(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
+    if (feeMatch && parseFloat(feeMatch[1].replace(/,/g, '')) > 0) {
+      noteParts.push(`手續費 HK$${feeMatch[1]}`);
+    }
 
     return {
       source: 'fps',
@@ -346,9 +358,10 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
       merchant_raw: full.slice(0, 160),
       amount_orig: amt.amount,
       currency: amt.currency,
-      payment_method: 'HSBC FPS',
+      payment_method: isChongHing ? '創興銀行 FPS' : 'HSBC FPS',
       category_hint: isIncoming ? '收入' : undefined,
-      status_hint: 'needs_review'
+      status_hint: 'needs_review',
+      note: noteParts.join(' · ')
     };
   }
 
@@ -711,3 +724,51 @@ export function generateLocalInsights(currentStats, prevStats, transactions = []
 
   return insights;
 }
+
+/**
+ * Determine whether an automatically recorded transaction should trigger a push notification.
+ */
+export function shouldNotifyTransaction(tx, settings = {}) {
+  if (!tx || !settings || !settings.enabled) return false;
+  if (settings.skipTransfers !== false && tx.type === 'transfer') return false;
+  if (settings.scope === 'review_only' && tx.status !== 'needs_review') return false;
+  return true;
+}
+
+/**
+ * Check if a category's monthly net spend crossed a new budget threshold (e.g. 80% or 100%)
+ * that has not yet been alerted for this yearMonth.
+ * Returns { category, yearMonth, spent, limit, pct, threshold } or null.
+ */
+export function computeBudgetAlertCrossing(transactions = [], budgets = [], yearMonth, category, sentMap = {}) {
+  if (!yearMonth || !category) return null;
+  const budgetObj = budgets.find((b) => b.category === category);
+  const limit = budgetObj ? Number(budgetObj.monthly_limit_hkd) : 0;
+  if (!limit || limit <= 0) return null;
+
+  const warnThreshold = Number(budgetObj.alert_threshold_pct) || 80;
+  let spent = 0;
+  for (const t of transactions) {
+    if (!(t.date || '').startsWith(yearMonth)) continue;
+    if (t.category !== category) continue;
+    if (t.type === 'expense') {
+      spent += t.my_share_hkd !== undefined ? Number(t.my_share_hkd) : calculateNetShare(t.amount_hkd, t.recovered_hkd);
+    } else if (t.type === 'refund') {
+      spent -= Number(t.amount_hkd) || 0;
+    }
+  }
+  spent = Math.round(Math.max(0, spent) * 100) / 100;
+  const pct = Math.round((spent / limit) * 1000) / 10;
+
+  let level = 0;
+  if (pct >= 100) level = 100;
+  else if (pct >= warnThreshold) level = warnThreshold;
+  if (level === 0) return null;
+
+  const key = `${yearMonth}_${category}`;
+  const prevLevel = Number(sentMap[key]) || 0;
+  if (level <= prevLevel) return null;
+
+  return { category, yearMonth, spent, limit, pct, threshold: level, key };
+}
+

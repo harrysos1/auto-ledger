@@ -177,11 +177,16 @@ function doPost(e) {
   try {
     const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
     const body = JSON.parse(raw);
+    const safeLog = Object.assign({}, body, { token: body.token ? '***' : '' });
+    console.log('doPost received:', JSON.stringify(safeLog));
     verifyToken_(body.token);
     const action = body.action || 'ingest';
     const payload = body.payload !== undefined ? body.payload : body;
-    return jsonResponse_(routeAction_(action, payload));
+    const result = routeAction_(action, payload);
+    console.log('doPost result:', JSON.stringify({ ok: result.ok, action: result.action, skipped: result.skipped, reason: result.reason }));
+    return jsonResponse_(result);
   } catch (err) {
+    console.error('doPost error:', err.message);
     return jsonResponse_({ ok: false, error: err.message });
   }
 }
@@ -461,12 +466,15 @@ function extractCleanEmailText_(msg) {
     .replace(/&quot;/gi, '"');
 }
 
+const GMAIL_SENDER_QUERY =
+  'from:(no-reply-payme@notification.hsbc.com.hk OR HSBC_CNP@notification.hsbc.com.hk OR HSBC@notification.hsbc.com.hk OR @chbank.com OR @chbank.com.hk)';
+
 function syncHsbcPaymeEmails() {
   const labelName = 'AutoLedger/Processed';
   let label = GmailApp.getUserLabelByName(labelName);
   if (!label) label = GmailApp.createLabel(labelName);
 
-  const query = 'from:(no-reply-payme@notification.hsbc.com.hk OR HSBC_CNP@notification.hsbc.com.hk OR HSBC@notification.hsbc.com.hk) -label:' + labelName + ' newer_than:7d';
+  const query = GMAIL_SENDER_QUERY + ' -label:' + labelName + ' newer_than:7d';
   const threads = GmailApp.search(query, 0, 25);
 
   let added = 0;
@@ -510,7 +518,7 @@ function reprocessRecentEmails(days) {
   const labelName = 'AutoLedger/Processed';
   const label = GmailApp.getUserLabelByName(labelName);
   if (label) {
-    const query = 'from:(no-reply-payme@notification.hsbc.com.hk OR HSBC_CNP@notification.hsbc.com.hk OR HSBC@notification.hsbc.com.hk) label:' + labelName + ' newer_than:' + lookback + 'd';
+    const query = GMAIL_SENDER_QUERY + ' label:' + labelName + ' newer_than:' + lookback + 'd';
     const threads = GmailApp.search(query, 0, 50);
     for (let i = 0; i < threads.length; i++) {
       threads[i].removeLabel(label);
@@ -537,7 +545,10 @@ function stripEmailBoilerplate_(raw) {
     /\n\s*please do not reply to this email/i,
     /\n\s*請勿回覆此電郵/,
     /\n\s*please log on to hsbc online/i,
-    /\n\s*©\s*copyright\.?\s*the hongkong/i
+    /\n\s*©\s*copyright\.?\s*the hongkong/i,
+    /\n\s*如需協助，請致電本行客戶服務熱線/,
+    /\n\s*多謝使用本行服務/,
+    /\n\s*創興銀行\s*謹啟/
   ];
 
   for (let i = 0; i < footerMarkers.length; i++) {
@@ -727,18 +738,28 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
     ((lower.indexOf('faster payment') !== -1 || lower.indexOf('fps') !== -1 || full.indexOf('轉數快') !== -1) &&
       /credited|received|存入|收到|debited|transferred|轉出|轉賬/i.test(full))
   ) {
-    const amtLine = cleanBody.match(/(?:payment\s+amount|付款金額)[:：\s]*\n?\s*(?:[A-Z]{3}\s*[\d,.]+|HK\$[\d,.]+)/i);
+    const amtLine = cleanBody.match(/(?:^|\n)(?:payment\s+amount|付款金額|金額)[:：\s]*\n?\s*(?:[A-Z]{3}\s*[\d,.]+|HK\$[\d,.]+)/i);
     const amt = (amtLine && extractCurrencyAmount_(amtLine[0])) || extractCurrencyAmount_(full);
     if (!amt) return null;
 
-    const isIncoming = /credited|received|存入|收到/i.test(full) && !/debited|payee\s+name/i.test(full);
-    const partyMatch = cleanBody.match(/(?:payee\s+name|收款人|付款人)[:：\s]+([^\n\r]+)/i)
-      || full.match(/(?:to|from|收款人|付款人)[:\s]+([^\n\r,]+)/i);
+    const isChongHing = senderLower.indexOf('chbank') !== -1 || /chong\s+hing\s+bank|創興銀行/i.test(full + '\n' + String(text || ''));
+    const isIncoming = /credited|received|存入|收到/i.test(full) && !/debited|payee\s+name|收款人|轉賬至|支付/i.test(full);
+    const partyMatch = cleanBody.match(/(?:payee\s+name|收款人姓名|收款人|付款人姓名|付款人)[:：\s]+([^\n\r]+)/i)
+      || full.match(/(?:to|from|收款人姓名|收款人|付款人姓名|付款人)[:：\s]+([^\n\r,]+)/i);
+
+    const noteParts = [];
+    const targetMatch = cleanBody.match(/(?:^|\n)轉賬至[:：\s]+([^\n\r]+)/i);
+    if (targetMatch) noteParts.push('轉賬至 ' + targetMatch[1].trim());
+    const feeMatch = cleanBody.match(/(?:^|\n)手續費[:：\s]+(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
+    if (feeMatch && parseAmount_(feeMatch[1]) > 0) noteParts.push('手續費 HK$' + feeMatch[1]);
+
     return {
       source: 'fps', type: isIncoming ? 'income' : 'expense',
       merchant: partyMatch ? normalizeMerchant_(partyMatch[1]) : (isIncoming ? 'FPS 轉數快入帳' : 'FPS 轉數快轉出'),
       merchant_raw: full.slice(0, 160), amount_orig: amt.amount, currency: amt.currency,
-      payment_method: 'HSBC FPS', category_hint: isIncoming ? '收入' : '', status_hint: 'needs_review'
+      payment_method: isChongHing ? '創興銀行 FPS' : 'HSBC FPS',
+      category_hint: isIncoming ? '收入' : '', status_hint: 'needs_review',
+      note: noteParts.join(' · ')
     };
   }
 
@@ -979,9 +1000,9 @@ function detectTransferType_(merchant, rawText) {
 }
 
 function parseAmount_(val) {
-  if (typeof val === 'number') return val;
+  if (typeof val === 'number') return Math.abs(val);
   const cleaned = String(val || '').replace(/[^0-9.-]/g, '');
-  return parseFloat(cleaned) || 0;
+  return Math.abs(parseFloat(cleaned) || 0);
 }
 
 function formatDateHkt_(dateObj) {

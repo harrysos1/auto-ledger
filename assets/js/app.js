@@ -2,6 +2,8 @@ import {
   CATEGORIES,
   CURRENCIES,
   PAYMENT_SOURCES,
+  QUICK_CURRENCIES,
+  formatCurrencyAmount,
   formatHKD,
   getCategoryMeta,
   getSourceMeta,
@@ -15,6 +17,8 @@ import {
 } from './parser-core.js';
 import {
   LedgerApi,
+  getDefaultFxRates,
+  getDefaultNotificationSettings,
   getStoredConfig,
   hashPin,
   resetDemoState,
@@ -55,7 +59,12 @@ const state = {
   rules: [],
   budgets: [],
   recurring: [],
+  fxRates: getDefaultFxRates(),
+  notifications: getDefaultNotificationSettings(),
   liveInsights: null,
+  batchMode: false,
+  selectedTxIds: new Set(),
+  isSyncing: false,
   filters: {
     search: '',
     category: 'all',
@@ -71,6 +80,68 @@ const state = {
     includeTransfers: false
   }
 };
+
+function renderCurrencyPicker(prefix, currentCode = 'HKD') {
+  const cur = String(currentCode || 'HKD').toUpperCase();
+  const otherCodes = Object.keys(CURRENCIES).filter((c) => !QUICK_CURRENCIES.includes(c));
+  const isOther = !QUICK_CURRENCIES.includes(cur);
+
+  return `
+    <div class="currency-picker" id="${prefix}-currency-picker">
+      ${QUICK_CURRENCIES.map((code) => {
+        const meta = CURRENCIES[code];
+        const tag = code === 'HKD' ? 'HKD' : `${code} ${meta.symbol}`;
+        return `<button class="currency-pill ${cur === code ? 'active' : ''}" data-${prefix}-cur="${code}" type="button">${tag}</button>`;
+      }).join('')}
+      <select id="${prefix}-currency-more" class="currency-more-select ${isOther ? 'active' : ''}" aria-label="其他幣別">
+        <option value="" ${!isOther ? 'selected' : ''}>其他 ▾</option>
+        ${otherCodes.map((code) => `<option value="${code}" ${cur === code ? 'selected' : ''}>${CURRENCIES[code].label}</option>`).join('')}
+      </select>
+    </div>
+  `;
+}
+
+function bindCurrencyPicker(prefix, initialCode, onChange) {
+  let activeCode = String(initialCode || 'HKD').toUpperCase();
+  const pills = document.querySelectorAll(`[data-${prefix}-cur]`);
+  const moreSel = document.getElementById(`${prefix}-currency-more`);
+
+  const syncVisual = (code) => {
+    activeCode = code;
+    const isQuick = QUICK_CURRENCIES.includes(code);
+    pills.forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset[`${prefix}Cur`] === code);
+    });
+    if (moreSel) {
+      moreSel.value = isQuick ? '' : code;
+      moreSel.classList.toggle('active', !isQuick);
+    }
+  };
+
+  pills.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset[`${prefix}Cur`];
+      syncVisual(next);
+      onChange(next);
+    });
+  });
+
+  if (moreSel) {
+    moreSel.addEventListener('change', (e) => {
+      if (!e.target.value) return;
+      syncVisual(e.target.value);
+      onChange(e.target.value);
+    });
+  }
+
+  return () => activeCode;
+}
+
+function exitBatchMode() {
+  state.batchMode = false;
+  state.selectedTxIds.clear();
+  document.body.classList.remove('batch-mode-active');
+}
 
 function showToast(msg, type = 'success') {
   const box = document.getElementById('toast-container');
@@ -105,6 +176,9 @@ function updateTopbarChrome() {
 }
 
 function setView(viewName) {
+  if (state.view === 'ledger' && viewName !== 'ledger') {
+    exitBatchMode();
+  }
   state.view = viewName;
   document.querySelectorAll('[data-view]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === viewName);
@@ -384,6 +458,15 @@ function renderOverview(root) {
 function renderLedger(root) {
   const rows = getFilteredTransactions();
   const f = state.filters;
+  const visibleIds = new Set(rows.map((r) => r.id));
+
+  // Keep selected set pruned to currently visible filtered transactions
+  for (const id of Array.from(state.selectedTxIds)) {
+    if (!visibleIds.has(id)) state.selectedTxIds.delete(id);
+  }
+  document.body.classList.toggle('batch-mode-active', state.batchMode);
+
+  const reviewRows = rows.filter((r) => r.status === 'needs_review');
 
   // Group by date
   const groups = new Map();
@@ -403,6 +486,32 @@ function renderLedger(root) {
   const srcOptions = ['<option value="all">全部來源</option>']
     .concat(Object.values(PAYMENT_SOURCES).map((s) => `<option value="${s.id}" ${f.source === s.id ? 'selected' : ''}>${s.label}</option>`))
     .join('');
+
+  const batchBannerHtml = state.batchMode
+    ? `
+      <div class="batch-toolbar">
+        <div class="batch-toolbar-left">
+          <span>批量管理模式</span>
+          <span class="tag aa num">已選 ${state.selectedTxIds.size} / ${rows.length} 筆</span>
+        </div>
+        <div class="batch-toolbar-actions">
+          <button id="btn-batch-select-all" class="btn btn-sm" type="button">全選目前列表</button>
+          ${reviewRows.length > 0 ? `<button id="btn-batch-select-review" class="btn btn-sm" type="button">全選待核對 (${reviewRows.length})</button>` : ''}
+          <button id="btn-batch-clear" class="btn btn-sm" type="button">取消全選</button>
+          <button id="btn-batch-exit" class="btn btn-sm" type="button">退出批量</button>
+        </div>
+      </div>
+    `
+    : (f.onlyReview && reviewRows.length > 0
+        ? `
+          <div class="batch-toolbar">
+            <div class="batch-toolbar-left">
+              <span>目前有 <strong>${reviewRows.length} 筆</strong> 待核對帳目，可單行按 ✓ 快速確認，或進入批量核對。</span>
+            </div>
+            <button id="btn-enter-batch-review" class="btn btn-sm btn-primary" type="button">一鍵全選批量核對</button>
+          </div>
+        `
+        : '');
 
   const listHtml = sortedDates.length
     ? sortedDates
@@ -427,6 +536,7 @@ function renderLedger(root) {
                   const isSplit = Number(t.recovered_hkd) > 0;
                   const isFx = t.currency && t.currency !== 'HKD';
                   const timeStr = t.timestamp && t.timestamp.length >= 16 ? t.timestamp.slice(11, 16) : '';
+                  const isSelected = state.batchMode && state.selectedTxIds.has(t.id);
 
                   let amtStr = `-${formatHKD(net)}`;
                   let amtClass = '';
@@ -442,8 +552,15 @@ function renderLedger(root) {
                   }
 
                   return `
-                  <div class="tx-row ${t.status === 'needs_review' ? 'needs-review' : ''}" data-tx-id="${escapeHtml(t.id)}">
+                  <div class="tx-row ${t.status === 'needs_review' ? 'needs-review' : ''} ${isSelected ? 'selected' : ''}" data-tx-id="${escapeHtml(t.id)}">
                     <div class="tx-left">
+                      ${
+                        state.batchMode
+                          ? `<span class="tx-checkbox" aria-hidden="true">
+                               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
+                             </span>`
+                          : ''
+                      }
                       <div class="tx-icon" style="background:${catMeta.bg};color:${catMeta.color};">
                         ${renderCategoryIcon(t.category, 18)}
                       </div>
@@ -459,15 +576,24 @@ function renderLedger(root) {
                           <span>·</span>
                           <span>${escapeHtml(srcMeta.label)}</span>
                           ${timeStr ? `<span>· ${timeStr}</span>` : ''}
-                          ${isFx ? `<span class="tag fx">${t.currency} ${Number(t.amount_orig).toLocaleString()}</span>` : ''}
+                          ${isFx ? `<span class="tag fx">${escapeHtml(t.currency)} ${Number(t.amount_orig).toLocaleString()}</span>` : ''}
                         </div>
                       </div>
                     </div>
-                    <div class="tx-right">
-                      <div class="tx-amount num ${amtClass}">${amtStr}</div>
+                    <div class="tx-right-wrap">
+                      <div class="tx-right">
+                        <div class="tx-amount num ${amtClass}">${amtStr}</div>
+                        ${
+                          isSplit
+                            ? `<div class="tx-sub-amount num"><span class="strike">${formatHKD(t.amount_hkd, { decimals: 0 })}</span>實付</div>`
+                            : ''
+                        }
+                      </div>
                       ${
-                        isSplit
-                          ? `<div class="tx-sub-amount num"><span class="strike">${formatHKD(t.amount_hkd, { decimals: 0 })}</span>實付</div>`
+                        !state.batchMode && t.status === 'needs_review'
+                          ? `<button class="tx-quick-approve" data-quick-approve="${escapeHtml(t.id)}" type="button" title="一鍵確認核對" aria-label="一鍵確認核對">
+                               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><polyline points="20 6 9 17 4 12"/></svg>
+                             </button>`
                           : ''
                       }
                     </div>
@@ -482,6 +608,28 @@ function renderLedger(root) {
         .join('')
     : `<div class="card empty-state">找不到符合篩選條件的帳目，試下清除搜尋或切換月份。</div>`;
 
+  const selectedRows = rows.filter((r) => state.selectedTxIds.has(r.id));
+  const selectedSum = selectedRows.reduce((acc, r) => acc + (Number(r.my_share_hkd ?? r.amount_hkd) || 0), 0);
+
+  const batchActionBarHtml =
+    state.batchMode && selectedRows.length > 0
+      ? `
+        <div class="batch-action-bar">
+          <div class="batch-action-bar-inner">
+            <div style="font-size:13px;font-weight:600;">
+              已選 <strong class="num">${selectedRows.length}</strong> 筆
+              <span class="num" style="color:var(--text-muted);margin-left:6px;">合計 ${formatHKD(selectedSum, { decimals: 0 })}</span>
+            </div>
+            <div class="batch-action-btns">
+              <button id="btn-batch-approve" class="btn btn-sm btn-primary" type="button">✓ 批量確認</button>
+              <button id="btn-batch-categorize" class="btn btn-sm" type="button">改分類 / 類型</button>
+              <button id="btn-batch-delete" class="btn btn-sm btn-danger" type="button">刪除</button>
+            </div>
+          </div>
+        </div>
+      `
+      : '';
+
   root.innerHTML = `
     <div class="card filter-bar">
       <div class="search-row">
@@ -493,10 +641,15 @@ function renderLedger(root) {
         <button class="chip ${f.onlyReview ? 'active' : ''}" id="chip-review" type="button">只看待核對</button>
         <button class="chip ${f.onlySplit ? 'active' : ''}" id="chip-split" type="button">只看 AA 拆帳</button>
         <button class="chip ${f.showTransfers ? 'active' : ''}" id="chip-transfers" type="button">顯示八達通增值/轉帳</button>
+        <button class="chip ${state.batchMode ? 'active' : ''}" id="chip-batch-mode" type="button">批量管理</button>
         <button class="chip" id="chip-reset-filters" type="button">重設篩選</button>
       </div>
     </div>
-    ${listHtml}
+    ${batchBannerHtml}
+    <div style="${state.batchMode && selectedRows.length > 0 ? 'padding-bottom:84px;' : ''}">
+      ${listHtml}
+    </div>
+    ${batchActionBarHtml}
   `;
 
   document.getElementById('ledger-search').addEventListener('input', (e) => {
@@ -523,10 +676,77 @@ function renderLedger(root) {
     state.filters.showTransfers = !state.filters.showTransfers;
     renderLedger(root);
   });
-  document.getElementById('chip-reset-filters').addEventListener('click', () => {
-    state.filters = { search: '', category: 'all', source: 'all', onlyReview: false, onlySplit: false, showTransfers: true };
+  document.getElementById('chip-batch-mode').addEventListener('click', () => {
+    if (state.batchMode) {
+      exitBatchMode();
+    } else {
+      state.batchMode = true;
+      state.selectedTxIds.clear();
+    }
     renderLedger(root);
   });
+  document.getElementById('chip-reset-filters').addEventListener('click', () => {
+    state.filters = { search: '', category: 'all', source: 'all', onlyReview: false, onlySplit: false, showTransfers: true };
+    exitBatchMode();
+    renderLedger(root);
+  });
+
+  const enterBatchReviewBtn = document.getElementById('btn-enter-batch-review');
+  if (enterBatchReviewBtn) {
+    enterBatchReviewBtn.addEventListener('click', () => {
+      state.batchMode = true;
+      state.selectedTxIds = new Set(reviewRows.map((r) => r.id));
+      renderLedger(root);
+    });
+  }
+
+  const selectAllBtn = document.getElementById('btn-batch-select-all');
+  if (selectAllBtn) {
+    selectAllBtn.addEventListener('click', () => {
+      state.selectedTxIds = new Set(rows.map((r) => r.id));
+      renderLedger(root);
+    });
+  }
+  const selectReviewBtn = document.getElementById('btn-batch-select-review');
+  if (selectReviewBtn) {
+    selectReviewBtn.addEventListener('click', () => {
+      state.selectedTxIds = new Set(reviewRows.map((r) => r.id));
+      renderLedger(root);
+    });
+  }
+  const clearSelBtn = document.getElementById('btn-batch-clear');
+  if (clearSelBtn) {
+    clearSelBtn.addEventListener('click', () => {
+      state.selectedTxIds.clear();
+      renderLedger(root);
+    });
+  }
+  const exitBatchBtn = document.getElementById('btn-batch-exit');
+  if (exitBatchBtn) {
+    exitBatchBtn.addEventListener('click', () => {
+      exitBatchMode();
+      renderLedger(root);
+    });
+  }
+
+  const approveBatchBtn = document.getElementById('btn-batch-approve');
+  if (approveBatchBtn) {
+    approveBatchBtn.addEventListener('click', () => {
+      openBatchApproveModal(Array.from(state.selectedTxIds));
+    });
+  }
+  const catBatchBtn = document.getElementById('btn-batch-categorize');
+  if (catBatchBtn) {
+    catBatchBtn.addEventListener('click', () => {
+      openBatchCategorizeModal(Array.from(state.selectedTxIds));
+    });
+  }
+  const delBatchBtn = document.getElementById('btn-batch-delete');
+  if (delBatchBtn) {
+    delBatchBtn.addEventListener('click', () => {
+      confirmBatchDelete(Array.from(state.selectedTxIds));
+    });
+  }
 
   bindTxRowClicks();
 }
@@ -546,11 +766,213 @@ function renderLedgerListOnly() {
 }
 
 function bindTxRowClicks() {
+  document.querySelectorAll('[data-quick-approve]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.quickApprove;
+      btn.disabled = true;
+      try {
+        const res = await LedgerApi.updateTransaction(id, { status: 'verified' }, false, state.fxRates);
+        const idx = state.transactions.findIndex((item) => item.id === id);
+        if (idx !== -1 && res.transaction) state.transactions[idx] = res.transaction;
+        updateTopbarChrome();
+        renderCurrentView();
+        showToast('已確認核對該筆帳目');
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message || '確認失敗', 'error');
+      }
+    });
+  });
+
   document.querySelectorAll('[data-tx-id]').forEach((row) => {
     row.addEventListener('click', () => {
-      const tx = state.transactions.find((t) => t.id === row.dataset.txId);
+      const id = row.dataset.txId;
+      if (state.batchMode) {
+        if (state.selectedTxIds.has(id)) state.selectedTxIds.delete(id);
+        else state.selectedTxIds.add(id);
+        renderLedger(document.getElementById('view-root'));
+        return;
+      }
+      const tx = state.transactions.find((t) => t.id === id);
       if (tx) openEditModal(tx);
     });
+  });
+}
+
+function mergeBatchUpdatedTransactions(updatedList) {
+  if (!Array.isArray(updatedList)) return;
+  const byId = new Map(updatedList.map((t) => [t.id, t]));
+  state.transactions = state.transactions.map((t) => byId.get(t.id) || t);
+}
+
+function openBatchApproveModal(ids) {
+  if (!ids.length) return;
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">批量確認核對 (${ids.length} 筆)</h3>
+      <button id="modal-close" class="icon-btn" type="button">✕</button>
+    </div>
+    <p style="margin:0 0 14px;font-size:13px;line-height:1.55;color:var(--text-secondary);">
+      將所選的 <strong>${ids.length} 筆</strong> 帳目標記為「已核對」，保留各自現有的分類與類型。
+    </p>
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);margin-bottom:18px;cursor:pointer;">
+      <input id="batch-approve-learn" type="checkbox" />
+      同時記住這些商戶的分類規則（僅套用於支出／轉帳）
+    </label>
+    <div style="display:flex;gap:10px;">
+      <button id="btn-batch-approve-cancel" class="btn" style="flex:1;" type="button">取消</button>
+      <button id="btn-batch-approve-go" class="btn btn-primary" style="flex:1;" type="button">確認標記已核對</button>
+    </div>
+  `);
+
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+  document.getElementById('btn-batch-approve-cancel').addEventListener('click', closeModal);
+  document.getElementById('btn-batch-approve-go').addEventListener('click', async () => {
+    const goBtn = document.getElementById('btn-batch-approve-go');
+    goBtn.disabled = true;
+    goBtn.textContent = '處理中...';
+    try {
+      const learnRule = document.getElementById('batch-approve-learn').checked;
+      const res = await LedgerApi.batchUpdateTransactions(ids, { status: 'verified' }, learnRule);
+      mergeBatchUpdatedTransactions(res.transactions);
+      if (res.rules) state.rules = res.rules;
+      exitBatchMode();
+      closeModal();
+      updateTopbarChrome();
+      renderCurrentView();
+      showToast(`已批量確認 ${res.updatedCount ?? ids.length} 筆帳目`);
+    } catch (err) {
+      goBtn.disabled = false;
+      goBtn.textContent = '確認標記已核對';
+      showToast(err.message || '批量確認失敗', 'error');
+    }
+  });
+}
+
+function openBatchCategorizeModal(ids) {
+  if (!ids.length) return;
+  let pickedType = 'keep';
+  let pickedCat = '餐飲';
+
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">批量修改分類 / 類型 (${ids.length} 筆)</h3>
+      <button id="modal-close" class="icon-btn" type="button">✕</button>
+    </div>
+
+    <div style="margin-bottom:14px;">
+      <div class="field-label" style="margin-bottom:8px;">帳目類型</div>
+      <div class="chip-row">
+        <button class="chip active" data-btype="keep" type="button">維持原本類型</button>
+        <button class="chip" data-btype="expense" type="button">支出</button>
+        <button class="chip" data-btype="transfer" type="button">內部轉帳</button>
+        <button class="chip" data-btype="income" type="button">收入</button>
+        <button class="chip" data-btype="refund" type="button">退款</button>
+      </div>
+    </div>
+
+    <div id="batch-cat-section" style="margin-bottom:14px;">
+      <div class="field-label" style="margin-bottom:8px;">目標分類</div>
+      <div class="chip-row">
+        ${CATEGORIES.map((c) => `<button class="chip ${pickedCat === c.id ? 'active' : ''}" data-bcat="${c.id}" type="button">${c.label}</button>`).join('')}
+      </div>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:18px;">
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);cursor:pointer;">
+        <input id="batch-cat-verify" type="checkbox" checked />
+        同時標記為已核對
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);cursor:pointer;">
+        <input id="batch-cat-learn" type="checkbox" />
+        記住這些商戶的新分類規則（下次自動套用）
+      </label>
+    </div>
+
+    <div style="display:flex;gap:10px;">
+      <button id="btn-batch-cat-cancel" class="btn" style="flex:1;" type="button">取消</button>
+      <button id="btn-batch-cat-go" class="btn btn-primary" style="flex:1;" type="button">套用至 ${ids.length} 筆</button>
+    </div>
+  `);
+
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+  document.getElementById('btn-batch-cat-cancel').addEventListener('click', closeModal);
+
+  document.querySelectorAll('[data-btype]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      pickedType = btn.dataset.btype;
+      document.querySelectorAll('[data-btype]').forEach((b) => b.classList.toggle('active', b === btn));
+      const catSec = document.getElementById('batch-cat-section');
+      catSec.style.display = pickedType === 'transfer' || pickedType === 'income' ? 'none' : 'block';
+    });
+  });
+
+  document.querySelectorAll('[data-bcat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      pickedCat = btn.dataset.bcat;
+      document.querySelectorAll('[data-bcat]').forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  document.getElementById('btn-batch-cat-go').addEventListener('click', async () => {
+    const goBtn = document.getElementById('btn-batch-cat-go');
+    goBtn.disabled = true;
+    goBtn.textContent = '更新中...';
+    try {
+      const updates = {};
+      if (pickedType !== 'keep') updates.type = pickedType;
+      if (pickedType === 'transfer') updates.category = '內部轉帳';
+      else if (pickedType === 'income') updates.category = '收入';
+      else updates.category = pickedCat;
+
+      if (document.getElementById('batch-cat-verify').checked) {
+        updates.status = 'verified';
+      }
+      const learnRule = document.getElementById('batch-cat-learn').checked;
+      const res = await LedgerApi.batchUpdateTransactions(ids, updates, learnRule);
+      mergeBatchUpdatedTransactions(res.transactions);
+      if (res.rules) state.rules = res.rules;
+      exitBatchMode();
+      closeModal();
+      updateTopbarChrome();
+      renderCurrentView();
+      showToast(`已批量更新 ${res.updatedCount ?? ids.length} 筆帳目`);
+    } catch (err) {
+      goBtn.disabled = false;
+      goBtn.textContent = `套用至 ${ids.length} 筆`;
+      showToast(err.message || '批量更新失敗', 'error');
+    }
+  });
+}
+
+function confirmBatchDelete(ids) {
+  if (!ids.length) return;
+  const targets = state.transactions.filter((t) => ids.includes(t.id));
+  const totalHkd = targets.reduce((acc, t) => acc + (Number(t.my_share_hkd ?? t.amount_hkd) || 0), 0);
+  const sampleNames = targets
+    .slice(0, 3)
+    .map((t) => t.merchant || '未知商戶')
+    .join('、') + (targets.length > 3 ? ` 等 ${targets.length} 筆` : '');
+
+  openConfirmModal({
+    title: `確認批量刪除 ${ids.length} 筆帳目？`,
+    message: '刪除後將會從帳本與統計報表中永久移除，無法復原。',
+    detailsHtml: `
+      <div class="confirm-summary-row"><span class="confirm-summary-label">筆數</span><span class="confirm-summary-val num">${ids.length} 筆</span></div>
+      <div class="confirm-summary-row"><span class="confirm-summary-label">包含項目</span><span class="confirm-summary-val">${escapeHtml(sampleNames)}</span></div>
+      <div class="confirm-summary-row"><span class="confirm-summary-label">合計金額</span><span class="confirm-summary-val num">${formatHKD(totalHkd)}</span></div>
+    `,
+    confirmLabel: `確認刪除 (${ids.length} 筆)`,
+    onConfirm: async () => {
+      const res = await LedgerApi.batchDeleteTransactions(ids);
+      const idSet = new Set(ids);
+      state.transactions = state.transactions.filter((item) => !idSet.has(item.id));
+      exitBatchMode();
+      updateTopbarChrome();
+      renderCurrentView();
+      showToast(`已批量刪除 ${res.deletedCount ?? ids.length} 筆帳目`);
+    }
   });
 }
 
@@ -567,8 +989,8 @@ function renderAnalytics(root) {
 
   const topMax = stats.topMerchants.length ? stats.topMerchants[0].total : 1;
   const activeRecurringTotal = state.recurring
-    .filter((r) => r.active !== false)
-    .reduce((acc, r) => acc + (Number(r.amount) || 0), 0);
+    .filter((r) => r.active !== false && String(r.active).toLowerCase() !== 'false')
+    .reduce((acc, r) => acc + convertToHkd(r.amount, r.currency || 'HKD', state.fxRates).amount_hkd, 0);
 
   root.innerHTML = `
     <div class="grid-2">
@@ -624,27 +1046,44 @@ function renderAnalytics(root) {
         <div class="card-header">
           <div>
             <h3 class="card-title">固定支出與訂閱追蹤</h3>
-            <span class="card-subtitle">每月固定 ${formatHKD(activeRecurringTotal, { decimals: 0 })} · 每年約 ${formatHKD(activeRecurringTotal * 12, { decimals: 0 })}</span>
+            <span class="card-subtitle">每月固定約 ${formatHKD(activeRecurringTotal, { decimals: 0 })} · 每年約 ${formatHKD(activeRecurringTotal * 12, { decimals: 0 })}</span>
           </div>
           <button id="btn-add-recurring" class="btn btn-sm btn-primary" type="button">+ 新增訂閱</button>
         </div>
         <div style="display:flex;flex-direction:column;gap:10px;">
-          ${state.recurring
-            .map(
-              (r) => `
-            <div class="recurring-row">
-              <div>
-                <div style="font-weight:600;font-size:13.5px;">${escapeHtml(r.name)}</div>
-                <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px;">每月 ${r.day_of_month} 號 · ${escapeHtml(r.category)} · ${escapeHtml(r.payment_method)}</div>
-              </div>
-              <div style="display:flex;align-items:center;gap:10px;">
-                <span class="num" style="font-weight:700;">${formatHKD(r.amount)}</span>
-                <button class="btn btn-sm btn-danger" data-del-rec="${escapeHtml(r.id)}" type="button">移除</button>
-              </div>
-            </div>
-          `
-            )
-            .join('')}
+          ${
+            state.recurring.length
+              ? state.recurring
+                  .map((r) => {
+                    const isPaused = r.active === false || String(r.active).toLowerCase() === 'false';
+                    const cur = String(r.currency || 'HKD').toUpperCase();
+                    const isFx = cur !== 'HKD';
+                    const hkdEst = convertToHkd(r.amount, cur, state.fxRates).amount_hkd;
+                    return `
+                    <div class="recurring-row ${isPaused ? 'paused' : ''}">
+                      <div style="min-width:0;">
+                        <div style="font-weight:600;font-size:13.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                          <span>${escapeHtml(r.name)}</span>
+                          ${isPaused ? '<span class="tag paused">已暫停</span>' : ''}
+                          ${isFx ? `<span class="tag fx">${escapeHtml(cur)}</span>` : ''}
+                        </div>
+                        <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px;">
+                          每月 ${escapeHtml(r.day_of_month)} 號 · ${escapeHtml(r.category)} · ${escapeHtml(r.payment_method)}
+                          ${isFx ? ` · ≈ ${formatHKD(hkdEst, { decimals: 0 })}` : ''}
+                        </div>
+                      </div>
+                      <div class="recurring-actions">
+                        <span class="num" style="font-weight:700;margin-right:4px;">${formatCurrencyAmount(r.amount, cur)}</span>
+                        <button class="btn btn-sm" data-toggle-rec="${escapeHtml(r.id)}" type="button">${isPaused ? '恢復' : '暫停'}</button>
+                        <button class="btn btn-sm" data-edit-rec="${escapeHtml(r.id)}" type="button">編輯</button>
+                        <button class="btn btn-sm btn-danger" data-del-rec="${escapeHtml(r.id)}" type="button">移除</button>
+                      </div>
+                    </div>
+                  `;
+                  })
+                  .join('')
+              : '<div class="empty-state" style="padding:20px 0;">未有固定支出項目，點擊右上角「+ 新增訂閱」建立每月自動入帳。</div>'
+          }
         </div>
       </div>
     </div>
@@ -653,18 +1092,46 @@ function renderAnalytics(root) {
   renderSixMonthChart(document.getElementById('chart-six-month'), sixMonths);
   renderPaymentMethodChart(document.getElementById('chart-payment-methods'), stats.paymentMethodBreakdown);
 
-  document.getElementById('btn-add-recurring').addEventListener('click', openAddRecurringModal);
+  document.getElementById('btn-add-recurring').addEventListener('click', () => openRecurringModal(null));
+
+  document.querySelectorAll('[data-edit-rec]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetRec = state.recurring.find((r) => r.id === btn.dataset.editRec);
+      if (targetRec) openRecurringModal(targetRec);
+    });
+  });
+
+  document.querySelectorAll('[data-toggle-rec]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const targetId = btn.dataset.toggleRec;
+      const targetRec = state.recurring.find((r) => r.id === targetId);
+      if (!targetRec) return;
+      const isPaused = targetRec.active === false || String(targetRec.active).toLowerCase() === 'false';
+      const next = state.recurring.map((r) =>
+        r.id === targetId ? { ...r, active: isPaused } : r
+      );
+      try {
+        state.recurring = await LedgerApi.saveRecurring(next);
+        showToast(isPaused ? `已恢復「${targetRec.name}」每月自動入帳` : `已暫停「${targetRec.name}」`);
+        renderAnalytics(root);
+      } catch (err) {
+        showToast(err.message || '更新失敗', 'error');
+      }
+    });
+  });
+
   document.querySelectorAll('[data-del-rec]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const targetRec = state.recurring.find((r) => r.id === btn.dataset.delRec);
       if (!targetRec) return;
+      const cur = String(targetRec.currency || 'HKD').toUpperCase();
       openConfirmModal({
         title: '移除固定支出項目',
         message: '移除後每月將不再自動入帳此項目，已入帳的歷史紀錄不會受影響。',
         detailsHtml: `
           <div class="confirm-summary-row"><span class="confirm-summary-label">項目</span><span class="confirm-summary-val">${escapeHtml(targetRec.name)}</span></div>
           <div class="confirm-summary-row"><span class="confirm-summary-label">扣款日</span><span class="confirm-summary-val">每月 ${escapeHtml(targetRec.day_of_month)} 號</span></div>
-          <div class="confirm-summary-row"><span class="confirm-summary-label">金額</span><span class="confirm-summary-val num">${formatHKD(targetRec.amount)}</span></div>
+          <div class="confirm-summary-row"><span class="confirm-summary-label">金額</span><span class="confirm-summary-val num">${formatCurrencyAmount(targetRec.amount, cur)}</span></div>
         `,
         confirmLabel: '確認移除',
         onConfirm: async () => {
@@ -693,6 +1160,8 @@ function getExportFilteredRows() {
 function renderSettings(root) {
   const cfg = getStoredConfig();
   const exportRows = getExportFilteredRows();
+  const notif = state.notifications || getDefaultNotificationSettings();
+  let tgScope = notif.scope === 'review_only' ? 'review_only' : 'all';
 
   root.innerHTML = `
     <div class="grid-2">
@@ -758,6 +1227,82 @@ function renderSettings(root) {
           <button id="btn-switch-demo" class="btn btn-sm" type="button">切換 Demo 模式</button>
           <button id="btn-reset-demo" class="btn btn-sm" type="button">重設 Demo 資料</button>
           ${cfg.pinHash ? '<button id="btn-clear-pin" class="btn btn-sm btn-danger" type="button">清除 PIN 鎖</button>' : ''}
+        </div>
+      </div>
+    </div>
+
+    <!-- iPhone Telegram Push Notifications -->
+    <div class="card" style="margin-top:18px;">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">iPhone 自動入帳通知（Telegram Bot）</h3>
+          <span class="card-subtitle">Apple Pay / 八達通 / HSBC Email / PayMe / 固定支出寫入後即時推送至 iPhone 鎖屏</span>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          <span class="tag ${notif.configured ? 'aa' : ''}">${notif.configured ? `已綁定 ${escapeHtml(notif.chatIdMasked || 'Chat ID')}` : '未設定憑證'}</span>
+          <span class="tag ${notif.enabled ? 'fx' : ''}">${notif.enabled ? '通知已開啟' : '通知已關閉'}</span>
+        </div>
+      </div>
+
+      <div class="grid-2" style="margin-bottom:0;">
+        <div>
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">啟用新帳目自動通知</div>
+              <div class="toggle-desc">隨時一鍵開／關全部自動入帳推送，無需修改 iPhone 捷徑</div>
+            </div>
+            <label class="switch" aria-label="啟用新帳目自動通知">
+              <input id="tg-enabled" type="checkbox" ${notif.enabled ? 'checked' : ''} />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+
+          <div class="form-field" style="margin-bottom:12px;">
+            <label class="field-label">自動入帳通知範圍</label>
+            <div class="seg-tabs" style="grid-template-columns: repeat(2, 1fr);">
+              <button class="seg-tab ${tgScope === 'all' ? 'active' : ''}" data-tg-scope="all" type="button">全部自動入帳</button>
+              <button class="seg-tab ${tgScope === 'review_only' ? 'active' : ''}" data-tg-scope="review_only" type="button">只通知待核對</button>
+            </div>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);cursor:pointer;">
+              <input id="tg-skip-transfers" type="checkbox" ${notif.skipTransfers !== false ? 'checked' : ''} />
+              略過內部轉帳（八達通增值、PayMe 增值、信用卡還款）
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);cursor:pointer;">
+              <input id="tg-budget-alert" type="checkbox" ${notif.budgetAlertEnabled ? 'checked' : ''} />
+              啟用分類預算達 80% / 100% 時發送超支提醒（每月每級只提一次）
+            </label>
+          </div>
+        </div>
+
+        <div>
+          <div class="form-grid" style="margin-bottom:12px;">
+            <div class="form-field full">
+              <label class="field-label" for="tg-bot-token">Telegram Bot Token（安全存於 Apps Script Properties）</label>
+              <input id="tg-bot-token" class="input" type="password" autocomplete="off" placeholder="${notif.configured ? '已安全儲存（留空保持不變，輸入新碼可更新）' : '例如：123456789:AAH...'}" />
+            </div>
+            <div class="form-field full">
+              <label class="field-label" for="tg-chat-id">Telegram Chat ID</label>
+              <input id="tg-chat-id" class="input num" type="text" inputmode="numeric" autocomplete="off" placeholder="${notif.chatIdMasked ? `目前：${notif.chatIdMasked}（留空保持不變）` : '例如：987654321'}" />
+            </div>
+          </div>
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="btn-save-tg" class="btn btn-primary btn-sm" type="button">儲存通知設定</button>
+            <button id="btn-test-tg" class="btn btn-sm" type="button">發送測試通知</button>
+            ${notif.configured ? '<button id="btn-clear-tg" class="btn btn-sm btn-danger" type="button">清除憑證</button>' : ''}
+          </div>
+
+          <details class="setup-details">
+            <summary>3 步取得 Telegram Bot Token 同 Chat ID</summary>
+            <ol class="setup-steps">
+              <li>喺 Telegram 搵 <code>@BotFather</code>，傳送 <code>/newbot</code> 改個名建立你嘅私人記帳 Bot，複製佢俾你嘅 <strong>Bot Token</strong>。</li>
+              <li>點入你啱啱開好嘅 Bot 對話，按底部 <strong>Start</strong>（必須先按 Start，Bot 先有權限傳訊息俾你）。</li>
+              <li>喺 Telegram 搵 <code>@userinfobot</code> 按 Start，複製佢回覆嘅數字 <strong>Id</strong> 貼入上方 Chat ID，再按「儲存通知設定」同「發送測試通知」即成！</li>
+            </ol>
+          </details>
         </div>
       </div>
     </div>
@@ -885,6 +1430,7 @@ function renderSettings(root) {
         state.rules = fresh.rules;
         state.budgets = fresh.budgets;
         state.recurring = fresh.recurring;
+        state.notifications = fresh.notifications || getDefaultNotificationSettings();
         updateTopbarChrome();
         renderSettings(root);
         showToast('Demo 示範資料已重設');
@@ -903,6 +1449,82 @@ function renderSettings(root) {
           saveStoredConfig({ pinHash: '' });
           renderSettings(root);
           showToast('已清除 PIN 碼鎖定');
+        }
+      });
+    });
+  }
+
+  // Telegram Notification Settings
+  document.querySelectorAll('[data-tg-scope]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      tgScope = btn.dataset.tgScope;
+      document.querySelectorAll('[data-tg-scope]').forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  document.getElementById('btn-save-tg').addEventListener('click', async () => {
+    const saveBtn = document.getElementById('btn-save-tg');
+    const payload = {
+      enabled: document.getElementById('tg-enabled').checked,
+      scope: tgScope,
+      skipTransfers: document.getElementById('tg-skip-transfers').checked,
+      budgetAlertEnabled: document.getElementById('tg-budget-alert').checked,
+      botToken: document.getElementById('tg-bot-token').value.trim(),
+      chatId: document.getElementById('tg-chat-id').value.trim()
+    };
+
+    if ((payload.enabled || payload.budgetAlertEnabled) && !notif.configured && (!payload.botToken || !payload.chatId)) {
+      showToast('請先填入 Telegram Bot Token 同 Chat ID', 'error');
+      return;
+    }
+
+    saveBtn.disabled = true;
+    saveBtn.textContent = '儲存中...';
+    try {
+      const res = await LedgerApi.saveNotificationSettings(payload);
+      if (res && res.notifications) state.notifications = res.notifications;
+      renderSettings(root);
+      showToast('已儲存 iPhone Telegram 通知設定');
+    } catch (err) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '儲存通知設定';
+      showToast(err.message || '儲存通知設定失敗', 'error');
+    }
+  });
+
+  document.getElementById('btn-test-tg').addEventListener('click', async () => {
+    const testBtn = document.getElementById('btn-test-tg');
+    const botToken = document.getElementById('tg-bot-token').value.trim();
+    const chatId = document.getElementById('tg-chat-id').value.trim();
+    if (state.mode === 'live' && !notif.configured && (!botToken || !chatId)) {
+      showToast('請先輸入 Bot Token 同 Chat ID 再測試', 'error');
+      return;
+    }
+    testBtn.disabled = true;
+    testBtn.textContent = '發送中...';
+    try {
+      const res = await LedgerApi.testTelegramNotification({ botToken, chatId });
+      showToast((res && res.message) || '測試通知已發送至 Telegram！');
+    } catch (err) {
+      showToast(err.message || '發送測試通知失敗', 'error');
+    } finally {
+      testBtn.disabled = false;
+      testBtn.textContent = '發送測試通知';
+    }
+  });
+
+  const clearTgBtn = document.getElementById('btn-clear-tg');
+  if (clearTgBtn) {
+    clearTgBtn.addEventListener('click', () => {
+      openConfirmModal({
+        title: '清除 Telegram 通知憑證',
+        message: '清除後會從後端移除已儲存的 Bot Token 同 Chat ID，並自動關閉通知開關。',
+        confirmLabel: '確認清除',
+        onConfirm: async () => {
+          const res = await LedgerApi.saveNotificationSettings({ clearCredentials: true });
+          if (res && res.notifications) state.notifications = res.notifications;
+          renderSettings(root);
+          showToast('已清除 Telegram 通知憑證');
         }
       });
     });
@@ -1021,12 +1643,15 @@ function openConfirmModal({
 function openEditModal(tx) {
   let selectedCat = tx.category || '其他';
   let selectedType = tx.type || 'expense';
-  const gross = Number(tx.amount_hkd) || 0;
+  let selectedCurrency = String(tx.currency || 'HKD').toUpperCase();
+  const initialOrig = tx.amount_orig !== undefined && tx.amount_orig !== '' ? Number(tx.amount_orig) : (Number(tx.amount_hkd) || 0);
+  const initialHkd = Number(tx.amount_hkd) || 0;
   let recovered = Number(tx.recovered_hkd) || 0;
+  const dateVal = (tx.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
 
   openModal(`
     <div class="modal-header">
-      <h3 class="modal-title">編輯帳目 · AA 拆帳</h3>
+      <h3 class="modal-title">編輯帳目 · 外幣 / AA 拆帳</h3>
       <button id="modal-close" class="icon-btn" type="button">✕</button>
     </div>
 
@@ -1037,16 +1662,30 @@ function openEditModal(tx) {
       <button class="seg-tab ${selectedType === 'refund' ? 'active' : ''}" data-edit-type="refund" type="button">退款</button>
     </div>
 
-    <div class="form-grid" style="margin-bottom:14px;">
+    <div class="form-grid" style="margin-bottom:12px;">
       <div class="form-field">
-        <label class="field-label">商戶名稱</label>
+        <label class="field-label" for="edit-merchant">商戶名稱</label>
         <input id="edit-merchant" class="input" value="${escapeHtml(tx.merchant)}" />
       </div>
       <div class="form-field">
-        <label class="field-label">帳單總額 (HKD)</label>
-        <input id="edit-amount" class="input num" type="number" step="0.01" value="${gross}" />
+        <label class="field-label" for="edit-date">日期</label>
+        <input id="edit-date" class="input" type="date" value="${escapeHtml(dateVal)}" />
+      </div>
+      <div class="form-field full">
+        <label class="field-label">幣別快捷切換</label>
+        ${renderCurrencyPicker('edit', selectedCurrency)}
+      </div>
+      <div class="form-field" id="edit-orig-wrap">
+        <label class="field-label" id="edit-orig-label" for="edit-amount-orig">金額 (${escapeHtml(selectedCurrency)})</label>
+        <input id="edit-amount-orig" class="input num" type="number" step="0.01" value="${initialOrig}" />
+      </div>
+      <div class="form-field" id="edit-hkd-wrap" style="${selectedCurrency === 'HKD' ? 'display:none;' : ''}">
+        <label class="field-label" for="edit-amount-hkd">折合港幣 (HKD，可手動微調)</label>
+        <input id="edit-amount-hkd" class="input num" type="number" step="0.01" value="${initialHkd}" />
       </div>
     </div>
+
+    <div id="edit-fx-hint" class="fx-hint-box" style="${selectedCurrency === 'HKD' ? 'display:none;' : ''}"></div>
 
     <div style="margin-bottom:14px;">
       <div class="field-label" style="margin-bottom:8px;">快速選擇分類</div>
@@ -1062,7 +1701,7 @@ function openEditModal(tx) {
     <div class="aa-box" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
         <span style="font-size:12.5px;font-weight:700;color:#C7D2FE;">AA 夾錢 / 代付拆帳</span>
-        <span id="aa-net-preview" class="num" style="font-size:13px;font-weight:700;color:#34D399;">個人實付：${formatHKD(calculateNetShare(gross, recovered))}</span>
+        <span id="aa-net-preview" class="num" style="font-size:13px;font-weight:700;color:#34D399;">個人實付：${formatHKD(calculateNetShare(initialHkd, recovered))}</span>
       </div>
       <div class="chip-row" style="margin-bottom:10px;">
         <button class="chip" data-split-div="1" type="button">全額自付</button>
@@ -1104,14 +1743,56 @@ function openEditModal(tx) {
 
   document.getElementById('modal-close').addEventListener('click', closeModal);
 
+  const origInput = document.getElementById('edit-amount-orig');
+  const hkdInput = document.getElementById('edit-amount-hkd');
+  const hkdWrap = document.getElementById('edit-hkd-wrap');
+  const origLabel = document.getElementById('edit-orig-label');
+  const fxHintEl = document.getElementById('edit-fx-hint');
+
+  const getCurrentHkdGross = () => {
+    if (selectedCurrency === 'HKD') return Number(origInput.value) || 0;
+    return Number(hkdInput.value) || 0;
+  };
+
   const updatePreview = () => {
-    const g = Number(document.getElementById('edit-amount').value) || 0;
+    const g = getCurrentHkdGross();
     const r = Number(document.getElementById('edit-recovered').value) || 0;
     document.getElementById('aa-net-preview').textContent = `個人實付：${formatHKD(calculateNetShare(g, r))}`;
   };
 
-  document.getElementById('edit-amount').addEventListener('input', updatePreview);
+  const syncFxHint = (recalcHkd = false) => {
+    const meta = CURRENCIES[selectedCurrency] || { code: selectedCurrency, symbol: selectedCurrency };
+    origLabel.textContent = selectedCurrency === 'HKD'
+      ? '帳單總額 (HKD)'
+      : `原幣金額 (${selectedCurrency} ${meta.symbol})`;
+
+    const origVal = Number(origInput.value) || 0;
+    if (selectedCurrency === 'HKD') {
+      hkdWrap.style.display = 'none';
+      fxHintEl.style.display = 'none';
+      hkdInput.value = origVal;
+    } else {
+      hkdWrap.style.display = 'flex';
+      fxHintEl.style.display = 'flex';
+      const { amount_hkd, fx_rate } = convertToHkd(origVal, selectedCurrency, state.fxRates);
+      if (recalcHkd) {
+        hkdInput.value = amount_hkd;
+      }
+      const shownHkd = Number(hkdInput.value) || amount_hkd;
+      fxHintEl.innerHTML = `<span>即時參考匯率：1 ${escapeHtml(selectedCurrency)} ≈ HK$${fx_rate}</span><strong class="num">${formatCurrencyAmount(origVal, selectedCurrency)} → ${formatHKD(shownHkd)}</strong>`;
+    }
+    updatePreview();
+  };
+
+  bindCurrencyPicker('edit', selectedCurrency, (nextCode) => {
+    selectedCurrency = nextCode;
+    syncFxHint(true);
+  });
+
+  origInput.addEventListener('input', () => syncFxHint(true));
+  hkdInput.addEventListener('input', () => syncFxHint(false));
   document.getElementById('edit-recovered').addEventListener('input', updatePreview);
+  syncFxHint(false);
 
   document.querySelectorAll('[data-edit-type]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1132,7 +1813,7 @@ function openEditModal(tx) {
   document.querySelectorAll('[data-split-div]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const div = Number(btn.dataset.splitDiv);
-      const g = Number(document.getElementById('edit-amount').value) || 0;
+      const g = getCurrentHkdGross();
       const myPart = Math.round((g / div) * 100) / 100;
       const rec = Math.round((g - myPart) * 100) / 100;
       document.getElementById('edit-recovered').value = rec;
@@ -1142,16 +1823,22 @@ function openEditModal(tx) {
 
   document.getElementById('btn-save-tx').addEventListener('click', async () => {
     try {
+      const nextOrig = Number(origInput.value) || 0;
+      const nextHkd = selectedCurrency === 'HKD' ? nextOrig : (Number(hkdInput.value) || convertToHkd(nextOrig, selectedCurrency, state.fxRates).amount_hkd);
+      const nextDate = document.getElementById('edit-date').value || dateVal;
       const updates = {
         type: selectedType,
+        date: nextDate,
         merchant: document.getElementById('edit-merchant').value.trim() || tx.merchant,
-        amount_hkd: Number(document.getElementById('edit-amount').value) || 0,
+        currency: selectedCurrency,
+        amount_orig: nextOrig,
+        amount_hkd: nextHkd,
         recovered_hkd: Number(document.getElementById('edit-recovered').value) || 0,
         category: selectedType === 'transfer' ? '內部轉帳' : selectedType === 'income' ? '收入' : selectedCat,
         note: document.getElementById('edit-note').value.trim()
       };
       const learnRule = document.getElementById('edit-learn-rule').checked;
-      const res = await LedgerApi.updateTransaction(tx.id, updates, learnRule);
+      const res = await LedgerApi.updateTransaction(tx.id, updates, learnRule, state.fxRates);
       const idx = state.transactions.findIndex((item) => item.id === tx.id);
       if (idx !== -1 && res.transaction) state.transactions[idx] = res.transaction;
       if (res.rules) state.rules = res.rules;
@@ -1191,6 +1878,7 @@ function openEditModal(tx) {
 function openQuickAddModal() {
   let txType = 'expense';
   let selectedCat = '餐飲';
+  let selectedCurrency = 'HKD';
   const today = new Date().toISOString().slice(0, 10);
 
   openModal(`
@@ -1205,23 +1893,21 @@ function openQuickAddModal() {
       <button class="seg-tab" data-add-type="transfer" type="button">內部轉帳</button>
     </div>
 
-    <div class="form-grid" style="margin-bottom:14px;">
+    <div class="form-grid" style="margin-bottom:12px;">
+      <div class="form-field full">
+        <label class="field-label">幣別快捷切換</label>
+        ${renderCurrencyPicker('add', selectedCurrency)}
+      </div>
       <div class="form-field">
-        <label class="field-label">金額</label>
+        <label class="field-label" id="add-amount-label" for="add-amount">金額 (HKD)</label>
         <input id="add-amount" class="input num" type="number" step="0.01" placeholder="0.00" autofocus style="font-size:20px;font-weight:700;" />
       </div>
       <div class="form-field">
-        <label class="field-label">幣別</label>
-        <select id="add-currency" class="input">
-          ${Object.keys(CURRENCIES).map((c) => `<option value="${c}" ${c === 'HKD' ? 'selected' : ''}>${c}</option>`).join('')}
-        </select>
+        <label class="field-label" for="add-merchant">商戶 / 項目</label>
+        <input id="add-merchant" class="input" placeholder="例如：現金茶餐廳、日本藥妝" />
       </div>
       <div class="form-field">
-        <label class="field-label">商戶 / 項目</label>
-        <input id="add-merchant" class="input" placeholder="例如：現金茶餐廳、公司出糧" />
-      </div>
-      <div class="form-field">
-        <label class="field-label">付款方式</label>
+        <label class="field-label" for="add-method">付款方式</label>
         <select id="add-method" class="input">
           <option value="現金">現金</option>
           <option value="PayMe">PayMe</option>
@@ -1232,14 +1918,16 @@ function openQuickAddModal() {
         </select>
       </div>
       <div class="form-field">
-        <label class="field-label">日期</label>
+        <label class="field-label" for="add-date">日期</label>
         <input id="add-date" class="input" type="date" value="${today}" />
       </div>
-      <div class="form-field">
-        <label class="field-label">已收 AA 款項 (HKD，選填)</label>
+      <div class="form-field full">
+        <label class="field-label" for="add-recovered">已收 AA 款項 (HKD，選填)</label>
         <input id="add-recovered" class="input num" type="number" min="0" step="0.01" value="0" />
       </div>
     </div>
+
+    <div id="add-fx-preview" class="fx-hint-box" style="display:none;"></div>
 
     <div id="add-cat-section" style="margin-bottom:14px;">
       <div class="field-label" style="margin-bottom:8px;">分類</div>
@@ -1249,11 +1937,9 @@ function openQuickAddModal() {
     </div>
 
     <div class="form-field full" style="margin-bottom:16px;">
-      <label class="field-label">備註（選填）</label>
+      <label class="field-label" for="add-note">備註（選填）</label>
       <input id="add-note" class="input" placeholder="備註..." />
     </div>
-
-    <div id="add-fx-preview" style="font-size:12px;color:var(--text-muted);margin-bottom:12px;"></div>
 
     <button id="btn-submit-add" class="btn btn-primary" style="width:100%;" type="button">寫入帳本</button>
   `);
@@ -1262,18 +1948,29 @@ function openQuickAddModal() {
 
   const updateFxHint = () => {
     const amt = Number(document.getElementById('add-amount').value) || 0;
-    const cur = document.getElementById('add-currency').value;
+    const meta = CURRENCIES[selectedCurrency] || { code: selectedCurrency, symbol: selectedCurrency };
+    document.getElementById('add-amount-label').textContent =
+      selectedCurrency === 'HKD' ? '金額 (HKD)' : `金額 (${selectedCurrency} ${meta.symbol})`;
+
     const hint = document.getElementById('add-fx-preview');
-    if (cur !== 'HKD' && amt > 0) {
-      const { amount_hkd, fx_rate } = convertToHkd(amt, cur);
-      hint.textContent = `約折合 ${formatHKD(amount_hkd)}（參考匯率 ${fx_rate}）`;
+    if (selectedCurrency !== 'HKD') {
+      const { amount_hkd, fx_rate } = convertToHkd(amt, selectedCurrency, state.fxRates);
+      hint.style.display = 'flex';
+      hint.innerHTML = amt > 0
+        ? `<span>即時參考匯率 1 ${escapeHtml(selectedCurrency)} ≈ HK$${fx_rate}</span><strong class="num">約折合 ${formatHKD(amount_hkd)}</strong>`
+        : `<span>已切換為 ${escapeHtml(meta.label || selectedCurrency)}（1 ${escapeHtml(selectedCurrency)} ≈ HK$${fx_rate}）</span>`;
     } else {
-      hint.textContent = '';
+      hint.style.display = 'none';
+      hint.innerHTML = '';
     }
   };
 
+  bindCurrencyPicker('add', selectedCurrency, (nextCode) => {
+    selectedCurrency = nextCode;
+    updateFxHint();
+  });
+
   document.getElementById('add-amount').addEventListener('input', updateFxHint);
-  document.getElementById('add-currency').addEventListener('change', updateFxHint);
 
   document.querySelectorAll('[data-add-type]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1302,7 +1999,7 @@ function openQuickAddModal() {
       const created = await LedgerApi.addTransaction({
         type: txType,
         amount_orig: amountOrig,
-        currency: document.getElementById('add-currency').value,
+        currency: selectedCurrency,
         merchant: document.getElementById('add-merchant').value.trim() || (txType === 'income' ? '收入入帳' : '手動記帳'),
         category: txType === 'income' ? '收入' : txType === 'transfer' ? '內部轉帳' : selectedCat,
         payment_method: document.getElementById('add-method').value,
@@ -1311,7 +2008,7 @@ function openQuickAddModal() {
         timestamp: `${dateVal}T${nowTime}+08:00`,
         source: 'manual',
         note: document.getElementById('add-note').value.trim()
-      });
+      }, state.fxRates);
       state.transactions.unshift(created);
       state.yearMonth = dateVal.slice(0, 7);
       closeModal();
@@ -1324,65 +2021,126 @@ function openQuickAddModal() {
   });
 }
 
-function openAddRecurringModal() {
+function openRecurringModal(existingRec = null) {
+  const isEdit = Boolean(existingRec);
+  let selectedCurrency = String((existingRec && existingRec.currency) || 'HKD').toUpperCase();
+  const initialActive = existingRec
+    ? (existingRec.active !== false && String(existingRec.active).toLowerCase() !== 'false')
+    : true;
+  const initialCat = (existingRec && existingRec.category) || '訂閱服務';
+
   openModal(`
     <div class="modal-header">
-      <h3 class="modal-title">新增每月固定支出</h3>
+      <h3 class="modal-title">${isEdit ? '編輯每月固定支出' : '新增每月固定支出'}</h3>
       <button id="modal-close" class="icon-btn" type="button">✕</button>
     </div>
-    <div class="form-grid" style="margin-bottom:16px;">
+    <div class="form-grid" style="margin-bottom:12px;">
       <div class="form-field full">
-        <label class="field-label">項目名稱</label>
-        <input id="rec-name" class="input" placeholder="例如：Spotify、電話費" />
+        <label class="field-label" for="rec-name">項目名稱</label>
+        <input id="rec-name" class="input" placeholder="例如：Spotify、ChatGPT Plus、電話費" value="${escapeHtml(existingRec ? existingRec.name : '')}" />
+      </div>
+      <div class="form-field full">
+        <label class="field-label">扣款幣別</label>
+        ${renderCurrencyPicker('rec', selectedCurrency)}
       </div>
       <div class="form-field">
-        <label class="field-label">每月扣款日 (1-31)</label>
-        <input id="rec-day" class="input num" type="number" min="1" max="31" value="1" />
+        <label class="field-label" for="rec-day">每月扣款日 (1-31)</label>
+        <input id="rec-day" class="input num" type="number" min="1" max="31" value="${existingRec ? existingRec.day_of_month : 1}" />
       </div>
       <div class="form-field">
-        <label class="field-label">金額 (HKD)</label>
-        <input id="rec-amt" class="input num" type="number" step="0.01" placeholder="88" />
+        <label class="field-label" id="rec-amt-label" for="rec-amt">金額 (${escapeHtml(selectedCurrency)})</label>
+        <input id="rec-amt" class="input num" type="number" step="0.01" placeholder="88" value="${existingRec ? existingRec.amount : ''}" />
       </div>
       <div class="form-field">
-        <label class="field-label">分類</label>
+        <label class="field-label" for="rec-cat">分類</label>
         <select id="rec-cat" class="input">
-          ${CATEGORIES.map((c) => `<option value="${c.id}" ${c.id === '訂閱服務' ? 'selected' : ''}>${c.label}</option>`).join('')}
+          ${CATEGORIES.map((c) => `<option value="${c.id}" ${c.id === initialCat ? 'selected' : ''}>${c.label}</option>`).join('')}
         </select>
       </div>
       <div class="form-field">
-        <label class="field-label">付款方式</label>
-        <input id="rec-method" class="input" value="HSBC 信用卡" />
+        <label class="field-label" for="rec-method">付款方式</label>
+        <input id="rec-method" class="input" value="${escapeHtml((existingRec && existingRec.payment_method) || 'HSBC 信用卡')}" />
       </div>
     </div>
-    <button id="btn-save-rec" class="btn btn-primary" style="width:100%;" type="button">加入固定排程</button>
+
+    <div id="rec-fx-preview" class="fx-hint-box" style="display:none;"></div>
+
+    <div class="toggle-row" style="margin-bottom:16px;">
+      <div>
+        <div class="toggle-title">啟用每月自動入帳</div>
+        <div class="toggle-desc">暫停後將保留設定但不會自動記帳，隨時可恢復</div>
+      </div>
+      <label class="switch" aria-label="啟用每月自動入帳">
+        <input id="rec-active" type="checkbox" ${initialActive ? 'checked' : ''} />
+        <span class="switch-slider"></span>
+      </label>
+    </div>
+
+    <button id="btn-save-rec" class="btn btn-primary" style="width:100%;" type="button">${isEdit ? '儲存變更' : '加入固定排程'}</button>
   `);
 
   document.getElementById('modal-close').addEventListener('click', closeModal);
+
+  const updateRecFxHint = () => {
+    const amt = Number(document.getElementById('rec-amt').value) || 0;
+    const meta = CURRENCIES[selectedCurrency] || { code: selectedCurrency, symbol: selectedCurrency };
+    document.getElementById('rec-amt-label').textContent =
+      selectedCurrency === 'HKD' ? '金額 (HKD)' : `金額 (${selectedCurrency} ${meta.symbol})`;
+
+    const hint = document.getElementById('rec-fx-preview');
+    if (selectedCurrency !== 'HKD') {
+      const { amount_hkd, fx_rate } = convertToHkd(amt, selectedCurrency, state.fxRates);
+      hint.style.display = 'flex';
+      hint.innerHTML = amt > 0
+        ? `<span>參考匯率 1 ${escapeHtml(selectedCurrency)} ≈ HK$${fx_rate}</span><strong class="num">每月約折合 ${formatHKD(amount_hkd)}</strong>`
+        : `<span>已切換為 ${escapeHtml(meta.label || selectedCurrency)}，自動入帳時會按當日即時匯率折算港幣</span>`;
+    } else {
+      hint.style.display = 'none';
+      hint.innerHTML = '';
+    }
+  };
+
+  bindCurrencyPicker('rec', selectedCurrency, (nextCode) => {
+    selectedCurrency = nextCode;
+    updateRecFxHint();
+  });
+  document.getElementById('rec-amt').addEventListener('input', updateRecFxHint);
+  updateRecFxHint();
+
   document.getElementById('btn-save-rec').addEventListener('click', async () => {
     const name = document.getElementById('rec-name').value.trim();
     const amount = Number(document.getElementById('rec-amt').value);
-    if (!name || !amount) {
-      showToast('請填寫項目名稱與金額', 'error');
+    if (!name || !amount || amount <= 0) {
+      showToast('請填寫項目名稱與大於 0 的金額', 'error');
       return;
     }
-    const next = [
-      ...state.recurring,
-      {
-        id: `rec_${Date.now()}`,
-        name,
-        day_of_month: Math.min(31, Math.max(1, Number(document.getElementById('rec-day').value) || 1)),
-        amount,
-        currency: 'HKD',
-        category: document.getElementById('rec-cat').value,
-        type: 'expense',
-        payment_method: document.getElementById('rec-method').value.trim() || 'HSBC 信用卡',
-        active: true
-      }
-    ];
-    state.recurring = await LedgerApi.saveRecurring(next);
-    closeModal();
-    renderCurrentView();
-    showToast('已新增固定支出項目');
+
+    const updatedItem = {
+      ...(existingRec || {}),
+      id: isEdit ? existingRec.id : `rec_${Date.now()}`,
+      name,
+      day_of_month: Math.min(31, Math.max(1, Number(document.getElementById('rec-day').value) || 1)),
+      amount,
+      currency: selectedCurrency,
+      category: document.getElementById('rec-cat').value,
+      type: (existingRec && existingRec.type) || 'expense',
+      payment_method: document.getElementById('rec-method').value.trim() || 'HSBC 信用卡',
+      active: document.getElementById('rec-active').checked,
+      last_run_ym: (existingRec && existingRec.last_run_ym) || ''
+    };
+
+    const next = isEdit
+      ? state.recurring.map((r) => (r.id === existingRec.id ? updatedItem : r))
+      : [...state.recurring, updatedItem];
+
+    try {
+      state.recurring = await LedgerApi.saveRecurring(next);
+      closeModal();
+      renderCurrentView();
+      showToast(isEdit ? '已更新固定支出項目' : '已新增固定支出項目');
+    } catch (err) {
+      showToast(err.message || '儲存失敗', 'error');
+    }
   });
 }
 
@@ -1402,6 +2160,8 @@ async function loadInitialData() {
     state.rules = data.rules || [];
     state.budgets = data.budgets || [];
     state.recurring = data.recurring || [];
+    state.fxRates = data.fxRates || getDefaultFxRates();
+    state.notifications = data.notifications || getDefaultNotificationSettings();
     updateTopbarChrome();
     renderCurrentView();
     if (data.offlineFallback) {
@@ -1409,6 +2169,40 @@ async function loadInitialData() {
     }
   } catch (err) {
     showToast(`載入失敗：${err.message}`, 'error');
+  }
+}
+
+async function handleManualSync() {
+  if (state.isSyncing) return;
+  state.isSyncing = true;
+  const btns = [
+    document.getElementById('btn-sync-sidebar'),
+    document.getElementById('btn-sync-mobile')
+  ].filter(Boolean);
+  btns.forEach((b) => {
+    b.disabled = true;
+    b.classList.add('spinning');
+  });
+
+  try {
+    if (state.mode === 'live') {
+      showToast('正在同步 Gmail 銀行通知...');
+      const res = await LedgerApi.syncGmail();
+      await loadInitialData();
+      const skippedText = res.skipped ? `、略過 ${res.skipped} 封非交易信件` : '';
+      showToast(`同步完成：新增 ${res.added || 0} 筆、合併 ${res.merged || 0} 筆${skippedText}`);
+    } else {
+      await loadInitialData();
+      showToast('Demo 資料已重新整理');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    state.isSyncing = false;
+    btns.forEach((b) => {
+      b.disabled = false;
+      b.classList.remove('spinning');
+    });
   }
 }
 
@@ -1475,12 +2269,14 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('btn-prev-month').addEventListener('click', () => {
     state.yearMonth = shiftMonth(state.yearMonth, -1);
+    state.selectedTxIds.clear();
     updateTopbarChrome();
     renderCurrentView();
   });
 
   document.getElementById('btn-next-month').addEventListener('click', () => {
     state.yearMonth = shiftMonth(state.yearMonth, 1);
+    state.selectedTxIds.clear();
     updateTopbarChrome();
     renderCurrentView();
   });
@@ -1489,22 +2285,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('btn-quick-add-top').addEventListener('click', openQuickAddModal);
   document.getElementById('fab-add').addEventListener('click', openQuickAddModal);
 
-  document.getElementById('btn-sync-sidebar').addEventListener('click', async () => {
-    try {
-      if (state.mode === 'live') {
-        showToast('正在同步 Gmail 銀行通知...');
-        const res = await LedgerApi.syncGmail();
-        await loadInitialData();
-        const skippedText = res.skipped ? `、略過 ${res.skipped} 封非交易信件` : '';
-        showToast(`同步完成：新增 ${res.added || 0} 筆、合併 ${res.merged || 0} 筆${skippedText}`);
-      } else {
-        await loadInitialData();
-        showToast('Demo 資料已重新整理');
-      }
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
+  const syncSidebarBtn = document.getElementById('btn-sync-sidebar');
+  if (syncSidebarBtn) syncSidebarBtn.addEventListener('click', handleManualSync);
+  const syncMobileBtn = document.getElementById('btn-sync-mobile');
+  if (syncMobileBtn) syncMobileBtn.addEventListener('click', handleManualSync);
 
   document.getElementById('modal-backdrop').addEventListener('click', (e) => {
     if (e.target.id === 'modal-backdrop') closeModal();

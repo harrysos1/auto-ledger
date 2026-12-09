@@ -63,3 +63,27 @@
 2. 前往 **「匯出與設定」** → 貼上 Apps Script **Web App URL** 與 **API Token** → 按 **「儲存並測試 Live 連線」**。
 3. （選填）設定 4–6 位數 **App 解鎖 PIN 碼**。
 4. 在 iPhone Safari 打開 Dashboard 網址 → 點擊底部 **分享按鈕** → **「加入主畫面 (Add to Home Screen)」**，即成為獨立深色金融風 App！
+
+---
+
+## 第四步：啟用 iPhone 新帳目推送通知（Telegram Bot，選填）
+
+每當 Apple Pay / 八達通捷徑、Gmail 定期掃描或每日固定支出自動寫入新帳目時，Google Apps Script 可即時推送到你的 iPhone Telegram（亦支援分類預算達 `80%` / `100%` 超支提醒）：
+
+1. 在 Telegram 搜尋 `@BotFather`，傳送 `/newbot` 建立一個私人記帳 Bot，複製產生的 **Bot Token**。
+2. 點入剛剛建立的 Bot 對話並按底部 **Start**（必須先按 Start，Bot 才能傳訊息給你）。
+3. 搜尋 `@userinfobot` 按 **Start**，複製回覆中的數字 **Id**（即你的 **Chat ID**）。
+4. 打開 Auto Ledger → **「匯出與設定」** → **「iPhone 自動入帳通知（Telegram Bot）」**：
+   - 貼上 **Bot Token** 與 **Chat ID**（後端會安全儲存在 Apps Script `Script Properties`，不會寫入 Google Sheet）。
+   - 開啟「啟用新帳目自動通知」，按個人需要選擇「全部自動入帳」或「只通知待核對」，並可一併開啟「預算 80% / 100% 超支提醒」。
+   - 按 **「儲存通知設定」** → **「發送測試通知」**，確認 iPhone 即時彈出通知即完成！
+
+---
+
+## 更新既有 Google Apps Script 後端
+
+日後更新 `gas/Code.gs` 時：
+1. 在 Apps Script 編輯器貼上最新 `gas/Code.gs` 並按 **儲存 (⌘S)**。
+2. 按右上角 **部署 (Deploy) → 管理部署作業 (Manage deployments)** → 點選鉛筆圖示編輯 → 版本選 **新版本 (New version)** → 按 **部署**（原本的 Web App URL 與 iPhone 捷徑均無需改動）。
+3. （進階本機自動化）如需在桌面版用單一指令更新 Apps Script，可於本機安裝一次 Google 官方工具 `npm i -g @google/clasp` 並執行 `clasp login`，之後只需 `clasp push && clasp deploy -i <DEPLOYMENT_ID>` 即可一鍵部署。
+

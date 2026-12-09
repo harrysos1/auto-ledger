@@ -1,3 +1,4 @@
+import { CURRENCIES } from './config.js';
 import { buildDemoLedger } from './demo-data.js';
 import { calculateNetShare, convertToHkd } from './parser-core.js';
 
@@ -6,6 +7,77 @@ const STORAGE_KEYS = {
   DEMO_STATE: 'auto_ledger_demo_state_v1',
   LIVE_CACHE: 'auto_ledger_live_cache_v1'
 };
+
+export function getDefaultFxRates() {
+  const map = {};
+  for (const [code, meta] of Object.entries(CURRENCIES)) {
+    map[code] = meta.rateToHkd;
+  }
+  return map;
+}
+
+export function getDefaultNotificationSettings() {
+  return {
+    enabled: false,
+    scope: 'all',
+    skipTransfers: true,
+    budgetAlertEnabled: false,
+    configured: false,
+    chatIdMasked: ''
+  };
+}
+
+function maskChatId(chatId) {
+  const s = String(chatId || '').trim();
+  if (!s) return '';
+  if (s.length <= 4) return '****';
+  return `${s.slice(0, 2)}***${s.slice(-3)}`;
+}
+
+function applyDemoTxUpdates(current, updates, fxRates = null) {
+  const merged = { ...current, ...updates };
+  merged.status = updates.status !== undefined ? updates.status : 'verified';
+
+  const hasCurrencyOrOrig = updates.currency !== undefined || updates.amount_orig !== undefined;
+  if (hasCurrencyOrOrig) {
+    const nextCurrency = String(updates.currency !== undefined ? updates.currency : (current.currency || 'HKD')).toUpperCase();
+    const nextOrig = updates.amount_orig !== undefined ? (Number(updates.amount_orig) || 0) : (Number(current.amount_orig ?? current.amount_hkd) || 0);
+    merged.currency = nextCurrency;
+    merged.amount_orig = nextOrig;
+    if (updates.amount_hkd !== undefined && updates.amount_hkd !== null && updates.amount_hkd !== '') {
+      merged.amount_hkd = Math.round((Number(updates.amount_hkd) || 0) * 100) / 100;
+      merged.fx_rate = nextCurrency === 'HKD'
+        ? 1
+        : (nextOrig > 0 ? Math.round((merged.amount_hkd / nextOrig) * 100000) / 100000 : (Number(current.fx_rate) || 1));
+    } else {
+      const fx = convertToHkd(nextOrig, nextCurrency, fxRates);
+      merged.amount_hkd = fx.amount_hkd;
+      merged.fx_rate = fx.fx_rate;
+    }
+  } else if (updates.amount_hkd !== undefined) {
+    merged.amount_hkd = Math.round((Number(updates.amount_hkd) || 0) * 100) / 100;
+    if ((merged.currency || 'HKD') === 'HKD') {
+      merged.amount_orig = merged.amount_hkd;
+      merged.fx_rate = 1;
+    }
+  }
+
+  if (merged.type === 'transfer') merged.category = '內部轉帳';
+  else if (merged.type === 'income') merged.category = '收入';
+
+  const nextAmountHkd = Number(merged.amount_hkd) || 0;
+  const nextRecovered = Math.min(nextAmountHkd, Math.max(0, Number(merged.recovered_hkd) || 0));
+  merged.recovered_hkd = nextRecovered;
+  merged.my_share_hkd = calculateNetShare(nextAmountHkd, nextRecovered);
+
+  if (updates.date && updates.date !== current.date) {
+    merged.date = String(updates.date).slice(0, 10);
+    const oldTs = String(current.timestamp || '');
+    const timeSuffix = oldTs.length > 10 ? oldTs.slice(10) : 'T12:00:00+08:00';
+    merged.timestamp = `${merged.date}${timeSuffix}`;
+  }
+  return merged;
+}
 
 export function getStoredConfig() {
   try {
@@ -50,9 +122,18 @@ export async function hashPin(pin) {
 function loadDemoState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.DEMO_STATE);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        ...parsed,
+        notifications: { ...getDefaultNotificationSettings(), ...(parsed.notifications || {}) }
+      };
+    }
   } catch (_) {}
-  const fresh = buildDemoLedger(new Date());
+  const fresh = {
+    ...buildDemoLedger(new Date()),
+    notifications: getDefaultNotificationSettings()
+  };
   localStorage.setItem(STORAGE_KEYS.DEMO_STATE, JSON.stringify(fresh));
   return fresh;
 }
@@ -62,7 +143,10 @@ function saveDemoState(state) {
 }
 
 export function resetDemoState() {
-  const fresh = buildDemoLedger(new Date());
+  const fresh = {
+    ...buildDemoLedger(new Date()),
+    notifications: getDefaultNotificationSettings()
+  };
   saveDemoState(fresh);
   return fresh;
 }
@@ -99,6 +183,28 @@ async function callGasApi(action, payload = {}) {
   return data;
 }
 
+function upsertDemoRule(state, tx) {
+  if (!tx.merchant || !tx.category || tx.type === 'income') return;
+  const pat = tx.merchant.trim();
+  if (!pat) return;
+  const existingRule = state.rules.find((r) => r.pattern.toLowerCase() === pat.toLowerCase());
+  if (existingRule) {
+    existingRule.category = tx.category;
+    existingRule.type = tx.type;
+    existingRule.hit_count = (existingRule.hit_count || 0) + 1;
+  } else {
+    state.rules.unshift({
+      id: `rule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      pattern: pat,
+      match_type: 'contains',
+      category: tx.category,
+      type: tx.type,
+      normalized_name: pat,
+      hit_count: 1
+    });
+  }
+}
+
 export const LedgerApi = {
   async testConnection(gasUrl, apiToken) {
     const res = await fetch(gasUrl.trim(), {
@@ -115,7 +221,11 @@ export const LedgerApi = {
   async bootstrap() {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live' || !cfg.gasUrl) {
-      return { ...loadDemoState(), mode: 'demo' };
+      return {
+        ...loadDemoState(),
+        fxRates: getDefaultFxRates(),
+        mode: 'demo'
+      };
     }
     try {
       const data = await callGasApi('bootstrap', {});
@@ -124,6 +234,8 @@ export const LedgerApi = {
         rules: data.rules || [],
         budgets: data.budgets || [],
         recurring: data.recurring || [],
+        fxRates: { ...getDefaultFxRates(), ...(data.fxRates || {}) },
+        notifications: { ...getDefaultNotificationSettings(), ...(data.notifications || {}) },
         lastSync: data.lastSync || new Date().toISOString()
       };
       localStorage.setItem(STORAGE_KEYS.LIVE_CACHE, JSON.stringify(state));
@@ -132,17 +244,25 @@ export const LedgerApi = {
       // Fallback to cached live data if momentarily offline
       const cached = localStorage.getItem(STORAGE_KEYS.LIVE_CACHE);
       if (cached) {
-        return { ...JSON.parse(cached), mode: 'live', offlineFallback: true, error: err.message };
+        const parsed = JSON.parse(cached);
+        return {
+          ...parsed,
+          fxRates: { ...getDefaultFxRates(), ...(parsed.fxRates || {}) },
+          notifications: { ...getDefaultNotificationSettings(), ...(parsed.notifications || {}) },
+          mode: 'live',
+          offlineFallback: true,
+          error: err.message
+        };
       }
       throw err;
     }
   },
 
-  async addTransaction(txPayload) {
+  async addTransaction(txPayload, fxRates = null) {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
       const state = loadDemoState();
-      const { amount_hkd, fx_rate } = convertToHkd(txPayload.amount_orig, txPayload.currency || 'HKD');
+      const { amount_hkd, fx_rate } = convertToHkd(txPayload.amount_orig, txPayload.currency || 'HKD', fxRates);
       const recovered = Number(txPayload.recovered_hkd) || 0;
       const newTx = {
         id: `demo_${Date.now()}`,
@@ -171,48 +291,38 @@ export const LedgerApi = {
     return res.transaction;
   },
 
-  async updateTransaction(id, updates, learnRule = false) {
+  async updateTransaction(id, updates, learnRule = false, fxRates = null) {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
       const state = loadDemoState();
       const idx = state.transactions.findIndex((t) => t.id === id);
       if (idx === -1) throw new Error('找不到該筆帳目');
-      const current = state.transactions[idx];
-      const nextAmountHkd = updates.amount_hkd !== undefined ? Number(updates.amount_hkd) : current.amount_hkd;
-      const nextRecovered = updates.recovered_hkd !== undefined ? Number(updates.recovered_hkd) : (current.recovered_hkd || 0);
-      const updated = {
-        ...current,
-        ...updates,
-        amount_hkd: nextAmountHkd,
-        recovered_hkd: nextRecovered,
-        my_share_hkd: calculateNetShare(nextAmountHkd, nextRecovered),
-        status: 'verified'
-      };
+      const updated = applyDemoTxUpdates(state.transactions[idx], updates, fxRates);
       state.transactions[idx] = updated;
-
-      if (learnRule && updated.merchant && updated.category && updated.type !== 'income') {
-        const pat = updated.merchant.trim();
-        const existingRule = state.rules.find((r) => r.pattern.toLowerCase() === pat.toLowerCase());
-        if (existingRule) {
-          existingRule.category = updated.category;
-          existingRule.type = updated.type;
-          existingRule.hit_count = (existingRule.hit_count || 0) + 1;
-        } else {
-          state.rules.unshift({
-            id: `rule_${Date.now()}`,
-            pattern: pat,
-            match_type: 'contains',
-            category: updated.category,
-            type: updated.type,
-            normalized_name: pat,
-            hit_count: 1
-          });
-        }
-      }
+      if (learnRule) upsertDemoRule(state, updated);
       saveDemoState(state);
       return { transaction: updated, rules: state.rules };
     }
     return await callGasApi('updateTransaction', { id, updates, learnRule });
+  },
+
+  async batchUpdateTransactions(ids, updates, learnRule = false) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      const idSet = new Set(ids);
+      const updatedList = [];
+      for (let i = 0; i < state.transactions.length; i++) {
+        if (!idSet.has(state.transactions[i].id)) continue;
+        const updated = applyDemoTxUpdates(state.transactions[i], updates);
+        state.transactions[i] = updated;
+        updatedList.push(updated);
+        if (learnRule) upsertDemoRule(state, updated);
+      }
+      saveDemoState(state);
+      return { updatedCount: updatedList.length, transactions: updatedList, rules: state.rules };
+    }
+    return await callGasApi('batchUpdateTransactions', { ids, updates, learnRule });
   },
 
   async deleteTransaction(id) {
@@ -225,6 +335,19 @@ export const LedgerApi = {
     }
     await callGasApi('deleteTransaction', { id });
     return true;
+  },
+
+  async batchDeleteTransactions(ids) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      const idSet = new Set(ids);
+      const before = state.transactions.length;
+      state.transactions = state.transactions.filter((t) => !idSet.has(t.id));
+      saveDemoState(state);
+      return { deletedCount: before - state.transactions.length };
+    }
+    return await callGasApi('batchDeleteTransactions', { ids });
   },
 
   async saveBudgets(budgets) {
@@ -276,6 +399,48 @@ export const LedgerApi = {
     return res.rules;
   },
 
+  async saveNotificationSettings(payload) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      const cur = state.notifications || getDefaultNotificationSettings();
+      if (payload.clearCredentials) {
+        state.notifications = {
+          ...cur,
+          enabled: false,
+          budgetAlertEnabled: false,
+          configured: false,
+          chatIdMasked: ''
+        };
+      } else {
+        const hasNewCreds = Boolean(payload.botToken && payload.chatId);
+        state.notifications = {
+          ...cur,
+          enabled: payload.enabled !== undefined ? Boolean(payload.enabled) : cur.enabled,
+          scope: payload.scope || cur.scope,
+          skipTransfers: payload.skipTransfers !== undefined ? Boolean(payload.skipTransfers) : cur.skipTransfers,
+          budgetAlertEnabled: payload.budgetAlertEnabled !== undefined ? Boolean(payload.budgetAlertEnabled) : cur.budgetAlertEnabled,
+          configured: hasNewCreds ? true : cur.configured,
+          chatIdMasked: payload.chatId ? maskChatId(payload.chatId) : cur.chatIdMasked
+        };
+      }
+      saveDemoState(state);
+      return { ok: true, notifications: state.notifications };
+    }
+    return await callGasApi('saveNotificationSettings', payload);
+  },
+
+  async testTelegramNotification(payload = {}) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      return {
+        ok: true,
+        message: 'Demo 模式模擬成功！切換至 Live Google Sheets 模式後即可真機收到 Telegram 通知。'
+      };
+    }
+    return await callGasApi('testTelegramNotification', payload);
+  },
+
   async syncGmail() {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
@@ -292,3 +457,4 @@ export const LedgerApi = {
     return await callGasApi('generateInsight', { yearMonth });
   }
 };
+
