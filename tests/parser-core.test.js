@@ -11,6 +11,11 @@ import {
   parseHsbcOrPaymeText
 } from '../assets/js/parser-core.js';
 import { buildCsvContent } from '../assets/js/exporter.js';
+import {
+  formatHktDate,
+  formatHktTime,
+  normalizeTransactionDateTime
+} from '../assets/js/config.js';
 
 const results = [];
 
@@ -397,6 +402,38 @@ test('parseHsbcOrPaymeText parses HSBC Successful payment transfer email', () =>
   assertEqual(res.merchant, 'CHU T** Y**');
   assertEqual(res.amount_orig, 45);
   assertEqual(res.status_hint, 'needs_review');
+});
+
+// 31. Hong Kong timezone date/time normalization & CSV export
+test('HKT date/time helpers normalize UTC ISO strings and Sheets Date serialization', () => {
+  // Sheets midnight HKT serialized to UTC ISO -> next calendar day in HKT
+  assertEqual(formatHktDate('2026-12-08T16:00:00.000Z'), '2026-12-09');
+  // Plain YYYY-MM-DD stays unchanged
+  assertEqual(formatHktDate('2026-12-09'), '2026-12-09');
+  // UTC timestamps convert to HKT HH:mm
+  assertEqual(formatHktTime('2026-12-08T23:53:04.000Z'), '07:53');
+  assertEqual(formatHktTime('2026-12-09T06:23:06.404Z'), '14:23');
+  assertEqual(formatHktTime('2026-12-09T13:20:36+08:00'), '13:20');
+
+  const normalized = normalizeTransactionDateTime({
+    id: 'tx_tz',
+    date: '2026-12-08T16:00:00.000Z',
+    timestamp: '2026-12-08T23:53:04.000Z'
+  });
+  assertEqual(normalized.date, '2026-12-09');
+
+  const csv = buildCsvContent([
+    {
+      date: '2026-12-08T16:00:00.000Z',
+      timestamp: '2026-12-08T23:53:04.000Z',
+      type: 'expense',
+      merchant: '港鐵 MTR',
+      category: '交通',
+      amount_hkd: 14.8,
+      my_share_hkd: 14.8
+    }
+  ]);
+  assertTrue(csv.includes('2026-12-09,07:53,支出,港鐵 MTR'), 'CSV should export HKT date & time');
 });
 
 export function runAllTests() {

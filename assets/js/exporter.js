@@ -1,3 +1,5 @@
+import { formatHktDate, formatHktTime } from './config.js';
+
 function csvEscape(val) {
   const s = val === null || val === undefined ? '' : String(val);
   if (/[",\r\n]/.test(s)) {
@@ -28,8 +30,8 @@ function mapTxToRow(t) {
   const typeLabel =
     t.type === 'income' ? '收入' : t.type === 'transfer' ? '內部轉帳' : t.type === 'refund' ? '退款' : '支出';
   return [
-    t.date || '',
-    t.timestamp ? t.timestamp.slice(11, 16) : '',
+    formatHktDate(t.date || t.timestamp) || '',
+    formatHktTime(t.timestamp),
     typeLabel,
     t.merchant || '',
     t.category || '',

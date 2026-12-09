@@ -1,4 +1,4 @@
-const CACHE_NAME = 'auto-ledger-v5';
+const CACHE_NAME = 'auto-ledger-v6';
 const STATIC_ASSETS = [
   './',
   './index.html',

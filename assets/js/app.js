@@ -5,7 +5,11 @@ import {
   QUICK_CURRENCIES,
   formatCurrencyAmount,
   formatHKD,
+  formatHktDate,
+  formatHktTime,
+  formatHktTimeWithSeconds,
   getCategoryMeta,
+  getCurrentHktYearMonth,
   getSourceMeta,
   renderCategoryIcon
 } from './config.js';
@@ -33,8 +37,7 @@ import {
 import { exportCsv, exportExcel, exportJson } from './exporter.js';
 
 function currentYearMonth() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  return getCurrentHktYearMonth();
 }
 
 function shiftMonth(ym, delta) {
@@ -75,7 +78,7 @@ const state = {
   },
   exportRange: {
     start: `${currentYearMonth()}-01`,
-    end: new Date().toISOString().slice(0, 10),
+    end: formatHktDate(new Date()),
     category: 'all',
     includeTransfers: false
   }
@@ -535,7 +538,7 @@ function renderLedger(root) {
                   const net = t.my_share_hkd ?? calculateNetShare(t.amount_hkd, t.recovered_hkd);
                   const isSplit = Number(t.recovered_hkd) > 0;
                   const isFx = t.currency && t.currency !== 'HKD';
-                  const timeStr = t.timestamp && t.timestamp.length >= 16 ? t.timestamp.slice(11, 16) : '';
+                  const timeStr = formatHktTime(t.timestamp);
                   const isSelected = state.batchMode && state.selectedTxIds.has(t.id);
 
                   let amtStr = `-${formatHKD(net)}`;
@@ -1647,7 +1650,7 @@ function openEditModal(tx) {
   const initialOrig = tx.amount_orig !== undefined && tx.amount_orig !== '' ? Number(tx.amount_orig) : (Number(tx.amount_hkd) || 0);
   const initialHkd = Number(tx.amount_hkd) || 0;
   let recovered = Number(tx.recovered_hkd) || 0;
-  const dateVal = (tx.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const dateVal = formatHktDate(tx.date || tx.timestamp || new Date());
 
   openModal(`
     <div class="modal-header">
@@ -1727,7 +1730,7 @@ function openEditModal(tx) {
         <div class="raw-preview-meta">
           <span class="tag">${escapeHtml(getSourceMeta(tx.source).label)}</span>
           ${tx.payment_method ? `<span>${escapeHtml(tx.payment_method)}</span>` : ''}
-          ${tx.date ? `<span>· ${escapeHtml(tx.date)}${tx.timestamp && tx.timestamp.length >= 16 ? ` ${escapeHtml(tx.timestamp.slice(11, 16))}` : ''}</span>` : ''}
+          ${dateVal ? `<span>· ${escapeHtml(dateVal)}${formatHktTime(tx.timestamp) ? ` ${escapeHtml(formatHktTime(tx.timestamp))}` : ''}</span>` : ''}
         </div>
         ${tx.merchant_raw ? `<div class="raw-preview-text">${escapeHtml(tx.merchant_raw)}</div>` : ''}
       </div>
@@ -1879,7 +1882,7 @@ function openQuickAddModal() {
   let txType = 'expense';
   let selectedCat = '餐飲';
   let selectedCurrency = 'HKD';
-  const today = new Date().toISOString().slice(0, 10);
+  const today = formatHktDate(new Date());
 
   openModal(`
     <div class="modal-header">
@@ -1994,7 +1997,7 @@ function openQuickAddModal() {
       return;
     }
     const dateVal = document.getElementById('add-date').value || today;
-    const nowTime = new Date().toTimeString().slice(0, 8);
+    const nowTime = formatHktTimeWithSeconds(new Date());
     try {
       const created = await LedgerApi.addTransaction({
         type: txType,

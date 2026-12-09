@@ -302,8 +302,9 @@ function processIncomingTransaction_(payload) {
     }
 
     const fx = convertToHkd_(parsed.amount_orig, parsed.currency || 'HKD');
-    const ts = parsed.timestamp || new Date().toISOString();
-    const dateStr = formatDateHkt_(new Date(ts));
+    const tsDate = parsed.timestamp ? new Date(parsed.timestamp) : new Date();
+    const ts = formatTimestampHkt_(tsDate);
+    const dateStr = formatDateHkt_(tsDate);
 
     const incoming = {
       id: 'tx_' + Utilities.getUuid().slice(0, 8),
@@ -374,8 +375,9 @@ function processIncomingTransaction_(payload) {
 function addManualTransaction_(payload) {
   const fx = convertToHkd_(payload.amount_orig || 0, payload.currency || 'HKD');
   const rec = Math.min(fx.amount_hkd, Math.max(0, Number(payload.recovered_hkd) || 0));
-  const ts = payload.timestamp || new Date().toISOString();
-  const dateStr = payload.date || formatDateHkt_(new Date(ts));
+  const tsDate = payload.timestamp ? new Date(payload.timestamp) : new Date();
+  const ts = formatTimestampHkt_(tsDate);
+  const dateStr = payload.date ? String(payload.date).slice(0, 10) : formatDateHkt_(tsDate);
   const tx = {
     id: 'tx_' + Utilities.getUuid().slice(0, 8),
     timestamp: ts,
@@ -1006,7 +1008,26 @@ function parseAmount_(val) {
 }
 
 function formatDateHkt_(dateObj) {
-  return Utilities.formatDate(dateObj, 'Asia/Hong_Kong', 'yyyy-MM-dd');
+  const d = (dateObj instanceof Date && !isNaN(dateObj.getTime())) ? dateObj : new Date();
+  return Utilities.formatDate(d, 'Asia/Hong_Kong', 'yyyy-MM-dd');
+}
+
+function formatTimestampHkt_(dateObj) {
+  const d = (dateObj instanceof Date && !isNaN(dateObj.getTime())) ? dateObj : new Date();
+  return Utilities.formatDate(d, 'Asia/Hong_Kong', "yyyy-MM-dd'T'HH:mm:ss'+08:00'");
+}
+
+function normalizeSheetCell_(header, val, ssTz) {
+  if (val instanceof Date) {
+    if (header === 'date') {
+      return Utilities.formatDate(val, ssTz || 'Asia/Hong_Kong', 'yyyy-MM-dd');
+    }
+    return formatTimestampHkt_(val);
+  }
+  if (header === 'date' && typeof val === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(val)) {
+    return formatDateHkt_(new Date(val));
+  }
+  return val;
 }
 
 function appendNote_(oldNote, tag) {
@@ -1015,15 +1036,17 @@ function appendNote_(oldNote, tag) {
 }
 
 function readObjects_(sheetName) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(sheetName);
   if (!sheet || sheet.getLastRow() <= 1) return [];
+  const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
   const data = sheet.getDataRange().getValues();
   const headers = data[0];
   const out = [];
   for (let r = 1; r < data.length; r++) {
     const obj = {};
     for (let c = 0; c < headers.length; c++) {
-      obj[headers[c]] = data[r][c];
+      obj[headers[c]] = normalizeSheetCell_(headers[c], data[r][c], ssTz);
     }
     out.push(obj);
   }
@@ -1038,7 +1061,9 @@ function appendObject_(sheetName, obj) {
 }
 
 function updateTransactionById_(id, updates, learnRule) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.TX);
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEETS.TX);
+  const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
   const data = sheet.getDataRange().getValues();
   const headers = data[0];
   const idCol = headers.indexOf('id');
@@ -1046,8 +1071,11 @@ function updateTransactionById_(id, updates, learnRule) {
   for (let r = 1; r < data.length; r++) {
     if (data[r][idCol] === id) {
       const current = {};
-      headers.forEach(function (h, idx) { current[h] = data[r][idx]; });
+      headers.forEach(function (h, idx) {
+        current[h] = normalizeSheetCell_(h, data[r][idx], ssTz);
+      });
       const merged = Object.assign({}, current, updates, { status: 'verified' });
+      if (merged.date) merged.date = String(merged.date).slice(0, 10);
       const gross = Number(merged.amount_hkd) || 0;
       const rec = Math.min(gross, Math.max(0, Number(merged.recovered_hkd) || 0));
       merged.recovered_hkd = rec;

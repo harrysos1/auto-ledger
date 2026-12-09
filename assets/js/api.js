@@ -1,4 +1,4 @@
-import { CURRENCIES } from './config.js';
+import { CURRENCIES, formatHktDate, normalizeTransactionDateTime } from './config.js';
 import { buildDemoLedger } from './demo-data.js';
 import { calculateNetShare, convertToHkd } from './parser-core.js';
 
@@ -230,7 +230,7 @@ export const LedgerApi = {
     try {
       const data = await callGasApi('bootstrap', {});
       const state = {
-        transactions: data.transactions || [],
+        transactions: (data.transactions || []).map(normalizeTransactionDateTime),
         rules: data.rules || [],
         budgets: data.budgets || [],
         recurring: data.recurring || [],
@@ -247,6 +247,7 @@ export const LedgerApi = {
         const parsed = JSON.parse(cached);
         return {
           ...parsed,
+          transactions: (parsed.transactions || []).map(normalizeTransactionDateTime),
           fxRates: { ...getDefaultFxRates(), ...(parsed.fxRates || {}) },
           notifications: { ...getDefaultNotificationSettings(), ...(parsed.notifications || {}) },
           mode: 'live',
@@ -266,7 +267,7 @@ export const LedgerApi = {
       const recovered = Number(txPayload.recovered_hkd) || 0;
       const newTx = {
         id: `demo_${Date.now()}`,
-        date: txPayload.date || new Date().toISOString().slice(0, 10),
+        date: formatHktDate(txPayload.date || new Date()),
         timestamp: txPayload.timestamp || new Date().toISOString(),
         source: txPayload.source || 'manual',
         type: txPayload.type || 'expense',
@@ -288,7 +289,7 @@ export const LedgerApi = {
       return newTx;
     }
     const res = await callGasApi('addTransaction', txPayload);
-    return res.transaction;
+    return normalizeTransactionDateTime(res.transaction);
   },
 
   async updateTransaction(id, updates, learnRule = false, fxRates = null) {
@@ -303,7 +304,9 @@ export const LedgerApi = {
       saveDemoState(state);
       return { transaction: updated, rules: state.rules };
     }
-    return await callGasApi('updateTransaction', { id, updates, learnRule });
+    const res = await callGasApi('updateTransaction', { id, updates, learnRule });
+    if (res && res.transaction) res.transaction = normalizeTransactionDateTime(res.transaction);
+    return res;
   },
 
   async batchUpdateTransactions(ids, updates, learnRule = false) {
@@ -322,7 +325,11 @@ export const LedgerApi = {
       saveDemoState(state);
       return { updatedCount: updatedList.length, transactions: updatedList, rules: state.rules };
     }
-    return await callGasApi('batchUpdateTransactions', { ids, updates, learnRule });
+    const res = await callGasApi('batchUpdateTransactions', { ids, updates, learnRule });
+    if (res && Array.isArray(res.transactions)) {
+      res.transactions = res.transactions.map(normalizeTransactionDateTime);
+    }
+    return res;
   },
 
   async deleteTransaction(id) {

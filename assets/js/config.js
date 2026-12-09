@@ -152,6 +152,80 @@ export function formatHKD(value, opts = {}) {
   return `${num < 0 ? '-' : ''}HK$${absFormatted}`;
 }
 
+export const HK_TIMEZONE = 'Asia/Hong_Kong';
+
+function getHktParts(input = new Date()) {
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: HK_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(d);
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  return map;
+}
+
+/**
+ * Format any Date or ISO timestamp into Hong Kong YYYY-MM-DD.
+ * Plain YYYY-MM-DD strings are returned as-is.
+ */
+export function formatHktDate(input = new Date()) {
+  if (!input) return '';
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  }
+  const p = getHktParts(input);
+  return p ? `${p.year}-${p.month}-${p.day}` : '';
+}
+
+/**
+ * Format any Date or ISO timestamp into Hong Kong HH:mm (24h).
+ */
+export function formatHktTime(input) {
+  if (!input) return '';
+  const p = getHktParts(input);
+  if (p) return `${p.hour}:${p.minute}`;
+  if (typeof input === 'string') {
+    const m = input.match(/T(\d{2}:\d{2})/);
+    if (m) return m[1];
+  }
+  return '';
+}
+
+/**
+ * Format any Date or ISO timestamp into Hong Kong HH:mm:ss (24h).
+ */
+export function formatHktTimeWithSeconds(input = new Date()) {
+  const p = getHktParts(input);
+  return p ? `${p.hour}:${p.minute}:${p.second}` : '00:00:00';
+}
+
+export function getCurrentHktYearMonth(input = new Date()) {
+  const dateStr = formatHktDate(input);
+  return dateStr ? dateStr.slice(0, 7) : '';
+}
+
+/**
+ * Normalize a transaction's `date` into HKT YYYY-MM-DD so Google Sheets
+ * Date serialization (e.g. "2026-12-08T16:00:00.000Z") never shifts days.
+ */
+export function normalizeTransactionDateTime(tx) {
+  if (!tx || typeof tx !== 'object') return tx;
+  const normalizedDate = formatHktDate(tx.date) || formatHktDate(tx.timestamp) || '';
+  if (normalizedDate === tx.date) return tx;
+  return { ...tx, date: normalizedDate };
+}
+
 export function renderCategoryIcon(categoryId, size = 18) {
   const meta = getCategoryMeta(categoryId);
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${meta.icon}</svg>`;
