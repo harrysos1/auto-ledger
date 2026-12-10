@@ -17,7 +17,7 @@
 ## 本機預覽與測試
 
 ```zsh
-python3 -m http.server 8765 --directory "/Users/gomamame/Documents/Auto ledger "
+python3 -m http.server 8765 --directory "/Users/gomamame/Documents/Auto-ledger"
 ```
 
 - Dashboard：`http://127.0.0.1:8765/`

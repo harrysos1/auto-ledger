@@ -1,2 +1,5 @@
 .DS_Store
 .gdrive-sync.json
+.clasp.json
+gas/.clasp.json
+.agents/rules/local-ids.md

@@ -122,7 +122,8 @@ function setupSpreadsheet() {
     'id', 'name', 'day_of_month', 'amount', 'currency',
     'category', 'type', 'payment_method', 'active', 'last_run_ym'
   ];
-  ensureSheet_(ss, SHEETS.RECURRING, recHeaders, '#312E81');
+  const recSheet = ensureSheet_(ss, SHEETS.RECURRING, recHeaders, '#312E81');
+  recSheet.getRange('J:J').setNumberFormat('@');
 
   const setHeaders = ['key', 'value'];
   const setSheet = ensureSheet_(ss, SHEETS.SETTINGS, setHeaders, '#1E293B');
@@ -261,14 +262,58 @@ function routeAction_(action, payload) {
 
 /* ==================== Ingestion, Dedup & Classification ==================== */
 
+function classifyIncomingTransaction_(incoming, statusHint) {
+  if (incoming.source === 'octopus' && Number(incoming.amount_hkd) === 0) {
+    incoming.status = statusHint || 'needs_review';
+    return;
+  }
+
+  // Check MerchantRules first so user-defined transfer rules (e.g. own masked name) override income/expense
+  const matchedRule = matchRuleOnly_(incoming.merchant, incoming.merchant_raw + ' ' + incoming.note);
+
+  // Classification (MerchantRules -> Gemini -> Fallback)
+  if (incoming.type === 'transfer' || (matchedRule && matchedRule.type === 'transfer')) {
+    incoming.type = 'transfer';
+    incoming.category = '內部轉帳';
+    if (matchedRule && matchedRule.normalized_name) incoming.merchant = matchedRule.normalized_name;
+    incoming.status = 'auto';
+  } else if (incoming.type === 'income') {
+    incoming.category = '收入';
+    incoming.status = statusHint || 'auto';
+  } else if (!incoming.category) {
+    const cls = classifyTransaction_(incoming.merchant, incoming.merchant_raw + ' ' + incoming.note, incoming.amount_hkd);
+    incoming.category = cls.category;
+    if (cls.normalized_name) incoming.merchant = cls.normalized_name;
+    if (cls.type) incoming.type = cls.type;
+    if (statusHint === 'needs_review') {
+      incoming.status = 'needs_review';
+    } else {
+      incoming.status = cls.confidence < 0.75 ? 'needs_review' : 'auto';
+    }
+  }
+}
+
 function processIncomingTransaction_(payload) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
     let parsed = null;
+    const isWalletNotif =
+      payload.source === 'wallet_notification' ||
+      payload.notification_body !== undefined ||
+      (payload.body !== undefined && (payload.title !== undefined || payload.subtitle !== undefined));
 
-    // Raw SMS or Email body sent from iPhone Shortcut or Gmail
-    if (payload.raw_text || payload.sms || payload.text) {
+    // 1. iOS 27 Apple Wallet Notification trigger (handles Octopus real amounts & in-app Apple Pay)
+    if (isWalletNotif) {
+      const notifBody = payload.body !== undefined ? payload.body : payload.notification_body;
+      parsed = parseWalletNotification_(payload.title, payload.subtitle, notifBody);
+      if (!parsed) {
+        return { ok: true, skipped: true, reason: '非交易 Apple Wallet 通知（如低餘額或入閘提示），已略過' };
+      }
+      if (payload.source_ref) parsed.source_ref = payload.source_ref;
+      if (payload.timestamp) parsed.timestamp = payload.timestamp;
+    } else if (payload.raw_text || payload.sms || payload.text) {
+      // 2. Raw SMS or Email body sent from iPhone Shortcut or Gmail
       const txt = payload.raw_text || payload.sms || payload.text;
       const subj = payload.subject || '';
       const sender = payload.sender || '';
@@ -287,29 +332,61 @@ function processIncomingTransaction_(payload) {
       if (payload.source_ref) parsed.source_ref = payload.source_ref;
       if (payload.timestamp) parsed.timestamp = payload.timestamp;
     } else {
-      // Structured payload from iPhone Shortcuts (Apple Pay / Octopus)
+      // 3. Structured payload from iPhone Shortcuts Transaction automation (Apple Pay / Octopus)
       const amt = parseAmount_(payload.amount !== undefined ? payload.amount : payload.amount_orig);
-      const cardName = String(payload.card || payload.payment_method || '');
-      const isOctopus = cardName.toLowerCase().includes('octopus') || cardName.includes('八達通') || payload.source === 'octopus';
-      const merchantRaw = String(payload.merchant || payload.merchant_raw || 'Apple Pay 消費').trim();
-      const transferType = detectTransferType_(merchantRaw, cardName);
+      const cardName = String(payload.card || payload.payment_method || '').trim();
+      const isOctopus = cardName.toLowerCase().indexOf('octopus') !== -1 || cardName.indexOf('八達通') !== -1 || payload.source === 'octopus';
+      const rawMerch = String(payload.merchant || payload.merchant_raw || '').trim();
+      const transferType = detectTransferType_(rawMerch, cardName);
 
-      parsed = {
-        source: payload.source || (isOctopus ? 'octopus' : 'apple_pay'),
-        type: payload.type || transferType || 'expense',
-        merchant: normalizeMerchant_(merchantRaw),
-        merchant_raw: merchantRaw,
-        amount_orig: amt,
-        currency: String(payload.currency || 'HKD').toUpperCase(),
-        payment_method: cardName || (isOctopus ? 'Apple Wallet 八達通' : 'Apple Pay'),
-        category_hint: transferType ? '內部轉帳' : payload.category,
-        source_ref: payload.source_ref || '',
-        timestamp: payload.timestamp || new Date().toISOString(),
-        note: payload.note || ''
-      };
+      if (isOctopus && amt <= 0) {
+        parsed = {
+          source: 'octopus',
+          type: 'expense',
+          merchant: '八達通消費（待補金額）',
+          merchant_raw: rawMerch || cardName || 'Octopus',
+          amount_orig: 0,
+          currency: String(payload.currency || 'HKD').toUpperCase(),
+          payment_method: cardName || 'Apple Wallet 八達通',
+          category_hint: '其他',
+          status_hint: 'needs_review',
+          allow_zero_amount: true,
+          source_ref: payload.source_ref || '',
+          timestamp: payload.timestamp || new Date().toISOString(),
+          note: payload.note || '八達通拍卡（系統未回傳金額，請補填實付銀碼）'
+        };
+      } else {
+        let finalMerchant = rawMerch || 'Apple Pay 消費';
+        let statusHint = payload.status || '';
+        if (isOctopus) {
+          if (!rawMerch || isGenericOctopusMerchant_(rawMerch)) {
+            finalMerchant = '八達通消費';
+            statusHint = transferType ? 'auto' : 'needs_review';
+          } else {
+            finalMerchant = normalizeMerchant_(rawMerch);
+          }
+        } else {
+          finalMerchant = normalizeMerchant_(finalMerchant);
+        }
+
+        parsed = {
+          source: payload.source || (isOctopus ? 'octopus' : 'apple_pay'),
+          type: payload.type || transferType || 'expense',
+          merchant: finalMerchant,
+          merchant_raw: rawMerch || finalMerchant,
+          amount_orig: amt,
+          currency: String(payload.currency || 'HKD').toUpperCase(),
+          payment_method: cardName || (isOctopus ? 'Apple Wallet 八達通' : 'Apple Pay'),
+          category_hint: transferType ? '內部轉帳' : payload.category,
+          status_hint: statusHint,
+          source_ref: payload.source_ref || '',
+          timestamp: payload.timestamp || new Date().toISOString(),
+          note: payload.note || ''
+        };
+      }
     }
 
-    if (!parsed.amount_orig || parsed.amount_orig <= 0) {
+    if ((!parsed.amount_orig || parsed.amount_orig <= 0) && !parsed.allow_zero_amount) {
       return { ok: true, skipped: true, reason: '金額為 0，已略過' };
     }
 
@@ -340,42 +417,62 @@ function processIncomingTransaction_(payload) {
       source_ref: parsed.source_ref || ''
     };
 
-    // Deduplication check against recent rows
     const recentRows = readObjects_(SHEETS.TX).slice(-120);
+
+    // 1. Incoming $0 Octopus draft: skip if an Octopus transaction or $0 draft was already recorded just now
+    if (incoming.source === 'octopus' && incoming.amount_hkd === 0) {
+      const zeroDup = findRecentOctopusForZeroDraft_(incoming, recentRows);
+      if (zeroDup) {
+        return { ok: true, action: 'merged', skipped: true, id: zeroDup.id, reason: '近期已有八達通紀錄，略過重複草稿' };
+      }
+    }
+
+    // 2. Real-amount Octopus transaction: upgrade recent $0 Octopus draft in place if present
+    if (incoming.source === 'octopus' && incoming.amount_hkd > 0) {
+      const placeholder = findRecentOctopusPlaceholder_(incoming, recentRows);
+      if (placeholder) {
+        classifyIncomingTransaction_(incoming, parsed.status_hint);
+        const upgraded = updateTransactionById_(placeholder.id, {
+          merchant: incoming.merchant,
+          merchant_raw: incoming.merchant_raw,
+          type: incoming.type,
+          category: incoming.category,
+          amount_orig: incoming.amount_orig,
+          currency: incoming.currency,
+          fx_rate: incoming.fx_rate,
+          amount_hkd: incoming.amount_hkd,
+          my_share_hkd: incoming.amount_hkd,
+          recovered_hkd: 0,
+          payment_method: incoming.payment_method,
+          status: incoming.status,
+          dedup_key: incoming.dedup_key,
+          note: '已由 Apple Wallet 通知自動補填實數'
+        }, false);
+        try {
+          if (upgraded && upgraded.transaction) {
+            notifyNewTransactionIfEnabled_(upgraded.transaction);
+            checkAndNotifyBudgetAlert_(upgraded.transaction);
+          }
+        } catch (notifyErr) {
+          console.error('Telegram upgrade notification error:', notifyErr.message);
+        }
+        return { ok: true, action: 'upgraded', id: placeholder.id, transaction: upgraded.transaction };
+      }
+    }
+
+    // 3. Standard deduplication check against recent rows
     const dup = findDuplicate_(incoming, recentRows);
     if (dup) {
       const mergedNote = appendNote_(dup.note, '已合併 ' + incoming.source);
-      const updates = { note: mergedNote };
-      if ((!dup.merchant || dup.merchant.indexOf('HSBC') === 0) && incoming.merchant && incoming.merchant.indexOf('HSBC') !== 0) {
+      const updates = { note: mergedNote, status: dup.status };
+      if ((!dup.merchant || dup.merchant.indexOf('HSBC') === 0 || isGenericOctopusMerchant_(dup.merchant)) && incoming.merchant && incoming.merchant.indexOf('HSBC') !== 0 && !isGenericOctopusMerchant_(incoming.merchant)) {
         updates.merchant = incoming.merchant;
       }
       updateTransactionById_(dup.id, updates, false);
       return { ok: true, action: 'merged', id: dup.id };
     }
 
-    // Check MerchantRules first so user-defined transfer rules (e.g. own masked name) override income/expense
-    const matchedRule = matchRuleOnly_(incoming.merchant, incoming.merchant_raw + ' ' + incoming.note);
-
-    // Classification (MerchantRules -> Gemini -> Fallback)
-    if (incoming.type === 'transfer' || (matchedRule && matchedRule.type === 'transfer')) {
-      incoming.type = 'transfer';
-      incoming.category = '內部轉帳';
-      if (matchedRule && matchedRule.normalized_name) incoming.merchant = matchedRule.normalized_name;
-      incoming.status = 'auto';
-    } else if (incoming.type === 'income') {
-      incoming.category = '收入';
-      incoming.status = parsed.status_hint || 'auto';
-    } else if (!incoming.category) {
-      const cls = classifyTransaction_(incoming.merchant, incoming.merchant_raw + ' ' + incoming.note, incoming.amount_hkd);
-      incoming.category = cls.category;
-      if (cls.normalized_name) incoming.merchant = cls.normalized_name;
-      if (cls.type) incoming.type = cls.type;
-      if (parsed.status_hint === 'needs_review') {
-        incoming.status = 'needs_review';
-      } else {
-        incoming.status = cls.confidence < 0.75 ? 'needs_review' : 'auto';
-      }
-    }
+    classifyIncomingTransaction_(incoming, parsed.status_hint);
 
     appendObject_(SHEETS.TX, incoming);
     try {
@@ -415,7 +512,7 @@ function addManualTransaction_(payload) {
     status: 'verified',
     note: payload.note || '',
     dedup_key: dateStr + '_' + fx.amount_hkd.toFixed(2),
-    source_ref: ''
+    source_ref: payload.source_ref || ''
   };
   appendObject_(SHEETS.TX, tx);
   try {
@@ -821,24 +918,67 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
 
 /* ==================== Recurring Check ==================== */
 
+function isRecurringAlreadyLogged_(rec, ym, existingTx) {
+  if (!rec || !ym || !Array.isArray(existingTx)) return false;
+  const recRef = rec.id ? ('recurring_' + rec.id + '_' + ym) : '';
+  const recName = String(rec.name || '').trim();
+  const recAmount = Number(rec.amount) || 0;
+
+  for (let i = 0; i < existingTx.length; i++) {
+    const tx = existingTx[i];
+    if (recRef && tx.source_ref && String(tx.source_ref) === recRef) return true;
+    if (
+      tx.source === 'recurring' &&
+      String(tx.date || '').indexOf(ym) === 0 &&
+      String(tx.merchant || '').trim() === recName &&
+      Math.abs((Number(tx.amount_orig) || 0) - recAmount) < 0.01
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function runDailyRecurringCheck() {
-  const now = new Date();
-  const hktStr = Utilities.formatDate(now, 'Asia/Hong_Kong', 'yyyy-MM-dd');
-  const ym = hktStr.slice(0, 7);
-  const todayDay = Number(hktStr.slice(8, 10));
-  const y = Number(ym.slice(0, 4));
-  const m = Number(ym.slice(5, 7));
-  const lastDayOfMonth = new Date(y, m, 0).getDate();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const now = new Date();
+    const hktStr = Utilities.formatDate(now, 'Asia/Hong_Kong', 'yyyy-MM-dd');
+    const ym = hktStr.slice(0, 7);
+    const todayDay = Number(hktStr.slice(8, 10));
+    const y = Number(ym.slice(0, 4));
+    const m = Number(ym.slice(5, 7));
+    const lastDayOfMonth = new Date(y, m, 0).getDate();
 
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RECURRING);
-  const rows = readObjects_(SHEETS.RECURRING);
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RECURRING);
+    if (!sheet || sheet.getLastRow() <= 1) return;
+    const rows = readObjects_(SHEETS.RECURRING);
+    const existingTx = readObjects_(SHEETS.TX);
+    const rawLastRuns = sheet.getRange(2, 10, sheet.getLastRow() - 1, 1).getValues();
 
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    if (r.active === false || String(r.active).toLowerCase() === 'false') continue;
-    if (r.last_run_ym === ym) continue;
-    const targetDay = Math.min(Number(r.day_of_month) || 1, lastDayOfMonth);
-    if (todayDay >= targetDay) {
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r.active === false || String(r.active).toLowerCase() === 'false') continue;
+
+      const normalizedLastRun = normalizeYearMonth_(r.last_run_ym);
+      if (normalizedLastRun === ym) {
+        const rawCell = rawLastRuns[i] ? rawLastRuns[i][0] : '';
+        if (rawCell instanceof Date || String(rawCell) !== ym) {
+          sheet.getRange(i + 2, 10).setNumberFormat('@').setValue(ym);
+        }
+        continue;
+      }
+
+      const targetDay = Math.min(Number(r.day_of_month) || 1, lastDayOfMonth);
+      if (todayDay < targetDay) continue;
+
+      const recRef = 'recurring_' + (r.id || i) + '_' + ym;
+      if (isRecurringAlreadyLogged_(r, ym, existingTx)) {
+        sheet.getRange(i + 2, 10).setNumberFormat('@').setValue(ym);
+        continue;
+      }
+
       const created = addManualTransaction_({
         date: hktStr,
         timestamp: hktStr + 'T08:00:00+08:00',
@@ -849,9 +989,13 @@ function runDailyRecurringCheck() {
         amount_orig: r.amount,
         currency: r.currency || 'HKD',
         payment_method: r.payment_method || 'HSBC 信用卡',
-        note: '每月固定自動入帳'
+        note: '每月固定自動入帳',
+        source_ref: recRef
       });
-      sheet.getRange(i + 2, 10).setValue(ym);
+      if (created && created.transaction) {
+        existingTx.push(created.transaction);
+      }
+      sheet.getRange(i + 2, 10).setNumberFormat('@').setValue(ym);
       try {
         if (created && created.transaction) {
           notifyNewTransactionIfEnabled_(created.transaction);
@@ -860,6 +1004,8 @@ function runDailyRecurringCheck() {
         console.error('Telegram recurring notification error:', notifyErr.message);
       }
     }
+  } finally {
+    lock.releaseLock();
   }
 }
 
@@ -1001,6 +1147,7 @@ function findDuplicate_(incoming, existingList) {
   for (let i = existingList.length - 1; i >= 0; i--) {
     const item = existingList[i];
     if (incoming.source_ref && item.source_ref && incoming.source_ref === item.source_ref) return item;
+    if (!(Number(item.amount_hkd) > 0)) continue;
     const itemTime = new Date(item.timestamp).getTime();
     if (isNaN(incTime) || isNaN(itemTime)) continue;
     const diffMin = Math.abs(incTime - itemTime) / 60000;
@@ -1009,6 +1156,186 @@ function findDuplicate_(incoming, existingList) {
     if (Math.abs(incAmt - Number(item.amount_hkd)) > 0.5) continue;
     if (incoming.source === item.source && diffMin > 2) continue;
     return item;
+  }
+  return null;
+}
+
+function isGenericOctopusMerchant_(merchant) {
+  const s = String(merchant || '').trim();
+  if (!s) return true;
+  return /^(purchase|payment|消費|付款|octopus|八達通|paid\s+with\s+octopus|apple\s+wallet\s*八達通|八達通消費(?:（待補金額）|\(待補金額\))?)$/i.test(s);
+}
+
+function isGenericPlaceholderMerchant_(merchant) {
+  const s = String(merchant || '').trim();
+  if (!s) return true;
+  if (isGenericOctopusMerchant_(s)) return true;
+  return /^(apple\s+pay\s*消費|未知商戶|手動記帳|hsbc\s*信用卡消費)$/i.test(s);
+}
+
+function stripBalanceSuffix_(text) {
+  return String(text || '').replace(
+    /(?:remaining(?:\s+balance)?|new\s+balance|current\s+balance|balance|剩餘餘額|餘額)\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*[\d,.]+[\s\S]*/i,
+    ''
+  ).trim();
+}
+
+function isAmountOnlyText_(text) {
+  const s = String(text || '').trim();
+  if (!s) return true;
+  return /^[+\-]?\s*(?:HK\$|HKD|USD|JPY|GBP|EUR|TWD|CNY|RMB|\$)?\s*[\d,]+(?:\.\d{1,2})?(?:\s*(?:HKD|USD|JPY|GBP|EUR|TWD|CNY|RMB))?$/i.test(s);
+}
+
+function parseWalletNotification_(title, subtitle, body) {
+  const t = String(title || '').trim();
+  const sub = String(subtitle || '').trim();
+  const b = String(body || '').trim();
+  const combined = [t, sub, b].filter(Boolean).join('\n');
+  if (!combined) return null;
+
+  const isOctopus =
+    /octopus|八達通/i.test(t) ||
+    (!t || /^(?:wallet|銀包|apple\s*pay)$/i.test(t)
+      ? /octopus|八達通/i.test(combined)
+      : /paid\s+with\s+octopus|八達通付款|八達通自動增值/i.test(combined));
+
+  // Filter non-transaction notifications (low balance, card setup/verification, declined, entry tap without fare)
+  if (/low\s+balance|balance\s+is\s+low|餘額不足|低餘額/i.test(combined)) return null;
+  if (/declined|failed|unsuccessful|cancelled|rejected|未能付款|交易失敗|付款失敗|已被拒絕/i.test(combined)) return null;
+  if (/ready\s+for\s+apple\s+pay|added\s+to\s+wallet|card\s+added|verification\s+code|驗證碼|已加入銀包|可以使用/i.test(combined)) return null;
+
+  const cleanBody = stripBalanceSuffix_(b);
+  const cleanSub = stripBalanceSuffix_(sub);
+  const cleanCombined = stripBalanceSuffix_(combined);
+
+  const amt =
+    extractCurrencyAmount_(cleanBody) ||
+    extractCurrencyAmount_(cleanSub) ||
+    extractCurrencyAmount_(cleanCombined);
+  if (!amt || !(amt.amount > 0)) return null;
+
+  if (isOctopus) {
+    // 1. Top-up / Auto-reload
+    if (/add\s*value|auto[- ]?reload|top[- ]?up|reload|aavs|自動增值|增值/i.test(combined)) {
+      return {
+        source: 'octopus',
+        type: 'transfer',
+        merchant: '八達通增值',
+        merchant_raw: combined.slice(0, 160),
+        amount_orig: amt.amount,
+        currency: amt.currency,
+        payment_method: 'Apple Wallet 八達通',
+        category_hint: '內部轉帳',
+        status_hint: 'auto',
+        note: '由 Apple Wallet 通知自動記錄'
+      };
+    }
+
+    // 2. Transit (MTR / KMB / Citybus / Minibus / Ferry / Tram)
+    if (/\b(?:mtr|kmb|citybus|nwfb|long\s*win|lrt|light\s*rail|tram|ferry|minibus|bus|transit)\b|港鐵|九巴|城巴|新巴|龍運|輕鐵|電車|渡輪|小巴|巴士|交通/i.test(combined)) {
+      let transitMerchant = '八達通交通';
+      if (sub && !isGenericOctopusMerchant_(sub) && !isAmountOnlyText_(sub)) {
+        transitMerchant = normalizeMerchant_(sub);
+      } else if (/mtr|港鐵/i.test(combined)) {
+        transitMerchant = '港鐵 MTR';
+      } else if (/kmb|九巴/i.test(combined)) {
+        transitMerchant = '九巴 KMB';
+      } else if (/citybus|城巴/i.test(combined)) {
+        transitMerchant = '城巴 Citybus';
+      }
+      return {
+        source: 'octopus',
+        type: 'expense',
+        merchant: transitMerchant,
+        merchant_raw: combined.slice(0, 160),
+        amount_orig: amt.amount,
+        currency: amt.currency,
+        payment_method: 'Apple Wallet 八達通',
+        category_hint: '交通',
+        status_hint: 'auto',
+        note: '由 Apple Wallet 通知自動記錄'
+      };
+    }
+
+    // 3. General Octopus purchase
+    const hasSpecificSub = Boolean(sub && !isGenericOctopusMerchant_(sub) && !isAmountOnlyText_(sub));
+    const merchant = hasSpecificSub ? normalizeMerchant_(sub) : '八達通消費';
+    return {
+      source: 'octopus',
+      type: 'expense',
+      merchant: merchant,
+      merchant_raw: combined.slice(0, 160),
+      amount_orig: amt.amount,
+      currency: amt.currency,
+      payment_method: 'Apple Wallet 八達通',
+      category_hint: '',
+      status_hint: hasSpecificSub ? '' : 'needs_review',
+      note: '由 Apple Wallet 通知自動記錄'
+    };
+  }
+
+  // Non-Octopus Apple Pay card notification (including in-app / online Apple Pay)
+  const cardName = t || 'Apple Pay';
+  let merchantCandidate = '';
+  if (sub && !isAmountOnlyText_(sub)) {
+    merchantCandidate = sub;
+  } else {
+    const bodyLines = cleanBody.split('\n').map(function (l) { return l.trim(); }).filter(Boolean);
+    for (let i = 0; i < bodyLines.length; i++) {
+      if (!isAmountOnlyText_(bodyLines[i])) {
+        merchantCandidate = bodyLines[i];
+        break;
+      }
+    }
+  }
+  const merchant = normalizeMerchant_(merchantCandidate || 'Apple Pay 消費');
+  const transferType = detectTransferType_(merchant, combined);
+
+  return {
+    source: 'apple_pay',
+    type: transferType || 'expense',
+    merchant: merchant,
+    merchant_raw: combined.slice(0, 160),
+    amount_orig: amt.amount,
+    currency: amt.currency,
+    payment_method: cardName,
+    category_hint: transferType ? '內部轉帳' : '',
+    status_hint: transferType ? 'auto' : '',
+    note: '由 Apple Wallet 通知自動記錄'
+  };
+}
+
+function findRecentOctopusPlaceholder_(incoming, existingList) {
+  if (!incoming || incoming.source !== 'octopus' || !(Number(incoming.amount_hkd) > 0)) return null;
+  const incTime = new Date(incoming.timestamp).getTime();
+  if (isNaN(incTime)) return null;
+
+  for (let i = existingList.length - 1; i >= 0; i--) {
+    const item = existingList[i];
+    if (item.source !== 'octopus') continue;
+    if (Number(item.amount_hkd) !== 0 || item.status !== 'needs_review') continue;
+    const itemTime = new Date(item.timestamp).getTime();
+    if (isNaN(itemTime)) continue;
+    const diffMin = Math.abs(incTime - itemTime) / 60000;
+    if (diffMin <= 5) return item;
+  }
+  return null;
+}
+
+function findRecentOctopusForZeroDraft_(incoming, existingList) {
+  if (!incoming || incoming.source !== 'octopus' || Number(incoming.amount_hkd) !== 0) return null;
+  const incTime = new Date(incoming.timestamp).getTime();
+  if (isNaN(incTime)) return null;
+
+  for (let i = existingList.length - 1; i >= 0; i--) {
+    const item = existingList[i];
+    if (item.source !== 'octopus') continue;
+    const itemTime = new Date(item.timestamp).getTime();
+    if (isNaN(itemTime)) continue;
+    const diffMin = Math.abs(incTime - itemTime) / 60000;
+    const itemAmt = Number(item.amount_hkd) || 0;
+    if (itemAmt > 0 && diffMin <= 2) return item;
+    if (itemAmt === 0 && diffMin <= 1) return item;
   }
   return null;
 }
@@ -1047,7 +1374,37 @@ function formatTimestampHkt_(dateObj) {
   return Utilities.formatDate(d, 'Asia/Hong_Kong', "yyyy-MM-dd'T'HH:mm:ss'+08:00'");
 }
 
+function normalizeYearMonth_(val, tz) {
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return Utilities.formatDate(val, tz || 'Asia/Hong_Kong', 'yyyy-MM');
+  }
+  if (typeof val === 'string') {
+    const s = val.trim();
+    if (!s) return '';
+    if (/^\d{4}-\d{2}$/.test(s)) return s;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s.slice(0, 7);
+    if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
+      const parsed = new Date(s);
+      if (!isNaN(parsed.getTime())) {
+        return Utilities.formatDate(parsed, 'Asia/Hong_Kong', 'yyyy-MM');
+      }
+    }
+    const m = s.match(/^(\d{4})[\/\-](\d{1,2})/);
+    if (m) return m[1] + '-' + ('0' + m[2]).slice(-2);
+  }
+  return '';
+}
+
 function normalizeSheetCell_(header, val, ssTz) {
+  if (header === 'last_run_ym') {
+    if (val instanceof Date) {
+      return Utilities.formatDate(val, ssTz || 'Asia/Hong_Kong', 'yyyy-MM');
+    }
+    if (typeof val === 'string') {
+      return normalizeYearMonth_(val, ssTz);
+    }
+    return val === '' || val === null || val === undefined ? '' : String(val);
+  }
   if (val instanceof Date) {
     if (header === 'date') {
       return Utilities.formatDate(val, ssTz || 'Asia/Hong_Kong', 'yyyy-MM-dd');
@@ -1113,7 +1470,10 @@ function updateTransactionById_(id, updates, learnRule) {
       headers.forEach(function (h, idx) {
         current[h] = normalizeSheetCell_(h, data[r][idx], ssTz);
       });
-      const merged = Object.assign({}, current, updates, { status: 'verified' });
+      const nextStatus = (updates && updates.status !== undefined && updates.status !== '')
+        ? updates.status
+        : 'verified';
+      const merged = Object.assign({}, current, updates, { status: nextStatus });
       if (merged.date) merged.date = String(merged.date).slice(0, 10);
       if (typeof merged.timestamp === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(merged.timestamp.trim())) {
         const tsParsed = new Date(merged.timestamp.trim());
@@ -1123,11 +1483,12 @@ function updateTransactionById_(id, updates, learnRule) {
       const rec = Math.min(gross, Math.max(0, Number(merged.recovered_hkd) || 0));
       merged.recovered_hkd = rec;
       merged.my_share_hkd = Math.round((gross - rec) * 100) / 100;
+      merged.dedup_key = (merged.date || formatDateHkt_(new Date())) + '_' + gross.toFixed(2);
 
       const rowVals = headers.map(function (h) { return merged[h]; });
       sheet.getRange(r + 1, 1, 1, headers.length).setValues([rowVals]);
 
-      if (learnRule && merged.merchant && merged.type !== 'income') {
+      if (learnRule && merged.merchant && merged.type !== 'income' && !isGenericPlaceholderMerchant_(merged.merchant)) {
         upsertRule_({
           pattern: merged.merchant,
           match_type: 'contains',
@@ -1169,8 +1530,20 @@ function replaceRecurring_(list) {
   if (sheet.getLastRow() > 1) sheet.getRange(2, 1, sheet.getLastRow() - 1, 10).clearContent();
   if (list.length) {
     const rows = list.map(function (r) {
-      return [r.id || 'rec_' + Utilities.getUuid().slice(0, 6), r.name, r.day_of_month, r.amount, r.currency || 'HKD', r.category, r.type || 'expense', r.payment_method || '', r.active !== false, r.last_run_ym || ''];
+      return [
+        r.id || 'rec_' + Utilities.getUuid().slice(0, 6),
+        r.name,
+        r.day_of_month,
+        r.amount,
+        r.currency || 'HKD',
+        r.category,
+        r.type || 'expense',
+        r.payment_method || '',
+        r.active !== false,
+        normalizeYearMonth_(r.last_run_ym)
+      ];
     });
+    sheet.getRange(2, 10, rows.length, 1).setNumberFormat('@');
     sheet.getRange(2, 1, rows.length, 10).setValues(rows);
   }
   return readObjects_(SHEETS.RECURRING);
@@ -1439,8 +1812,15 @@ function notifyNewTransactionIfEnabled_(tx) {
   const scope = props.getProperty(TG_PROPS.SCOPE) === 'review_only' ? 'review_only' : 'all';
   if (scope === 'review_only' && tx.status !== 'needs_review') return;
 
+  const currency = String(tx.currency || 'HKD').toUpperCase();
+  const amtOrig = Number(tx.amount_orig) || 0;
+  const amtHkd = Number(tx.amount_hkd) || 0;
+  const isPendingOctopus = tx.source === 'octopus' && amtHkd === 0;
+
   let header = '💳 <b>自動入帳</b>';
-  if (tx.status === 'needs_review') {
+  if (isPendingOctopus) {
+    header = '🚇 <b>八達通拍卡（待補金額）</b>';
+  } else if (tx.status === 'needs_review') {
     header = '⚠️ <b>待核對自動入帳</b>';
   } else if (tx.type === 'income') {
     header = '💰 <b>自動入帳（收入）</b>';
@@ -1448,12 +1828,11 @@ function notifyNewTransactionIfEnabled_(tx) {
     header = '🔄 <b>自動入帳（內部轉帳）</b>';
   }
 
-  const currency = String(tx.currency || 'HKD').toUpperCase();
-  const amtOrig = Number(tx.amount_orig) || 0;
-  const amtHkd = Number(tx.amount_hkd) || 0;
-  const amountLine = currency !== 'HKD'
-    ? (currency + ' ' + amtOrig.toFixed(2) + ' (≈ HK$' + amtHkd.toFixed(2) + ')')
-    : ('HK$' + amtHkd.toFixed(2));
+  const amountLine = isPendingOctopus
+    ? '待補填（HK$0.00）'
+    : (currency !== 'HKD'
+      ? (currency + ' ' + amtOrig.toFixed(2) + ' (≈ HK$' + amtHkd.toFixed(2) + ')')
+      : ('HK$' + amtHkd.toFixed(2)));
 
   const timePart = String(tx.timestamp || '').length >= 16
     ? String(tx.timestamp).slice(0, 16).replace('T', ' ')
@@ -1467,7 +1846,9 @@ function notifyNewTransactionIfEnabled_(tx) {
     '來源：' + escapeTelegramHtml_(tx.payment_method || formatSourceLabel_(tx.source)),
     '時間：' + escapeTelegramHtml_(timePart)
   ];
-  if (tx.note) {
+  if (isPendingOctopus) {
+    lines.push('提示：系統未回傳銀碼，請打開 Auto Ledger 點擊此筆補填金額');
+  } else if (tx.note) {
     lines.push('備註：' + escapeTelegramHtml_(tx.note));
   }
 
@@ -1475,7 +1856,7 @@ function notifyNewTransactionIfEnabled_(tx) {
 }
 
 function checkAndNotifyBudgetAlert_(tx) {
-  if (!tx || tx.type !== 'expense' || !tx.category) return;
+  if (!tx || tx.type !== 'expense' || !tx.category || !(Number(tx.amount_hkd) > 0)) return;
   const props = PropertiesService.getScriptProperties();
   const botToken = String(props.getProperty(TG_PROPS.BOT_TOKEN) || '').trim();
   const chatId = String(props.getProperty(TG_PROPS.CHAT_ID) || '').trim();
