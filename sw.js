@@ -1,9 +1,10 @@
-const CACHE_NAME = 'auto-ledger-v8';
+const CACHE_NAME = 'auto-ledger-v9';
 const STATIC_ASSETS = [
   './',
   './index.html',
   './manifest.webmanifest',
   './assets/css/styles.css',
+  './assets/js/shared-core.js',
   './assets/js/config.js',
   './assets/js/parser-core.js',
   './assets/js/demo-data.js',

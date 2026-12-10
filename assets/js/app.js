@@ -17,7 +17,8 @@ import {
   calculateNetShare,
   computeMonthlyStats,
   convertToHkd,
-  generateLocalInsights
+  generateLocalInsights,
+  isGenericPlaceholderMerchant
 } from './parser-core.js';
 import {
   LedgerApi,
@@ -35,6 +36,10 @@ import {
   renderSixMonthChart
 } from './charts.js';
 import { exportCsv, exportExcel, exportJson } from './exporter.js';
+
+function isPendingOctopusAmount(tx) {
+  return Boolean(tx && tx.source === 'octopus' && Number(tx.amount_hkd) === 0 && tx.status === 'needs_review');
+}
 
 function currentYearMonth() {
   return getCurrentHktYearMonth();
@@ -470,6 +475,7 @@ function renderLedger(root) {
   document.body.classList.toggle('batch-mode-active', state.batchMode);
 
   const reviewRows = rows.filter((r) => r.status === 'needs_review');
+  const approvableReviewRows = reviewRows.filter((r) => !isPendingOctopusAmount(r));
 
   // Group by date
   const groups = new Map();
@@ -499,17 +505,17 @@ function renderLedger(root) {
         </div>
         <div class="batch-toolbar-actions">
           <button id="btn-batch-select-all" class="btn btn-sm" type="button">全選目前列表</button>
-          ${reviewRows.length > 0 ? `<button id="btn-batch-select-review" class="btn btn-sm" type="button">全選待核對 (${reviewRows.length})</button>` : ''}
+          ${approvableReviewRows.length > 0 ? `<button id="btn-batch-select-review" class="btn btn-sm" type="button">全選待核對 (${approvableReviewRows.length})</button>` : ''}
           <button id="btn-batch-clear" class="btn btn-sm" type="button">取消全選</button>
           <button id="btn-batch-exit" class="btn btn-sm" type="button">退出批量</button>
         </div>
       </div>
     `
-    : (f.onlyReview && reviewRows.length > 0
+    : (f.onlyReview && approvableReviewRows.length > 0
         ? `
           <div class="batch-toolbar">
             <div class="batch-toolbar-left">
-              <span>目前有 <strong>${reviewRows.length} 筆</strong> 待核對帳目，可單行按 ✓ 快速確認，或進入批量核對。</span>
+              <span>目前有 <strong>${approvableReviewRows.length} 筆</strong> 待核對帳目，可單行按 ✓ 快速確認，或進入批量核對。</span>
             </div>
             <button id="btn-enter-batch-review" class="btn btn-sm btn-primary" type="button">一鍵全選批量核對</button>
           </div>
@@ -540,10 +546,14 @@ function renderLedger(root) {
                   const isFx = t.currency && t.currency !== 'HKD';
                   const timeStr = formatHktTime(t.timestamp);
                   const isSelected = state.batchMode && state.selectedTxIds.has(t.id);
+                  const pendingOctopus = isPendingOctopusAmount(t);
 
                   let amtStr = `-${formatHKD(net)}`;
                   let amtClass = '';
-                  if (t.type === 'income') {
+                  if (pendingOctopus) {
+                    amtStr = '待補銀碼';
+                    amtClass = 'pending-amount';
+                  } else if (t.type === 'income') {
                     amtStr = `+${formatHKD(t.amount_hkd)}`;
                     amtClass = 'income';
                   } else if (t.type === 'transfer') {
@@ -570,7 +580,7 @@ function renderLedger(root) {
                       <div class="tx-info">
                         <div class="tx-merchant">
                           <span>${escapeHtml(t.merchant)}</span>
-                          ${t.status === 'needs_review' ? '<span class="tag review">待核對</span>' : ''}
+                          ${pendingOctopus ? '<span class="tag pending-amount">待補金額</span>' : (t.status === 'needs_review' ? '<span class="tag review">待核對</span>' : '')}
                           ${isSplit ? '<span class="tag aa">AA 拆帳</span>' : ''}
                           ${t.type === 'transfer' ? '<span class="tag transfer">內部轉帳</span>' : ''}
                         </div>
@@ -593,7 +603,7 @@ function renderLedger(root) {
                         }
                       </div>
                       ${
-                        !state.batchMode && t.status === 'needs_review'
+                        !state.batchMode && t.status === 'needs_review' && !pendingOctopus
                           ? `<button class="tx-quick-approve" data-quick-approve="${escapeHtml(t.id)}" type="button" title="一鍵確認核對" aria-label="一鍵確認核對">
                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><polyline points="20 6 9 17 4 12"/></svg>
                              </button>`
@@ -698,7 +708,7 @@ function renderLedger(root) {
   if (enterBatchReviewBtn) {
     enterBatchReviewBtn.addEventListener('click', () => {
       state.batchMode = true;
-      state.selectedTxIds = new Set(reviewRows.map((r) => r.id));
+      state.selectedTxIds = new Set(approvableReviewRows.map((r) => r.id));
       renderLedger(root);
     });
   }
@@ -713,7 +723,7 @@ function renderLedger(root) {
   const selectReviewBtn = document.getElementById('btn-batch-select-review');
   if (selectReviewBtn) {
     selectReviewBtn.addEventListener('click', () => {
-      state.selectedTxIds = new Set(reviewRows.map((r) => r.id));
+      state.selectedTxIds = new Set(approvableReviewRows.map((r) => r.id));
       renderLedger(root);
     });
   }
@@ -811,14 +821,27 @@ function mergeBatchUpdatedTransactions(updatedList) {
 
 function openBatchApproveModal(ids) {
   if (!ids.length) return;
+  const txById = new Map(state.transactions.map((t) => [t.id, t]));
+  const approvableIds = ids.filter((id) => !isPendingOctopusAmount(txById.get(id)));
+  const skippedPendingCount = ids.length - approvableIds.length;
+  if (!approvableIds.length) {
+    showToast('請先點擊待補金額帳目輸入銀碼，再核對', 'error');
+    return;
+  }
+
   openModal(`
     <div class="modal-header">
-      <h3 class="modal-title">批量確認核對 (${ids.length} 筆)</h3>
+      <h3 class="modal-title">批量確認核對 (${approvableIds.length} 筆)</h3>
       <button id="modal-close" class="icon-btn" type="button">✕</button>
     </div>
     <p style="margin:0 0 14px;font-size:13px;line-height:1.55;color:var(--text-secondary);">
-      將所選的 <strong>${ids.length} 筆</strong> 帳目標記為「已核對」，保留各自現有的分類與類型。
+      將所選的 <strong>${approvableIds.length} 筆</strong> 帳目標記為「已核對」，保留各自現有的分類與類型。
     </p>
+    ${
+      skippedPendingCount > 0
+        ? `<div class="pending-amount-banner" style="margin-bottom:14px;">已自動略過 ${skippedPendingCount} 筆待補金額八達通草稿（請先點擊補填實數）。</div>`
+        : ''
+    }
     <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);margin-bottom:18px;cursor:pointer;">
       <input id="batch-approve-learn" type="checkbox" />
       同時記住這些商戶的分類規則（僅套用於支出／轉帳）
@@ -837,14 +860,14 @@ function openBatchApproveModal(ids) {
     goBtn.textContent = '處理中...';
     try {
       const learnRule = document.getElementById('batch-approve-learn').checked;
-      const res = await LedgerApi.batchUpdateTransactions(ids, { status: 'verified' }, learnRule);
+      const res = await LedgerApi.batchUpdateTransactions(approvableIds, { status: 'verified' }, learnRule);
       mergeBatchUpdatedTransactions(res.transactions);
       if (res.rules) state.rules = res.rules;
       exitBatchMode();
       closeModal();
       updateTopbarChrome();
       renderCurrentView();
-      showToast(`已批量確認 ${res.updatedCount ?? ids.length} 筆帳目`);
+      showToast(`已批量確認 ${res.updatedCount ?? approvableIds.length} 筆帳目`);
     } catch (err) {
       goBtn.disabled = false;
       goBtn.textContent = '確認標記已核對';
@@ -1647,6 +1670,12 @@ function openEditModal(tx) {
   let selectedCat = tx.category || '其他';
   let selectedType = tx.type || 'expense';
   let selectedCurrency = String(tx.currency || 'HKD').toUpperCase();
+  const pendingOctopus = isPendingOctopusAmount(tx);
+  const initialMerchantVal =
+    pendingOctopus && tx.merchant === '八達通消費（待補金額）'
+      ? '八達通消費'
+      : (tx.merchant || '');
+  const defaultLearnRule = !isGenericPlaceholderMerchant(initialMerchantVal);
   const initialOrig = tx.amount_orig !== undefined && tx.amount_orig !== '' ? Number(tx.amount_orig) : (Number(tx.amount_hkd) || 0);
   const initialHkd = Number(tx.amount_hkd) || 0;
   let recovered = Number(tx.recovered_hkd) || 0;
@@ -1658,6 +1687,12 @@ function openEditModal(tx) {
       <button id="modal-close" class="icon-btn" type="button">✕</button>
     </div>
 
+    ${
+      pendingOctopus
+        ? `<div class="pending-amount-banner">🚇 八達通拍卡待補金額 — 請輸入實際銀碼（可順手填寫商戶或分類）</div>`
+        : ''
+    }
+
     <div class="seg-tabs" style="grid-template-columns: repeat(4, 1fr); margin-bottom:14px;">
       <button class="seg-tab ${selectedType === 'expense' ? 'active' : ''}" data-edit-type="expense" type="button">支出</button>
       <button class="seg-tab ${selectedType === 'transfer' ? 'active' : ''}" data-edit-type="transfer" type="button">轉帳</button>
@@ -1668,7 +1703,7 @@ function openEditModal(tx) {
     <div class="form-grid" style="margin-bottom:12px;">
       <div class="form-field">
         <label class="field-label" for="edit-merchant">商戶名稱</label>
-        <input id="edit-merchant" class="input" value="${escapeHtml(tx.merchant)}" />
+        <input id="edit-merchant" class="input" value="${escapeHtml(initialMerchantVal)}" />
       </div>
       <div class="form-field">
         <label class="field-label" for="edit-date">日期</label>
@@ -1680,7 +1715,7 @@ function openEditModal(tx) {
       </div>
       <div class="form-field" id="edit-orig-wrap">
         <label class="field-label" id="edit-orig-label" for="edit-amount-orig">金額 (${escapeHtml(selectedCurrency)})</label>
-        <input id="edit-amount-orig" class="input num" type="number" step="0.01" value="${initialOrig}" />
+        <input id="edit-amount-orig" class="input num" type="number" step="0.01" value="${pendingOctopus ? '' : initialOrig}" ${pendingOctopus ? 'placeholder="例如：17.00"' : ''} />
       </div>
       <div class="form-field" id="edit-hkd-wrap" style="${selectedCurrency === 'HKD' ? 'display:none;' : ''}">
         <label class="field-label" for="edit-amount-hkd">折合港幣 (HKD，可手動微調)</label>
@@ -1696,7 +1731,7 @@ function openEditModal(tx) {
         ${CATEGORIES.map((c) => `<button class="chip ${selectedCat === c.id ? 'active' : ''}" data-pick-cat="${c.id}" type="button">${c.label}</button>`).join('')}
       </div>
       <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-secondary);margin-top:10px;cursor:pointer;">
-        <input id="edit-learn-rule" type="checkbox" checked />
+        <input id="edit-learn-rule" type="checkbox" ${defaultLearnRule ? 'checked' : ''} />
         記住此商戶分類規則（下次自動套用）
       </label>
     </div>
@@ -1796,6 +1831,9 @@ function openEditModal(tx) {
   hkdInput.addEventListener('input', () => syncFxHint(false));
   document.getElementById('edit-recovered').addEventListener('input', updatePreview);
   syncFxHint(false);
+  if (pendingOctopus) {
+    setTimeout(() => origInput.focus(), 50);
+  }
 
   document.querySelectorAll('[data-edit-type]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1827,18 +1865,28 @@ function openEditModal(tx) {
   document.getElementById('btn-save-tx').addEventListener('click', async () => {
     try {
       const nextOrig = Number(origInput.value) || 0;
+      if (pendingOctopus && selectedType === 'expense' && !(nextOrig > 0)) {
+        showToast('請輸入大於 0 的實際金額', 'error');
+        origInput.focus();
+        return;
+      }
       const nextHkd = selectedCurrency === 'HKD' ? nextOrig : (Number(hkdInput.value) || convertToHkd(nextOrig, selectedCurrency, state.fxRates).amount_hkd);
       const nextDate = document.getElementById('edit-date').value || dateVal;
+      const rawNote = document.getElementById('edit-note').value.trim();
+      const cleanedNote =
+        pendingOctopus && nextOrig > 0 && rawNote === '八達通拍卡（系統未回傳金額，請補填實付銀碼）'
+          ? ''
+          : rawNote;
       const updates = {
         type: selectedType,
         date: nextDate,
-        merchant: document.getElementById('edit-merchant').value.trim() || tx.merchant,
+        merchant: document.getElementById('edit-merchant').value.trim() || initialMerchantVal || tx.merchant,
         currency: selectedCurrency,
         amount_orig: nextOrig,
         amount_hkd: nextHkd,
         recovered_hkd: Number(document.getElementById('edit-recovered').value) || 0,
         category: selectedType === 'transfer' ? '內部轉帳' : selectedType === 'income' ? '收入' : selectedCat,
-        note: document.getElementById('edit-note').value.trim()
+        note: cleanedNote
       };
       const learnRule = document.getElementById('edit-learn-rule').checked;
       const res = await LedgerApi.updateTransaction(tx.id, updates, learnRule, state.fxRates);

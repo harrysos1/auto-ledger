@@ -1,14 +1,18 @@
 import {
   calculateNetShare,
+  computeBudgetAlertCrossing,
   computeMonthlyStats,
   convertToHkd,
   detectTransferType,
+  extractCurrencyAmount,
   findDuplicateTransaction,
   generateLocalInsights,
+  isAmountOnlyText,
   matchMerchantRule,
   mergeTransactions,
   normalizeMerchant,
-  parseHsbcOrPaymeText
+  parseHsbcOrPaymeText,
+  summarizeNetSpend
 } from '../assets/js/parser-core.js';
 import { buildCsvContent } from '../assets/js/exporter.js';
 import {
@@ -437,6 +441,118 @@ test('HKT date/time helpers normalize UTC ISO strings and Sheets Date serializat
     }
   ]);
   assertTrue(csv.includes('2026-12-09,07:53,支出,港鐵 MTR'), 'CSV should export HKT date & time');
+});
+
+// 32. Dedup merchant-similarity guard (SharedCore parity)
+test('findDuplicateTransaction enforces merchant-similarity guard cleanly', () => {
+  const existing = [{
+    id: 'tx_coffee',
+    timestamp: '2026-12-09T10:00:00+08:00',
+    source: 'apple_pay',
+    merchant: 'ZERO ONE COFFEE',
+    amount_hkd: 42.0
+  }];
+
+  // Same source & exact amount, distinct merchant -> must NOT merge
+  const sameSrcDistinct = {
+    timestamp: '2026-12-09T10:01:00+08:00',
+    source: 'apple_pay',
+    merchant: '7-Eleven',
+    amount_hkd: 42.0
+  };
+  assertEqual(findDuplicateTransaction(sameSrcDistinct, existing), null);
+
+  // Cross-source with differing amount (within $0.50) & distinct merchant -> must NOT merge
+  const crossDiffAmt = {
+    timestamp: '2026-12-09T10:10:00+08:00',
+    source: 'email',
+    merchant: '7-Eleven',
+    amount_hkd: 42.3
+  };
+  assertEqual(findDuplicateTransaction(crossDiffAmt, existing), null);
+
+  // Cross-source with exact amount even if bank merchant differs -> merges
+  const crossExactAmt = {
+    timestamp: '2026-12-09T10:15:00+08:00',
+    source: 'email',
+    merchant: 'COFFEE LAB LTD',
+    amount_hkd: 42.0
+  };
+  assertTrue(findDuplicateTransaction(crossExactAmt, existing) !== null);
+
+  // Token overlap ("7-Eleven" vs "SEVEN-ELEVEN") merges even within $0.50 tolerance
+  const sevenExisting = [{
+    id: 'tx_711',
+    timestamp: '2026-12-09T12:00:00+08:00',
+    source: 'apple_pay',
+    merchant: '7-Eleven',
+    amount_hkd: 35.0
+  }];
+  const sevenEmail = {
+    timestamp: '2026-12-09T12:20:00+08:00',
+    source: 'email',
+    merchant: 'SEVEN-ELEVEN CENTRAL',
+    amount_hkd: 35.2
+  };
+  assertTrue(findDuplicateTransaction(sevenEmail, sevenExisting) !== null);
+});
+
+// 33. All 11 currencies supported in parsing, amount-only guard, and FX conversion
+test('supports all 11 currencies (including KRW, THB, SGD, AUD) consistently', () => {
+  for (const [code, raw, expected] of [
+    ['KRW', 'KRW 15,000', 15000],
+    ['THB', 'THB 420.50', 420.5],
+    ['SGD', 'SGD 18.80', 18.8],
+    ['AUD', 'AUD 25.00', 25]
+  ]) {
+    const parsed = extractCurrencyAmount(`Merchant ${raw}`);
+    assertTrue(parsed !== null, `Should parse ${code}`);
+    assertEqual(parsed.currency, code);
+    assertEqual(parsed.amount, expected);
+    assertTrue(isAmountOnlyText(raw), `${raw} should be detected as amount-only`);
+
+    const fallback = convertToHkd(100, code);
+    assertTrue(fallback.fx_rate !== 1 && fallback.amount_hkd > 0, `${code} fallback rate should not be 1`);
+
+    const custom = convertToHkd(100, code, { [code]: 2.5 });
+    assertEqual(custom.fx_rate, 2.5);
+    assertEqual(custom.amount_hkd, 250);
+  }
+});
+
+// 34. Refund deductions across monthly stats, net spend, and budget alerts
+test('refunds deduct cleanly across totals, breakdowns, daily series, and budget alerts', () => {
+  const txs = [
+    { date: '2026-12-02', type: 'expense', category: '購物', merchant: 'Uniqlo', source: 'apple_pay', amount_hkd: 500, my_share_hkd: 500 },
+    { date: '2026-12-02', type: 'refund', category: '購物', merchant: 'Uniqlo', source: 'apple_pay', amount_hkd: 200, my_share_hkd: 200 },
+    { date: '2026-12-05', type: 'expense', category: '餐飲', merchant: 'Cafe', source: 'email', amount_hkd: 100, my_share_hkd: 100 },
+    { date: '2026-12-06', type: 'refund', category: '旅行', merchant: 'Hotel', source: 'email', amount_hkd: 150, my_share_hkd: 150 }
+  ];
+  const stats = computeMonthlyStats(txs, [{ category: '購物', monthly_limit_hkd: 400 }], '2026-12');
+  // Net total = 500 - 200 + 100 - 150 = 250
+  assertEqual(stats.totalExpense, 250);
+
+  const shopping = stats.categoryBreakdown.find((c) => c.category === '購物');
+  assertEqual(shopping.amount, 300);
+  assertEqual(shopping.budgetPct, 75);
+  // Refund-only category clamped to 0 and omitted from breakdown
+  assertEqual(stats.categoryBreakdown.find((c) => c.category === '旅行'), undefined);
+
+  // Payment breakdown: email had 100 - 150 -> clamped & omitted; apple_pay = 300
+  assertEqual(stats.paymentMethodBreakdown.find((p) => p.source === 'email'), undefined);
+  assertEqual(stats.paymentMethodBreakdown.find((p) => p.source === 'apple_pay').amount, 300);
+
+  // Top merchants: Uniqlo = 300; Hotel omitted
+  assertEqual(stats.topMerchants.find((m) => m.merchant === 'Uniqlo').total, 300);
+  assertEqual(stats.topMerchants.find((m) => m.merchant === 'Hotel'), undefined);
+
+  // Daily series: Dec 2 = 300, Dec 6 clamped at 0
+  assertEqual(stats.dailySeries.find((d) => d.date === '2026-12-02').amount, 300);
+  assertEqual(stats.dailySeries.find((d) => d.date === '2026-12-06').amount, 0);
+
+  // SharedCore summarizeNetSpend & computeBudgetAlertCrossing stay aligned (300 / 400 = 75% < 80%)
+  assertEqual(summarizeNetSpend(txs, '2026-12', '購物').total, 300);
+  assertEqual(computeBudgetAlertCrossing(txs, [{ category: '購物', monthly_limit_hkd: 400, alert_threshold_pct: 80 }], '2026-12', '購物', {}), null);
 });
 
 export function runAllTests() {

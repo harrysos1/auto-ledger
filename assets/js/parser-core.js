@@ -1,4 +1,27 @@
 import { CURRENCIES } from './config.js';
+import {
+  extractCurrencyAmount,
+  findDuplicateTransaction,
+  isAmountOnlyText,
+  isGenericOctopusMerchant,
+  isGenericPlaceholderMerchant,
+  parseAmountValue,
+  personalNetHkd,
+  spendContributionHkd,
+  summarizeNetSpend
+} from './shared-core.js';
+
+export {
+  extractCurrencyAmount,
+  findDuplicateTransaction,
+  isAmountOnlyText,
+  isGenericOctopusMerchant,
+  isGenericPlaceholderMerchant,
+  parseAmountValue,
+  personalNetHkd,
+  spendContributionHkd,
+  summarizeNetSpend
+};
 
 /**
  * Normalize merchant string by stripping extra spaces, trailing HK/branch codes, etc.
@@ -113,18 +136,6 @@ export function isNonTransactionEmail(text, subject = '', sender = '') {
   if (promoRe.test(combined)) return true;
 
   return false;
-}
-
-function extractCurrencyAmount(str) {
-  if (!str) return null;
-  const m =
-    str.match(/(HKD|USD|JPY|GBP|EUR|TWD|CNY|RMB|KRW|THB|SGD|AUD)\s*([\d,]+(?:\.\d{1,2})?)/i) ||
-    str.match(/(?:HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
-  if (!m) return null;
-  const currency = m[2] ? m[1].toUpperCase().replace('RMB', 'CNY') : 'HKD';
-  const amount = parseFloat((m[2] || m[1]).replace(/,/g, ''));
-  if (!amount || amount <= 0) return null;
-  return { currency, amount };
 }
 
 /**
@@ -461,54 +472,281 @@ export function convertToHkd(amountOrig, currency = 'HKD', customRates = null) {
 }
 
 /**
- * Find potential duplicate transaction from another source (e.g. Apple Pay + HSBC Email/SMS)
- * or identical source retry within time window and HK$0.50 tolerance.
+ * Normalize recurring last_run_ym values (including Google Sheets Date objects or ISO strings)
+ * into Hong Kong 'YYYY-MM' strings.
  */
-export function findDuplicateTransaction(incoming, existingList = [], options = {}) {
-  const {
-    defaultWindowMinutes = 15,
-    emailWindowMinutes = 120,
-    amountToleranceHkd = 0.5
-  } = options;
+export function normalizeYearMonth(val) {
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Hong_Kong',
+      year: 'numeric',
+      month: '2-digit'
+    }).formatToParts(val);
+    const y = parts.find((p) => p.type === 'year')?.value;
+    const m = parts.find((p) => p.type === 'month')?.value;
+    return y && m ? `${y}-${m}` : '';
+  }
+  if (typeof val === 'string') {
+    const s = val.trim();
+    if (!s) return '';
+    if (/^\d{4}-\d{2}$/.test(s)) return s;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s.slice(0, 7);
+    if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
+      const parsed = new Date(s);
+      if (!Number.isNaN(parsed.getTime())) {
+        return normalizeYearMonth(parsed);
+      }
+    }
+    const m = s.match(/^(\d{4})[/-](\d{1,2})/);
+    if (m) return `${m[1]}-${String(m[2]).padStart(2, '0')}`;
+  }
+  return '';
+}
 
-  const incTime = new Date(incoming.timestamp).getTime();
-  const incAmt = Number(incoming.amount_hkd);
-  if (Number.isNaN(incTime) || Number.isNaN(incAmt)) return null;
+/**
+ * Check whether a recurring rule has already been logged for yearMonth in existing transactions.
+ */
+export function isRecurringAlreadyLogged(rec, yearMonth, existingTxList = []) {
+  if (!rec || !yearMonth || !Array.isArray(existingTxList)) return false;
+  const recRef = rec.id ? `recurring_${rec.id}_${yearMonth}` : '';
+  const recName = String(rec.name || '').trim();
+  const recAmount = Number(rec.amount) || 0;
 
-  const isEmailCross = incoming.source === 'email';
+  for (const tx of existingTxList) {
+    if (recRef && tx.source_ref && String(tx.source_ref) === recRef) return true;
+    if (
+      tx.source === 'recurring' &&
+      String(tx.date || '').startsWith(yearMonth) &&
+      String(tx.merchant || '').trim() === recName &&
+      Math.abs((Number(tx.amount_orig) || 0) - recAmount) < 0.01
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
-  for (const item of existingList) {
-    const itemTime = new Date(item.timestamp).getTime();
-    if (Number.isNaN(itemTime)) continue;
+export function stripBalanceSuffix(text) {
+  return String(text || '').replace(
+    /(?:remaining(?:\s+balance)?|new\s+balance|current\s+balance|balance|剩餘餘額|餘額)\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*[\d,.]+[\s\S]*/i,
+    ''
+  ).trim();
+}
 
-    // Exact source_ref idempotency
-    if (incoming.source_ref && item.source_ref && incoming.source_ref === item.source_ref) {
-      return item;
+/**
+ * Parse iOS 27 Apple Wallet Notification (title / subtitle / body) into structured transaction.
+ */
+export function parseWalletNotification(title = '', subtitle = '', body = '') {
+  const t = String(title || '').trim();
+  const sub = String(subtitle || '').trim();
+  const b = String(body || '').trim();
+  const combined = [t, sub, b].filter(Boolean).join('\n');
+  if (!combined) return null;
+
+  const isOctopus =
+    /octopus|八達通/i.test(t) ||
+    (!t || /^(?:wallet|銀包|apple\s*pay)$/i.test(t)
+      ? /octopus|八達通/i.test(combined)
+      : /paid\s+with\s+octopus|八達通付款|八達通自動增值/i.test(combined));
+
+  if (/low\s+balance|balance\s+is\s+low|餘額不足|低餘額/i.test(combined)) return null;
+  if (/declined|failed|unsuccessful|cancelled|rejected|未能付款|交易失敗|付款失敗|已被拒絕/i.test(combined)) return null;
+  if (/ready\s+for\s+apple\s+pay|added\s+to\s+wallet|card\s+added|verification\s+code|驗證碼|已加入銀包|可以使用/i.test(combined)) return null;
+
+  const cleanBody = stripBalanceSuffix(b);
+  const cleanSub = stripBalanceSuffix(sub);
+  const cleanCombined = stripBalanceSuffix(combined);
+
+  const amt =
+    extractCurrencyAmount(cleanBody) ||
+    extractCurrencyAmount(cleanSub) ||
+    extractCurrencyAmount(cleanCombined);
+  if (!amt || !(amt.amount > 0)) return null;
+
+  if (isOctopus) {
+    if (/add\s*value|auto[- ]?reload|top[- ]?up|reload|aavs|自動增值|增值/i.test(combined)) {
+      return {
+        source: 'octopus',
+        type: 'transfer',
+        merchant: '八達通增值',
+        merchant_raw: combined.slice(0, 160),
+        amount_orig: amt.amount,
+        currency: amt.currency,
+        payment_method: 'Apple Wallet 八達通',
+        category_hint: '內部轉帳',
+        status_hint: 'auto',
+        note: '由 Apple Wallet 通知自動記錄'
+      };
     }
 
-    const diffMinutes = Math.abs(incTime - itemTime) / 60000;
-    const windowLimit = (isEmailCross || item.source === 'email') ? emailWindowMinutes : defaultWindowMinutes;
-    if (diffMinutes > windowLimit) continue;
-
-    const itemAmt = Number(item.amount_hkd);
-    if (Math.abs(incAmt - itemAmt) > amountToleranceHkd) continue;
-
-    // Same source within 2 min is likely double-trigger; cross-source (apple_pay/octopus vs email/sms) is expected dedup
-    const sameSource = incoming.source === item.source;
-    if (sameSource && diffMinutes > 2) continue;
-
-    // Ensure they aren't obviously different merchants when both have distinct non-generic names
-    const m1 = (incoming.merchant || '').toLowerCase();
-    const m2 = (item.merchant || '').toLowerCase();
-    const generic = (m) => !m || m.includes('hsbc') || m.includes('payme') || m.includes('未知');
-    if (!generic(m1) && !generic(m2)) {
-      const tokenOverlap = m1.includes(m2.slice(0, 4)) || m2.includes(m1.slice(0, 4));
-      if (!tokenOverlap && Math.abs(incAmt - itemAmt) > 0.01) continue;
+    if (/\b(?:mtr|kmb|citybus|nwfb|long\s*win|lrt|light\s*rail|tram|ferry|minibus|bus|transit)\b|港鐵|九巴|城巴|新巴|龍運|輕鐵|電車|渡輪|小巴|巴士|交通/i.test(combined)) {
+      let transitMerchant = '八達通交通';
+      if (sub && !isGenericOctopusMerchant(sub) && !isAmountOnlyText(sub)) {
+        transitMerchant = normalizeMerchant(sub);
+      } else if (/mtr|港鐵/i.test(combined)) {
+        transitMerchant = '港鐵 MTR';
+      } else if (/kmb|九巴/i.test(combined)) {
+        transitMerchant = '九巴 KMB';
+      } else if (/citybus|城巴/i.test(combined)) {
+        transitMerchant = '城巴 Citybus';
+      }
+      return {
+        source: 'octopus',
+        type: 'expense',
+        merchant: transitMerchant,
+        merchant_raw: combined.slice(0, 160),
+        amount_orig: amt.amount,
+        currency: amt.currency,
+        payment_method: 'Apple Wallet 八達通',
+        category_hint: '交通',
+        status_hint: 'auto',
+        note: '由 Apple Wallet 通知自動記錄'
+      };
     }
 
-    return item;
+    const hasSpecificSub = Boolean(sub && !isGenericOctopusMerchant(sub) && !isAmountOnlyText(sub));
+    const merchant = hasSpecificSub ? normalizeMerchant(sub) : '八達通消費';
+    return {
+      source: 'octopus',
+      type: 'expense',
+      merchant,
+      merchant_raw: combined.slice(0, 160),
+      amount_orig: amt.amount,
+      currency: amt.currency,
+      payment_method: 'Apple Wallet 八達通',
+      category_hint: '',
+      status_hint: hasSpecificSub ? '' : 'needs_review',
+      note: '由 Apple Wallet 通知自動記錄'
+    };
   }
 
+  const cardName = t || 'Apple Pay';
+  let merchantCandidate = '';
+  if (sub && !isAmountOnlyText(sub)) {
+    merchantCandidate = sub;
+  } else {
+    const bodyLines = cleanBody.split('\n').map((l) => l.trim()).filter(Boolean);
+    merchantCandidate = bodyLines.find((l) => !isAmountOnlyText(l)) || '';
+  }
+  const merchant = normalizeMerchant(merchantCandidate || 'Apple Pay 消費');
+  const transferType = detectTransferType(merchant, combined);
+
+  return {
+    source: 'apple_pay',
+    type: transferType || 'expense',
+    merchant,
+    merchant_raw: combined.slice(0, 160),
+    amount_orig: amt.amount,
+    currency: amt.currency,
+    payment_method: cardName,
+    category_hint: transferType ? '內部轉帳' : '',
+    status_hint: transferType ? 'auto' : '',
+    note: '由 Apple Wallet 通知自動記錄'
+  };
+}
+
+/**
+ * Parse structured payload from iPhone Shortcuts Transaction automation (Apple Pay / Octopus).
+ * Returns null if non-Octopus transaction has 0 amount; creates a $0 pending draft for Octopus.
+ */
+export function parseStructuredShortcutPayload(payload = {}) {
+  const rawAmt = payload.amount !== undefined ? payload.amount : payload.amount_orig;
+  const amt = parseAmountValue(rawAmt);
+  const cardName = String(payload.card || payload.payment_method || '').trim();
+  const isOctopus =
+    cardName.toLowerCase().includes('octopus') ||
+    cardName.includes('八達通') ||
+    payload.source === 'octopus';
+  const rawMerch = String(payload.merchant || payload.merchant_raw || '').trim();
+  const transferType = detectTransferType(rawMerch, cardName);
+
+  if (isOctopus && amt <= 0) {
+    return {
+      source: 'octopus',
+      type: 'expense',
+      merchant: '八達通消費（待補金額）',
+      merchant_raw: rawMerch || cardName || 'Octopus',
+      amount_orig: 0,
+      currency: String(payload.currency || 'HKD').toUpperCase(),
+      payment_method: cardName || 'Apple Wallet 八達通',
+      category_hint: '其他',
+      status_hint: 'needs_review',
+      allow_zero_amount: true,
+      source_ref: payload.source_ref || '',
+      timestamp: payload.timestamp || new Date().toISOString(),
+      note: payload.note || '八達通拍卡（系統未回傳金額，請補填實付銀碼）'
+    };
+  }
+
+  if (!amt || amt <= 0) return null;
+
+  let finalMerchant = rawMerch || 'Apple Pay 消費';
+  let statusHint = payload.status || '';
+  if (isOctopus) {
+    if (!rawMerch || isGenericOctopusMerchant(rawMerch)) {
+      finalMerchant = '八達通消費';
+      statusHint = transferType ? 'auto' : 'needs_review';
+    } else {
+      finalMerchant = normalizeMerchant(rawMerch);
+    }
+  } else {
+    finalMerchant = normalizeMerchant(finalMerchant);
+  }
+
+  return {
+    source: payload.source || (isOctopus ? 'octopus' : 'apple_pay'),
+    type: payload.type || transferType || 'expense',
+    merchant: finalMerchant,
+    merchant_raw: rawMerch || finalMerchant,
+    amount_orig: amt,
+    currency: String(payload.currency || 'HKD').toUpperCase(),
+    payment_method: cardName || (isOctopus ? 'Apple Wallet 八達通' : 'Apple Pay'),
+    category_hint: transferType ? '內部轉帳' : payload.category,
+    status_hint: statusHint,
+    source_ref: payload.source_ref || '',
+    timestamp: payload.timestamp || new Date().toISOString(),
+    note: payload.note || ''
+  };
+}
+
+/**
+ * Find a recent $0 Octopus pending draft within 5 minutes to upgrade with real amount.
+ */
+export function findRecentOctopusPlaceholder(incoming, existingList = []) {
+  if (!incoming || incoming.source !== 'octopus' || !(Number(incoming.amount_hkd) > 0)) return null;
+  const incTime = new Date(incoming.timestamp).getTime();
+  if (Number.isNaN(incTime)) return null;
+
+  for (let i = existingList.length - 1; i >= 0; i--) {
+    const item = existingList[i];
+    if (item.source !== 'octopus') continue;
+    if (Number(item.amount_hkd) !== 0 || item.status !== 'needs_review') continue;
+    const itemTime = new Date(item.timestamp).getTime();
+    if (Number.isNaN(itemTime)) continue;
+    const diffMin = Math.abs(incTime - itemTime) / 60000;
+    if (diffMin <= 5) return item;
+  }
+  return null;
+}
+
+/**
+ * Prevent creating a $0 Octopus draft if an Octopus real tx (<=2m) or $0 draft (<=1m) was already logged.
+ */
+export function findRecentOctopusForZeroDraft(incoming, existingList = []) {
+  if (!incoming || incoming.source !== 'octopus' || Number(incoming.amount_hkd) !== 0) return null;
+  const incTime = new Date(incoming.timestamp).getTime();
+  if (Number.isNaN(incTime)) return null;
+
+  for (let i = existingList.length - 1; i >= 0; i--) {
+    const item = existingList[i];
+    if (item.source !== 'octopus') continue;
+    const itemTime = new Date(item.timestamp).getTime();
+    if (Number.isNaN(itemTime)) continue;
+    const diffMin = Math.abs(incTime - itemTime) / 60000;
+    const itemAmt = Number(item.amount_hkd) || 0;
+    if (itemAmt > 0 && diffMin <= 2) return item;
+    if (itemAmt === 0 && diffMin <= 1) return item;
+  }
   return null;
 }
 
@@ -519,9 +757,10 @@ export function mergeTransactions(existing, incoming) {
   const merged = { ...existing };
   // Prefer more descriptive merchant name if existing was generic
   if (
-    (!existing.merchant || existing.merchant.startsWith('HSBC')) &&
+    (!existing.merchant || existing.merchant.startsWith('HSBC') || isGenericOctopusMerchant(existing.merchant)) &&
     incoming.merchant &&
-    !incoming.merchant.startsWith('HSBC')
+    !incoming.merchant.startsWith('HSBC') &&
+    !isGenericOctopusMerchant(incoming.merchant)
   ) {
     merged.merchant = incoming.merchant;
   }
@@ -558,7 +797,7 @@ export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) 
   for (const t of ymRows) {
     if (t.status === 'needs_review') needsReviewCount += 1;
 
-    const net = t.my_share_hkd !== undefined ? Number(t.my_share_hkd) : calculateNetShare(t.amount_hkd, t.recovered_hkd);
+    const net = personalNetHkd(t);
     const gross = Number(t.amount_hkd) || 0;
     const recovered = Number(t.recovered_hkd) || 0;
 
@@ -574,6 +813,21 @@ export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) 
 
     if (t.type === 'refund') {
       totalExpense -= net;
+      const cat = t.category || '其他';
+      categoryMap.set(cat, (categoryMap.get(cat) || 0) - net);
+
+      const src = t.source || 'manual';
+      paymentMap.set(src, (paymentMap.get(src) || 0) - net);
+
+      const merch = t.merchant || '未知商戶';
+      const prevM = merchantMap.get(merch) || { merchant: merch, total: 0, count: 0, category: cat };
+      prevM.total -= net;
+      merchantMap.set(merch, prevM);
+
+      const dayKey = (t.date || '').slice(0, 10);
+      if (dayKey) {
+        dailyMap.set(dayKey, (dailyMap.get(dayKey) || 0) - net);
+      }
       continue;
     }
 
@@ -606,31 +860,38 @@ export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) 
   const savingsRate = totalIncome > 0 ? Math.round((netSavings / totalIncome) * 1000) / 10 : 0;
 
   const categoryBreakdown = Array.from(categoryMap.entries())
-    .map(([category, amount]) => {
+    .map(([category, rawAmount]) => {
+      const amount = Math.round(Math.max(0, rawAmount) * 100) / 100;
       const budgetObj = budgets.find((b) => b.category === category);
       const limit = budgetObj ? Number(budgetObj.monthly_limit_hkd) : 0;
       const pctOfExpense = totalExpense > 0 ? Math.round((amount / totalExpense) * 1000) / 10 : 0;
       const budgetPct = limit > 0 ? Math.round((amount / limit) * 1000) / 10 : 0;
       return {
         category,
-        amount: Math.round(amount * 100) / 100,
+        amount,
         limit,
         pctOfExpense,
         budgetPct
       };
     })
+    .filter((c) => c.amount > 0)
     .sort((a, b) => b.amount - a.amount);
 
   const paymentMethodBreakdown = Array.from(paymentMap.entries())
-    .map(([source, amount]) => ({
-      source,
-      amount: Math.round(amount * 100) / 100,
-      pct: totalExpense > 0 ? Math.round((amount / totalExpense) * 1000) / 10 : 0
-    }))
+    .map(([source, rawAmount]) => {
+      const amount = Math.round(Math.max(0, rawAmount) * 100) / 100;
+      return {
+        source,
+        amount,
+        pct: totalExpense > 0 ? Math.round((amount / totalExpense) * 1000) / 10 : 0
+      };
+    })
+    .filter((p) => p.amount > 0)
     .sort((a, b) => b.amount - a.amount);
 
   const topMerchants = Array.from(merchantMap.values())
-    .map((m) => ({ ...m, total: Math.round(m.total * 100) / 100 }))
+    .map((m) => ({ ...m, total: Math.round(Math.max(0, m.total) * 100) / 100 }))
+    .filter((m) => m.total > 0)
     .sort((a, b) => b.total - a.total)
     .slice(0, 10);
 
@@ -644,7 +905,7 @@ export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) 
     dailySeries.push({
       day: d,
       date: dateKey,
-      amount: Math.round((dailyMap.get(dateKey) || 0) * 100) / 100
+      amount: Math.round(Math.max(0, dailyMap.get(dateKey) || 0) * 100) / 100
     });
   }
 
@@ -747,17 +1008,7 @@ export function computeBudgetAlertCrossing(transactions = [], budgets = [], year
   if (!limit || limit <= 0) return null;
 
   const warnThreshold = Number(budgetObj.alert_threshold_pct) || 80;
-  let spent = 0;
-  for (const t of transactions) {
-    if (!(t.date || '').startsWith(yearMonth)) continue;
-    if (t.category !== category) continue;
-    if (t.type === 'expense') {
-      spent += t.my_share_hkd !== undefined ? Number(t.my_share_hkd) : calculateNetShare(t.amount_hkd, t.recovered_hkd);
-    } else if (t.type === 'refund') {
-      spent -= Number(t.amount_hkd) || 0;
-    }
-  }
-  spent = Math.round(Math.max(0, spent) * 100) / 100;
+  const spent = summarizeNetSpend(transactions, yearMonth, category).total;
   const pct = Math.round((spent / limit) * 1000) / 10;
 
   let level = 0;

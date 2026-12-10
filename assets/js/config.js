@@ -1,3 +1,5 @@
+import { FALLBACK_FX_RATES } from './shared-core.js';
+
 export const CATEGORIES = [
   {
     id: '餐飲',
@@ -114,17 +116,17 @@ export function getSourceMeta(source) {
 export const QUICK_CURRENCIES = ['HKD', 'JPY', 'USD', 'EUR'];
 
 export const CURRENCIES = {
-  HKD: { code: 'HKD', symbol: 'HK$', label: 'HKD 港幣', rateToHkd: 1, decimals: 2 },
-  JPY: { code: 'JPY', symbol: '¥', label: 'JPY 日圓', rateToHkd: 0.052, decimals: 0 },
-  USD: { code: 'USD', symbol: 'US$', label: 'USD 美元', rateToHkd: 7.78, decimals: 2 },
-  EUR: { code: 'EUR', symbol: '€', label: 'EUR 歐羅', rateToHkd: 8.45, decimals: 2 },
-  GBP: { code: 'GBP', symbol: '£', label: 'GBP 英鎊', rateToHkd: 9.88, decimals: 2 },
-  TWD: { code: 'TWD', symbol: 'NT$', label: 'TWD 台幣', rateToHkd: 0.242, decimals: 0 },
-  CNY: { code: 'CNY', symbol: 'RMB', label: 'CNY 人民幣', rateToHkd: 1.07, decimals: 2 },
-  KRW: { code: 'KRW', symbol: '₩', label: 'KRW 韓圜', rateToHkd: 0.0056, decimals: 0 },
-  THB: { code: 'THB', symbol: '฿', label: 'THB 泰銖', rateToHkd: 0.228, decimals: 2 },
-  SGD: { code: 'SGD', symbol: 'S$', label: 'SGD 新加坡元', rateToHkd: 5.82, decimals: 2 },
-  AUD: { code: 'AUD', symbol: 'A$', label: 'AUD 澳元', rateToHkd: 5.08, decimals: 2 }
+  HKD: { code: 'HKD', symbol: 'HK$', label: 'HKD 港幣', rateToHkd: FALLBACK_FX_RATES.HKD, decimals: 2 },
+  JPY: { code: 'JPY', symbol: '¥', label: 'JPY 日圓', rateToHkd: FALLBACK_FX_RATES.JPY, decimals: 0 },
+  USD: { code: 'USD', symbol: 'US$', label: 'USD 美元', rateToHkd: FALLBACK_FX_RATES.USD, decimals: 2 },
+  EUR: { code: 'EUR', symbol: '€', label: 'EUR 歐羅', rateToHkd: FALLBACK_FX_RATES.EUR, decimals: 2 },
+  GBP: { code: 'GBP', symbol: '£', label: 'GBP 英鎊', rateToHkd: FALLBACK_FX_RATES.GBP, decimals: 2 },
+  TWD: { code: 'TWD', symbol: 'NT$', label: 'TWD 台幣', rateToHkd: FALLBACK_FX_RATES.TWD, decimals: 0 },
+  CNY: { code: 'CNY', symbol: 'RMB', label: 'CNY 人民幣', rateToHkd: FALLBACK_FX_RATES.CNY, decimals: 2 },
+  KRW: { code: 'KRW', symbol: '₩', label: 'KRW 韓圜', rateToHkd: FALLBACK_FX_RATES.KRW, decimals: 0 },
+  THB: { code: 'THB', symbol: '฿', label: 'THB 泰銖', rateToHkd: FALLBACK_FX_RATES.THB, decimals: 2 },
+  SGD: { code: 'SGD', symbol: 'S$', label: 'SGD 新加坡元', rateToHkd: FALLBACK_FX_RATES.SGD, decimals: 2 },
+  AUD: { code: 'AUD', symbol: 'A$', label: 'AUD 澳元', rateToHkd: FALLBACK_FX_RATES.AUD, decimals: 2 }
 };
 
 export function formatCurrencyAmount(value, currency = 'HKD', opts = {}) {

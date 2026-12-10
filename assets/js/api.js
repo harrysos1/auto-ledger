@@ -1,6 +1,14 @@
 import { CURRENCIES, formatHktDate, normalizeTransactionDateTime } from './config.js';
 import { buildDemoLedger } from './demo-data.js';
-import { calculateNetShare, convertToHkd } from './parser-core.js';
+import { calculateNetShare, convertToHkd, normalizeYearMonth } from './parser-core.js';
+
+function normalizeRecurringItem(item) {
+  if (!item || typeof item !== 'object') return item;
+  return {
+    ...item,
+    last_run_ym: normalizeYearMonth(item.last_run_ym)
+  };
+}
 
 const STORAGE_KEYS = {
   CONFIG: 'auto_ledger_config_v1',
@@ -34,9 +42,9 @@ function maskChatId(chatId) {
   return `${s.slice(0, 2)}***${s.slice(-3)}`;
 }
 
-function applyDemoTxUpdates(current, updates, fxRates = null) {
+function applyDemoTxUpdates(current, updates, fxRates = null, defaultStatus = 'verified') {
   const merged = { ...current, ...updates };
-  merged.status = updates.status !== undefined ? updates.status : 'verified';
+  merged.status = (updates.status !== undefined && updates.status !== '') ? updates.status : defaultStatus;
 
   const hasCurrencyOrOrig = updates.currency !== undefined || updates.amount_orig !== undefined;
   if (hasCurrencyOrOrig) {
@@ -64,6 +72,7 @@ function applyDemoTxUpdates(current, updates, fxRates = null) {
 
   if (merged.type === 'transfer') merged.category = '內部轉帳';
   else if (merged.type === 'income') merged.category = '收入';
+  else if (merged.type === 'investment') merged.category = '投資儲蓄';
 
   const nextAmountHkd = Number(merged.amount_hkd) || 0;
   const nextRecovered = Math.min(nextAmountHkd, Math.max(0, Number(merged.recovered_hkd) || 0));
@@ -184,7 +193,7 @@ async function callGasApi(action, payload = {}) {
 }
 
 function upsertDemoRule(state, tx) {
-  if (!tx.merchant || !tx.category || tx.type === 'income') return;
+  if (!tx.merchant || !tx.category || tx.type === 'income' || isGenericPlaceholderMerchant(tx.merchant)) return;
   const pat = tx.merchant.trim();
   if (!pat) return;
   const existingRule = state.rules.find((r) => r.pattern.toLowerCase() === pat.toLowerCase());
@@ -224,6 +233,7 @@ export const LedgerApi = {
       return {
         ...loadDemoState(),
         fxRates: getDefaultFxRates(),
+        capabilities: { hasGemini: false },
         mode: 'demo'
       };
     }
@@ -233,9 +243,10 @@ export const LedgerApi = {
         transactions: (data.transactions || []).map(normalizeTransactionDateTime),
         rules: data.rules || [],
         budgets: data.budgets || [],
-        recurring: data.recurring || [],
+        recurring: (data.recurring || []).map(normalizeRecurringItem),
         fxRates: { ...getDefaultFxRates(), ...(data.fxRates || {}) },
         notifications: { ...getDefaultNotificationSettings(), ...(data.notifications || {}) },
+        capabilities: data.capabilities || { hasGemini: false },
         lastSync: data.lastSync || new Date().toISOString()
       };
       localStorage.setItem(STORAGE_KEYS.LIVE_CACHE, JSON.stringify(state));
@@ -248,8 +259,10 @@ export const LedgerApi = {
         return {
           ...parsed,
           transactions: (parsed.transactions || []).map(normalizeTransactionDateTime),
+          recurring: (parsed.recurring || []).map(normalizeRecurringItem),
           fxRates: { ...getDefaultFxRates(), ...(parsed.fxRates || {}) },
           notifications: { ...getDefaultNotificationSettings(), ...(parsed.notifications || {}) },
+          capabilities: parsed.capabilities || { hasGemini: false },
           mode: 'live',
           offlineFallback: true,
           error: err.message
@@ -273,7 +286,7 @@ export const LedgerApi = {
         type: txPayload.type || 'expense',
         merchant: txPayload.merchant || '手動記帳',
         merchant_raw: txPayload.merchant || '',
-        category: txPayload.type === 'income' ? '收入' : (txPayload.type === 'transfer' ? '內部轉帳' : (txPayload.category || '其他')),
+        category: txPayload.type === 'income' ? '收入' : (txPayload.type === 'transfer' ? '內部轉帳' : (txPayload.type === 'investment' ? '投資儲蓄' : (txPayload.category || '其他'))),
         amount_orig: Number(txPayload.amount_orig) || 0,
         currency: txPayload.currency || 'HKD',
         fx_rate,
@@ -314,13 +327,33 @@ export const LedgerApi = {
     if (cfg.mode !== 'live') {
       const state = loadDemoState();
       const idSet = new Set(ids);
+      const upd = updates || {};
+      const isStrictStatusVerifyOnly = Object.keys(upd).length === 1 && upd.status === 'verified';
       const updatedList = [];
       for (let i = 0; i < state.transactions.length; i++) {
-        if (!idSet.has(state.transactions[i].id)) continue;
-        const updated = applyDemoTxUpdates(state.transactions[i], updates);
+        const current = state.transactions[i];
+        if (!idSet.has(current.id)) continue;
+        const isZeroOctopus = current.source === 'octopus' && Number(current.amount_hkd) === 0;
+        if (isZeroOctopus && isStrictStatusVerifyOnly) continue;
+
+        const rowUpdates = { ...upd };
+        if (isZeroOctopus && upd.amount_orig === undefined && upd.amount_hkd === undefined && upd.status === 'verified') {
+          rowUpdates.status = 'needs_review';
+        }
+        const updated = applyDemoTxUpdates(current, rowUpdates, null, current.status || 'auto');
         state.transactions[i] = updated;
         updatedList.push(updated);
-        if (learnRule) upsertDemoRule(state, updated);
+      }
+      if (learnRule && updatedList.length > 0) {
+        const seenMerchants = new Set();
+        for (const tx of updatedList) {
+          const m = String(tx.merchant || '').trim();
+          if (!m || tx.type === 'income' || isGenericPlaceholderMerchant(m)) continue;
+          const key = m.toLowerCase();
+          if (seenMerchants.has(key)) continue;
+          seenMerchants.add(key);
+          upsertDemoRule(state, tx);
+        }
       }
       saveDemoState(state);
       return { updatedCount: updatedList.length, transactions: updatedList, rules: state.rules };
@@ -370,15 +403,16 @@ export const LedgerApi = {
   },
 
   async saveRecurring(recurringList) {
+    const normalizedList = (recurringList || []).map(normalizeRecurringItem);
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
       const state = loadDemoState();
-      state.recurring = recurringList;
+      state.recurring = normalizedList;
       saveDemoState(state);
-      return recurringList;
+      return normalizedList;
     }
-    const res = await callGasApi('saveRecurring', { recurring: recurringList });
-    return res.recurring;
+    const res = await callGasApi('saveRecurring', { recurring: normalizedList });
+    return (res.recurring || []).map(normalizeRecurringItem);
   },
 
   async saveRule(rule) {
