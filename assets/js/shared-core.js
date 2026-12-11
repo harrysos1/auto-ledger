@@ -126,11 +126,130 @@ export function merchantsLikelySame(a, b) {
   return false;
 }
 
+/* ==================== Email Boilerplate Cleaning ==================== */
+
+/**
+ * Normalize line endings, remove zero-width/image placeholders, strip standalone bank
+ * header/greeting lines, and trim HSBC/PayMe/Chong Hing email footers.
+ */
+export function stripEmailBoilerplate(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  let text = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\[image:[^\]]*\]/gi, ' ');
+
+  const footerMarkers = [
+    /\*?\s*card-not-present transactions refer to/i,
+    /\n\s*you may check further details of the above transaction/i,
+    /\n\s*if you have any questions,\s*please contact our customer service/i,
+    /\n\s*if you didn't make this (?:payment|top up|bank transfer)/i,
+    /\n\s*thank you for choosing hsbc/i,
+    /\n\s*this is a servicing email from hsbc/i,
+    /\n\s*這封是來自[滙匯]豐的服務電郵/,
+    /\n\s*please do not reply to this email/i,
+    /\n\s*請勿回覆此電郵/,
+    /\n\s*please log on to hsbc online/i,
+    /\n\s*©\s*copyright\.?\s*the hongkong/i,
+    /\n\s*如需協助，請致電本行客戶服務熱線/,
+    /\n\s*多謝使用本行服務/,
+    /\n\s*創興銀行\s*謹啟/
+  ];
+
+  for (let i = 0; i < footerMarkers.length; i++) {
+    const idx = text.search(footerMarkers[i]);
+    if (idx !== -1) text = text.slice(0, idx);
+  }
+
+  const headerBannerLineRe = /^(?:(?:the\s+)?hongkong\s+and\s+shanghai\s+banking\s+corporation(?:\s+limited)?\.?|香港上海[滙匯]豐銀行有限公司|dear\s+(?:valued\s+)?customer[,:]?|尊敬的客戶[:：]?|親愛的客戶[:：]?|致尊貴客戶[:：]?|view\s+this\s+email\s+in\s+(?:a|your)\s+browser.*|如(?:閣下)?無法正常(?:瀏覽|顯示)此電郵.*|personal\s+banking|個人理財|hsbc\s+hong\s+kong|hsbc\s+hk|[滙匯]豐香港)$/i;
+
+  return text
+    .split('\n')
+    .map(function (line) { return line.replace(/[ \t]+/g, ' ').trim(); })
+    .filter(function (line) { return line.length > 0 && !headerBannerLineRe.test(line); })
+    .join('\n')
+    .trim();
+}
+
+/**
+ * Build a concise merchant_raw snippet with notification title boilerplate removed
+ * before slicing to 160 chars so the actual merchant/details are always preserved.
+ */
+export function formatEmailMerchantRaw(merchant, subject, cleanBody) {
+  const genericTitleLineRe = /^(?:(?:hsbc\s+)?credit\s+card\s+transaction\s+notification|[滙匯]豐信用卡交易通知|fund\s+transfer\s+credit\s+advice(?:\s+轉[賬帳]存款通知書)?|轉[賬帳]存款通知書|successful\s+payment\s+transfer(?:\s*\/\s*付款轉[賬帳]成功)?|付款轉[賬帳]成功|transaction|payme\s+from\s+hsbc|(?:this\s+is\s+to\s+inform\s+you|please\s+note\s+that|謹此通知).*)$/i;
+
+  const lines = String(cleanBody || '')
+    .split('\n')
+    .map(function (line) { return line.replace(/[ \t]+/g, ' ').trim(); })
+    .filter(function (line) { return line.length > 0 && !genericTitleLineRe.test(line); });
+
+  let summary = lines.join(' · ').trim();
+  const subj = String(subject || '').replace(/\s+/g, ' ').trim();
+  const merch = String(merchant || '').trim();
+  if (!summary) summary = subj || merch;
+
+  if (merch && summary.slice(0, 80).toLowerCase().indexOf(merch.toLowerCase()) === -1) {
+    summary = merch + ' | ' + summary;
+  }
+  return summary.slice(0, 160);
+}
+
+/* ==================== Merchant Rules ==================== */
+
+/**
+ * Match a transaction against MerchantRules using deterministic priority:
+ * exact > longest trimmed pattern > newest updated_at > earlier index.
+ */
+export function matchMerchantRule(merchant, rawText, rules) {
+  const list = rules || [];
+  const target = String(merchant || '').trim().toLowerCase();
+  const combined = (target + ' ' + String(rawText || '').toLowerCase()).trim();
+
+  let best = null;
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    if (!r || !r.pattern) continue;
+    const pat = String(r.pattern).trim();
+    if (!pat) continue;
+    const patLower = pat.toLowerCase();
+    const matchType = r.match_type || 'contains';
+
+    let matched = false;
+    if (matchType === 'exact') {
+      matched = target === patLower;
+    } else if (matchType === 'regex') {
+      try {
+        matched = new RegExp(pat, 'i').test(combined);
+      } catch (e) {
+        matched = false;
+      }
+    } else {
+      matched = combined.indexOf(patLower) !== -1;
+    }
+    if (!matched) continue;
+
+    const exactRank = matchType === 'exact' ? 1 : 0;
+    const patLen = pat.length;
+    const parsedTime = r.updated_at ? new Date(r.updated_at).getTime() : 0;
+    const updatedAtMs = isNaN(parsedTime) ? 0 : parsedTime;
+
+    if (
+      !best ||
+      exactRank > best.exactRank ||
+      (exactRank === best.exactRank && patLen > best.patLen) ||
+      (exactRank === best.exactRank && patLen === best.patLen && updatedAtMs > best.updatedAtMs)
+    ) {
+      best = { rule: r, exactRank: exactRank, patLen: patLen, updatedAtMs: updatedAtMs };
+    }
+  }
+  return best ? best.rule : null;
+}
+
 /* ==================== Deduplication ==================== */
 
 /**
  * Find an existing transaction that the incoming one duplicates.
- * Priority: exact source_ref -> time window + amount tolerance + merchant guard.
+ * Priority: exact source_ref -> recurring ±3-day guard -> time window + amount tolerance + merchant guard.
  * Distinct non-generic merchants only merge across different sources with an exact amount match
  * (e.g. Apple Pay "McDonald's" vs bank email "MCD RESTAURANTS" for the same HK$42.00).
  * Scans newest-first.
@@ -141,10 +260,13 @@ export function findDuplicateTransaction(incoming, existingList, options) {
   const defaultWindowMinutes = opts.defaultWindowMinutes || 15;
   const emailWindowMinutes = opts.emailWindowMinutes || 120;
   const amountToleranceHkd = opts.amountToleranceHkd !== undefined ? opts.amountToleranceHkd : 0.5;
+  const recurringWindowDays = opts.recurringWindowDays !== undefined ? opts.recurringWindowDays : 3;
+  const recurringAmountToleranceHkd = opts.recurringAmountToleranceHkd !== undefined ? opts.recurringAmountToleranceHkd : 1.0;
   if (!incoming) return null;
 
   const incTime = new Date(incoming.timestamp).getTime();
   const incAmt = Number(incoming.amount_hkd);
+  const incYm = String(incoming.date || incoming.timestamp || '').slice(0, 7);
 
   for (let i = list.length - 1; i >= 0; i--) {
     const item = list[i];
@@ -158,6 +280,20 @@ export function findDuplicateTransaction(incoming, existingList, options) {
     const itemTime = new Date(item.timestamp).getTime();
     if (isNaN(itemTime)) continue;
 
+    const m1 = incoming.merchant || '';
+    const m2 = item.merchant || '';
+    const isRecurringPair = (incoming.source === 'recurring') !== (item.source === 'recurring');
+
+    if (isRecurringPair) {
+      if (incoming.type && item.type && incoming.type !== item.type) continue;
+      const itemYm = String(item.date || item.timestamp || '').slice(0, 7);
+      if (!incYm || !itemYm || incYm !== itemYm) continue;
+      if (Math.abs(incTime - itemTime) > recurringWindowDays * 86400000) continue;
+      if (Math.abs(incAmt - itemAmt) > recurringAmountToleranceHkd) continue;
+      if (isGenericDedupMerchant(m1) || isGenericDedupMerchant(m2) || !merchantsLikelySame(m1, m2)) continue;
+      return item;
+    }
+
     const diffMinutes = Math.abs(incTime - itemTime) / 60000;
     const windowLimit = (incoming.source === 'email' || item.source === 'email') ? emailWindowMinutes : defaultWindowMinutes;
     if (diffMinutes > windowLimit) continue;
@@ -168,8 +304,6 @@ export function findDuplicateTransaction(incoming, existingList, options) {
     const sameSource = incoming.source === item.source;
     if (sameSource && diffMinutes > 2) continue;
 
-    const m1 = incoming.merchant || '';
-    const m2 = item.merchant || '';
     if (!isGenericDedupMerchant(m1) && !isGenericDedupMerchant(m2) && !merchantsLikelySame(m1, m2)) {
       if (sameSource || amtDiff > 0.01) continue;
     }

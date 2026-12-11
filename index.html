@@ -19,9 +19,8 @@
 
   <link rel="stylesheet" href="./assets/css/styles.css" />
 
-  <!-- Chart.js 4 & SheetJS for interactive charts and Excel export -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" defer></script>
-  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js" defer></script>
+  <!-- Vendored Chart.js 4 (SheetJS lazy-loaded on Excel export) -->
+  <script src="./assets/vendor/chart.umd.min.js" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -113,7 +112,10 @@
       總覽
     </button>
     <button class="dock-btn" data-view="ledger">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/></svg>
+      <span class="dock-icon-wrap">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/></svg>
+        <span id="mobile-review-badge" class="dock-badge" style="display:none;">0</span>
+      </span>
       明細
     </button>
     <button class="dock-btn" data-view="analytics">

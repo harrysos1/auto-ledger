@@ -106,6 +106,11 @@ export function renderOverview(root) {
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               ${momHtml}
               ${
+                stats.totalInvestment > 0
+                  ? `<span class="tag investment">本月投資撥備 ${formatHKD(stats.totalInvestment, { decimals: 0 })}</span>`
+                  : ''
+              }
+              ${
                 stats.totalRecovered > 0
                   ? `<span class="tag aa">已扣減 AA 代付 ${formatHKD(stats.totalRecovered, { decimals: 0 })}</span>`
                   : ''

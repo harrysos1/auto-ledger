@@ -28,7 +28,15 @@ const CSV_HEADERS = [
 
 function mapTxToRow(t) {
   const typeLabel =
-    t.type === 'income' ? '收入' : t.type === 'transfer' ? '內部轉帳' : t.type === 'refund' ? '退款' : '支出';
+    t.type === 'income'
+      ? '收入'
+      : t.type === 'transfer'
+        ? '內部轉帳'
+        : t.type === 'investment'
+          ? '投資儲蓄'
+          : t.type === 'refund'
+            ? '退款'
+            : '支出';
   return [
     formatHktDate(t.date || t.timestamp) || '',
     formatHktTime(t.timestamp),
@@ -82,8 +90,42 @@ export function exportJson(payload, filename = 'auto-ledger-backup.json') {
   triggerDownload(blob, filename);
 }
 
-export function exportExcel(transactions, stats, filename = 'auto-ledger.xlsx') {
-  const XLSX = typeof window !== 'undefined' ? window.XLSX : null;
+let sheetJsPromise = null;
+
+export function loadSheetJs() {
+  if (typeof window !== 'undefined' && window.XLSX) {
+    return Promise.resolve(window.XLSX);
+  }
+  if (typeof document === 'undefined') {
+    return Promise.reject(new Error('Excel 匯出套件僅限瀏覽器環境使用'));
+  }
+  if (sheetJsPromise) return sheetJsPromise;
+
+  sheetJsPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = './assets/vendor/xlsx.full.min.js';
+    script.async = true;
+    script.onload = () => {
+      if (window.XLSX) {
+        resolve(window.XLSX);
+      } else {
+        sheetJsPromise = null;
+        reject(new Error('Excel 匯出套件 (SheetJS) 載入失敗'));
+      }
+    };
+    script.onerror = () => {
+      sheetJsPromise = null;
+      script.remove();
+      reject(new Error('無法載入本機 Excel 匯出套件，請改用 CSV 匯出或檢查連線'));
+    };
+    document.head.appendChild(script);
+  });
+
+  return sheetJsPromise;
+}
+
+export async function exportExcel(transactions, stats, filename = 'auto-ledger.xlsx') {
+  const XLSX = await loadSheetJs();
   if (!XLSX) {
     throw new Error('Excel 匯出套件 (SheetJS) 尚未載入，請改用 CSV 匯出或檢查網絡連線。');
   }
@@ -95,11 +137,12 @@ export function exportExcel(transactions, stats, filename = 'auto-ledger.xlsx') 
   const wsTx = XLSX.utils.aoa_to_sheet(txSheetData);
   XLSX.utils.book_append_sheet(wb, wsTx, '帳目明細');
 
-  // Sheet 2: Monthly Summary
+  // Sheet 2: Period Summary
   const summaryRows = [
     ['項目', '數值'],
-    ['統計月份', stats.yearMonth || '全部篩選區間'],
+    ['統計區間', stats.rangeLabel || stats.yearMonth || '全部篩選區間'],
     ['總淨支出 (HKD)', stats.totalExpense],
+    ['投資儲蓄撥備 (HKD)', stats.totalInvestment || 0],
     ['總收入 (HKD)', stats.totalIncome],
     ['淨結餘 (HKD)', stats.netSavings],
     ['儲蓄率 (%)', `${stats.savingsRate}%`],
@@ -107,7 +150,7 @@ export function exportExcel(transactions, stats, filename = 'auto-ledger.xlsx') 
     ['內部轉帳總額 (HKD)', stats.transferTotal]
   ];
   const wsSummary = XLSX.utils.aoa_to_sheet(summaryRows);
-  XLSX.utils.book_append_sheet(wb, wsSummary, '月度摘要');
+  XLSX.utils.book_append_sheet(wb, wsSummary, '區間摘要');
 
   // Sheet 3: Category Breakdown
   const catRows = [

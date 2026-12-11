@@ -13,7 +13,8 @@
    - 執行後，試算表會自動建立 `Transactions`、`MerchantRules`、`Budgets`、`Recurring`、`Settings` 5 個工作表，並預置 40+ 香港常見商戶規則。
 5. 設定安全金鑰：
    - 左側選單按 **專案設定 (Project Settings)** → 捲到底部 **指令碼屬性 (Script Properties)** → 新增：
-     - `API_TOKEN`：自訂一組密碼（例如 `al_2026_mysecret`）
+     - `API_TOKEN`：自訂一組完整權限密碼（例如 `al_2026_mysecret`），供 Web Dashboard 讀寫設定使用。
+     - `INGEST_TOKEN`：（選填，建議進階安全設定）自訂一組僅限入帳密碼（例如 `al_ingest_only_...`）。設定後，下方的 iPhone 捷徑可只填入 `INGEST_TOKEN`（僅允許 `ingest` / `ping`），即使手機端捷徑洩漏亦無法讀取或修改你的帳目與設定；Web Dashboard 仍不可使用 `INGEST_TOKEN` 連線。
      - `GEMINI_API_KEY`：（選填，建議填入）前往 [Google AI Studio](https://aistudio.google.com/apikey) 免費取得，用於新商戶 AI 分類與月度消費洞察。
 6. 部署 Web App：
    - 右上角按 **部署 (Deploy) → 新增部署作業 (New deployment)**。

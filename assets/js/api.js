@@ -12,7 +12,7 @@ function normalizeRecurringItem(item) {
 
 const STORAGE_KEYS = {
   CONFIG: 'auto_ledger_config_v1',
-  DEMO_STATE: 'auto_ledger_demo_state_v1',
+  DEMO_STATE: 'auto_ledger_demo_state_v2',
   LIVE_CACHE: 'auto_ledger_live_cache_v1'
 };
 
@@ -224,21 +224,28 @@ export const LedgerApi = {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (!data || !data.ok) throw new Error((data && data.error) || 'Token 驗證失敗');
+    if (data.scope === 'ingest') {
+      throw new Error('你輸入的是僅供 iPhone 捷徑用的 INGEST_TOKEN，儀表板請使用完整 API_TOKEN');
+    }
     return data;
   },
 
-  async bootstrap() {
+  async bootstrap(since = '') {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live' || !cfg.gasUrl) {
+      const demo = loadDemoState();
       return {
-        ...loadDemoState(),
+        ...demo,
+        loadedSince: since || 'all',
+        hasOlderTransactions: false,
+        totalTransactionCount: (demo.transactions || []).length,
         fxRates: getDefaultFxRates(),
         capabilities: { hasGemini: false },
         mode: 'demo'
       };
     }
     try {
-      const data = await callGasApi('bootstrap', {});
+      const data = await callGasApi('bootstrap', since ? { since } : {});
       const state = {
         transactions: (data.transactions || []).map(normalizeTransactionDateTime),
         rules: data.rules || [],
@@ -247,6 +254,9 @@ export const LedgerApi = {
         fxRates: { ...getDefaultFxRates(), ...(data.fxRates || {}) },
         notifications: { ...getDefaultNotificationSettings(), ...(data.notifications || {}) },
         capabilities: data.capabilities || { hasGemini: false },
+        loadedSince: data.loadedSince || since || '',
+        hasOlderTransactions: Boolean(data.hasOlderTransactions),
+        totalTransactionCount: data.totalTransactionCount ?? (data.transactions || []).length,
         lastSync: data.lastSync || new Date().toISOString()
       };
       localStorage.setItem(STORAGE_KEYS.LIVE_CACHE, JSON.stringify(state));
@@ -263,6 +273,9 @@ export const LedgerApi = {
           fxRates: { ...getDefaultFxRates(), ...(parsed.fxRates || {}) },
           notifications: { ...getDefaultNotificationSettings(), ...(parsed.notifications || {}) },
           capabilities: parsed.capabilities || { hasGemini: false },
+          loadedSince: parsed.loadedSince || '',
+          hasOlderTransactions: Boolean(parsed.hasOlderTransactions),
+          totalTransactionCount: parsed.totalTransactionCount ?? (parsed.transactions || []).length,
           mode: 'live',
           offlineFallback: true,
           error: err.message
@@ -270,6 +283,25 @@ export const LedgerApi = {
       }
       throw err;
     }
+  },
+
+  async loadTransactionsByRange(start = '', end = '') {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const transactions = (demo.transactions || []).filter((t) => {
+        const d = String(t.date || '');
+        if (start && (!d || d < start)) return false;
+        if (end && (!d || d > end)) return false;
+        return true;
+      });
+      return { ok: true, transactions, start, end };
+    }
+    const res = await callGasApi('loadTransactionsByRange', { start, end });
+    return {
+      ...res,
+      transactions: (res.transactions || []).map(normalizeTransactionDateTime)
+    };
   },
 
   async addTransaction(txPayload, fxRates = null) {
@@ -419,8 +451,45 @@ export const LedgerApi = {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
       const state = loadDemoState();
-      const newRule = { id: rule.id || `rule_${Date.now()}`, hit_count: 1, ...rule };
-      state.rules.unshift(newRule);
+      const pat = String((rule && rule.pattern) || '').trim();
+      if (!pat) throw new Error('規則關鍵字不可為空');
+      const ruleType = (rule && rule.type) || 'expense';
+      const finalCat = ruleType === 'transfer'
+        ? '內部轉帳'
+        : (ruleType === 'income' ? '收入' : (ruleType === 'investment' ? '投資儲蓄' : ((rule && rule.category) || '其他')));
+      const matchType = (rule && (rule.match_type === 'exact' || rule.match_type === 'regex')) ? rule.match_type : 'contains';
+      const normName = String((rule && rule.normalized_name) || pat).trim() || pat;
+      const now = new Date().toISOString();
+
+      let idx = rule && rule.id ? state.rules.findIndex((r) => r.id === rule.id) : -1;
+      const matchedById = idx !== -1;
+      if (idx === -1) {
+        idx = state.rules.findIndex((r) => String(r.pattern || '').trim().toLowerCase() === pat.toLowerCase());
+      }
+      if (idx !== -1) {
+        const prev = state.rules[idx];
+        state.rules[idx] = {
+          ...prev,
+          pattern: pat,
+          match_type: matchType,
+          category: finalCat,
+          type: ruleType,
+          normalized_name: normName,
+          hit_count: matchedById ? (Number(prev.hit_count) || 0) : ((Number(prev.hit_count) || 0) + 1),
+          updated_at: now
+        };
+      } else {
+        state.rules.unshift({
+          id: `rule_${Date.now()}`,
+          pattern: pat,
+          match_type: matchType,
+          category: finalCat,
+          type: ruleType,
+          normalized_name: normName,
+          hit_count: Number(rule && rule.hit_count) || 1,
+          updated_at: now
+        });
+      }
       saveDemoState(state);
       return state.rules;
     }

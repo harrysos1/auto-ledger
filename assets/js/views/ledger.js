@@ -44,7 +44,143 @@ function getFilteredTransactions() {
   });
 }
 
+function buildFilterSelectOptions() {
+  const f = state.filters;
+  const catOptions = ['<option value="all">全部分類</option>']
+    .concat(CATEGORIES.map((c) => `<option value="${c.id}" ${f.category === c.id ? 'selected' : ''}>${c.label}</option>`))
+    .concat([`<option value="投資儲蓄" ${f.category === '投資儲蓄' ? 'selected' : ''}>投資儲蓄</option>`])
+    .concat([`<option value="收入" ${f.category === '收入' ? 'selected' : ''}>收入</option>`])
+    .concat([`<option value="內部轉帳" ${f.category === '內部轉帳' ? 'selected' : ''}>內部轉帳</option>`])
+    .join('');
+
+  const srcOptions = ['<option value="all">全部來源</option>']
+    .concat(Object.values(PAYMENT_SOURCES).map((s) => `<option value="${s.id}" ${f.source === s.id ? 'selected' : ''}>${s.label}</option>`))
+    .join('');
+
+  return { catOptions, srcOptions };
+}
+
+function syncFilterBarControls(root) {
+  const f = state.filters;
+  const searchEl = root.querySelector('#ledger-search');
+  if (searchEl && document.activeElement !== searchEl) {
+    searchEl.value = f.search;
+  }
+  const catEl = root.querySelector('#ledger-cat-filter');
+  if (catEl) catEl.value = f.category;
+  const srcEl = root.querySelector('#ledger-src-filter');
+  if (srcEl) srcEl.value = f.source;
+
+  const chipReview = root.querySelector('#chip-review');
+  if (chipReview) chipReview.classList.toggle('active', Boolean(f.onlyReview));
+  const chipSplit = root.querySelector('#chip-split');
+  if (chipSplit) chipSplit.classList.toggle('active', Boolean(f.onlySplit));
+  const chipTransfers = root.querySelector('#chip-transfers');
+  if (chipTransfers) chipTransfers.classList.toggle('active', Boolean(f.showTransfers));
+  const chipBatch = root.querySelector('#chip-batch-mode');
+  if (chipBatch) chipBatch.classList.toggle('active', Boolean(state.batchMode));
+}
+
+function mountLedgerShell(root) {
+  const { catOptions, srcOptions } = buildFilterSelectOptions();
+  root.innerHTML = `
+    <div id="ledger-shell">
+      <div class="card filter-bar">
+        <div class="search-row">
+          <input id="ledger-search" class="input search-input" type="search" placeholder="搜尋商戶、分類或備註..." value="${escapeHtml(state.filters.search)}" />
+          <select id="ledger-cat-filter" class="input">${catOptions}</select>
+          <select id="ledger-src-filter" class="input">${srcOptions}</select>
+        </div>
+        <div class="chip-row">
+          <button class="chip" id="chip-review" type="button">只看待核對</button>
+          <button class="chip" id="chip-split" type="button">只看 AA 拆帳</button>
+          <button class="chip" id="chip-transfers" type="button">顯示八達通增值/轉帳</button>
+          <button class="chip" id="chip-batch-mode" type="button">批量管理</button>
+          <button class="chip" id="chip-reset-filters" type="button">重設篩選</button>
+        </div>
+      </div>
+      <div id="ledger-batch-banner"></div>
+      <div id="ledger-list-container"></div>
+      <div id="ledger-batch-action-bar"></div>
+    </div>
+  `;
+
+  const searchEl = root.querySelector('#ledger-search');
+  let isComposing = false;
+  let searchDebounce = null;
+  const applySearch = () => {
+    state.filters.search = searchEl.value;
+    renderLedgerListOnly(root);
+  };
+
+  searchEl.addEventListener('compositionstart', () => {
+    isComposing = true;
+    clearTimeout(searchDebounce);
+  });
+  searchEl.addEventListener('compositionend', () => {
+    isComposing = false;
+    clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(applySearch, 150);
+  });
+  searchEl.addEventListener('input', () => {
+    if (isComposing) return;
+    clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(applySearch, 150);
+  });
+
+  root.querySelector('#ledger-cat-filter').addEventListener('change', (e) => {
+    state.filters.category = e.target.value;
+    renderLedgerListOnly(root);
+  });
+  root.querySelector('#ledger-src-filter').addEventListener('change', (e) => {
+    state.filters.source = e.target.value;
+    renderLedgerListOnly(root);
+  });
+  root.querySelector('#chip-review').addEventListener('click', () => {
+    state.filters.onlyReview = !state.filters.onlyReview;
+    syncFilterBarControls(root);
+    renderLedgerListOnly(root);
+  });
+  root.querySelector('#chip-split').addEventListener('click', () => {
+    state.filters.onlySplit = !state.filters.onlySplit;
+    syncFilterBarControls(root);
+    renderLedgerListOnly(root);
+  });
+  root.querySelector('#chip-transfers').addEventListener('click', () => {
+    state.filters.showTransfers = !state.filters.showTransfers;
+    syncFilterBarControls(root);
+    renderLedgerListOnly(root);
+  });
+  root.querySelector('#chip-batch-mode').addEventListener('click', () => {
+    if (state.batchMode) {
+      exitBatchMode();
+    } else {
+      state.batchMode = true;
+      state.selectedTxIds.clear();
+    }
+    syncFilterBarControls(root);
+    renderLedgerListOnly(root);
+  });
+  root.querySelector('#chip-reset-filters').addEventListener('click', () => {
+    clearTimeout(searchDebounce);
+    state.filters = { search: '', category: 'all', source: 'all', onlyReview: false, onlySplit: false, showTransfers: true };
+    exitBatchMode();
+    searchEl.value = '';
+    syncFilterBarControls(root);
+    renderLedgerListOnly(root);
+  });
+}
+
 export function renderLedger(root) {
+  if (!root.querySelector('#ledger-shell')) {
+    mountLedgerShell(root);
+  }
+  syncFilterBarControls(root);
+  renderLedgerListOnly(root);
+}
+
+function renderLedgerListOnly(root = document.getElementById('view-root')) {
+  if (!root) return;
   const rows = getFilteredTransactions();
   const f = state.filters;
   const visibleIds = new Set(rows.map((r) => r.id));
@@ -66,16 +202,6 @@ export function renderLedger(root) {
     groups.get(d).push(t);
   }
   const sortedDates = Array.from(groups.keys()).sort((a, b) => b.localeCompare(a));
-
-  const catOptions = ['<option value="all">全部分類</option>']
-    .concat(CATEGORIES.map((c) => `<option value="${c.id}" ${f.category === c.id ? 'selected' : ''}>${c.label}</option>`))
-    .concat([`<option value="收入" ${f.category === '收入' ? 'selected' : ''}>收入</option>`])
-    .concat([`<option value="內部轉帳" ${f.category === '內部轉帳' ? 'selected' : ''}>內部轉帳</option>`])
-    .join('');
-
-  const srcOptions = ['<option value="all">全部來源</option>']
-    .concat(Object.values(PAYMENT_SOURCES).map((s) => `<option value="${s.id}" ${f.source === s.id ? 'selected' : ''}>${s.label}</option>`))
-    .join('');
 
   const batchBannerHtml = state.batchMode
     ? `
@@ -107,9 +233,14 @@ export function renderLedger(root) {
     ? sortedDates
         .map((dateStr) => {
           const items = groups.get(dateStr);
-          const dayExpense = items
-            .filter((i) => i.type === 'expense')
-            .reduce((acc, i) => acc + (i.my_share_hkd ?? i.amount_hkd ?? 0), 0);
+          const dayExpense = Math.max(
+            0,
+            items.reduce((acc, i) => {
+              if (i.type === 'expense') return acc + (i.my_share_hkd ?? i.amount_hkd ?? 0);
+              if (i.type === 'refund') return acc - (i.my_share_hkd ?? i.amount_hkd ?? 0);
+              return acc;
+            }, 0)
+          );
 
           return `
           <div class="tx-day-group">
@@ -140,6 +271,9 @@ export function renderLedger(root) {
                   } else if (t.type === 'transfer') {
                     amtStr = `${formatHKD(t.amount_hkd)}`;
                     amtClass = 'transfer';
+                  } else if (t.type === 'investment') {
+                    amtStr = `-${formatHKD(net)}`;
+                    amtClass = 'investment';
                   } else if (t.type === 'refund') {
                     amtStr = `+${formatHKD(net)}`;
                     amtClass = 'income';
@@ -163,6 +297,7 @@ export function renderLedger(root) {
                           <span>${escapeHtml(t.merchant)}</span>
                           ${pendingOctopus ? '<span class="tag pending-amount">待補金額</span>' : (t.status === 'needs_review' ? '<span class="tag review">待核對</span>' : '')}
                           ${isSplit ? '<span class="tag aa">AA 拆帳</span>' : ''}
+                          ${t.type === 'investment' ? '<span class="tag investment">投資儲蓄</span>' : ''}
                           ${t.type === 'transfer' ? '<span class="tag transfer">內部轉帳</span>' : ''}
                         </div>
                         <div class="tx-meta">
@@ -224,143 +359,81 @@ export function renderLedger(root) {
       `
       : '';
 
-  root.innerHTML = `
-    <div class="card filter-bar">
-      <div class="search-row">
-        <input id="ledger-search" class="input search-input" type="search" placeholder="搜尋商戶、分類或備註..." value="${escapeHtml(f.search)}" />
-        <select id="ledger-cat-filter" class="input">${catOptions}</select>
-        <select id="ledger-src-filter" class="input">${srcOptions}</select>
-      </div>
-      <div class="chip-row">
-        <button class="chip ${f.onlyReview ? 'active' : ''}" id="chip-review" type="button">只看待核對</button>
-        <button class="chip ${f.onlySplit ? 'active' : ''}" id="chip-split" type="button">只看 AA 拆帳</button>
-        <button class="chip ${f.showTransfers ? 'active' : ''}" id="chip-transfers" type="button">顯示八達通增值/轉帳</button>
-        <button class="chip ${state.batchMode ? 'active' : ''}" id="chip-batch-mode" type="button">批量管理</button>
-        <button class="chip" id="chip-reset-filters" type="button">重設篩選</button>
-      </div>
-    </div>
-    ${batchBannerHtml}
-    <div style="${state.batchMode && selectedRows.length > 0 ? 'padding-bottom:84px;' : ''}">
-      ${listHtml}
-    </div>
-    ${batchActionBarHtml}
-  `;
+  const bannerEl = root.querySelector('#ledger-batch-banner');
+  const listEl = root.querySelector('#ledger-list-container');
+  const actionBarEl = root.querySelector('#ledger-batch-action-bar');
+  if (bannerEl) bannerEl.innerHTML = batchBannerHtml;
+  if (listEl) {
+    listEl.style.paddingBottom = state.batchMode && selectedRows.length > 0 ? '84px' : '';
+    listEl.innerHTML = listHtml;
+  }
+  if (actionBarEl) actionBarEl.innerHTML = batchActionBarHtml;
 
-  document.getElementById('ledger-search').addEventListener('input', (e) => {
-    state.filters.search = e.target.value;
-    renderLedgerListOnly();
-  });
-  document.getElementById('ledger-cat-filter').addEventListener('change', (e) => {
-    state.filters.category = e.target.value;
-    renderLedger(root);
-  });
-  document.getElementById('ledger-src-filter').addEventListener('change', (e) => {
-    state.filters.source = e.target.value;
-    renderLedger(root);
-  });
-  document.getElementById('chip-review').addEventListener('click', () => {
-    state.filters.onlyReview = !state.filters.onlyReview;
-    renderLedger(root);
-  });
-  document.getElementById('chip-split').addEventListener('click', () => {
-    state.filters.onlySplit = !state.filters.onlySplit;
-    renderLedger(root);
-  });
-  document.getElementById('chip-transfers').addEventListener('click', () => {
-    state.filters.showTransfers = !state.filters.showTransfers;
-    renderLedger(root);
-  });
-  document.getElementById('chip-batch-mode').addEventListener('click', () => {
-    if (state.batchMode) {
-      exitBatchMode();
-    } else {
-      state.batchMode = true;
-      state.selectedTxIds.clear();
-    }
-    renderLedger(root);
-  });
-  document.getElementById('chip-reset-filters').addEventListener('click', () => {
-    state.filters = { search: '', category: 'all', source: 'all', onlyReview: false, onlySplit: false, showTransfers: true };
-    exitBatchMode();
-    renderLedger(root);
-  });
-
-  const enterBatchReviewBtn = document.getElementById('btn-enter-batch-review');
+  const enterBatchReviewBtn = root.querySelector('#btn-enter-batch-review');
   if (enterBatchReviewBtn) {
     enterBatchReviewBtn.addEventListener('click', () => {
       state.batchMode = true;
       state.selectedTxIds = new Set(approvableReviewRows.map((r) => r.id));
-      renderLedger(root);
+      syncFilterBarControls(root);
+      renderLedgerListOnly(root);
     });
   }
 
-  const selectAllBtn = document.getElementById('btn-batch-select-all');
+  const selectAllBtn = root.querySelector('#btn-batch-select-all');
   if (selectAllBtn) {
     selectAllBtn.addEventListener('click', () => {
       state.selectedTxIds = new Set(rows.map((r) => r.id));
-      renderLedger(root);
+      renderLedgerListOnly(root);
     });
   }
-  const selectReviewBtn = document.getElementById('btn-batch-select-review');
+  const selectReviewBtn = root.querySelector('#btn-batch-select-review');
   if (selectReviewBtn) {
     selectReviewBtn.addEventListener('click', () => {
       state.selectedTxIds = new Set(approvableReviewRows.map((r) => r.id));
-      renderLedger(root);
+      renderLedgerListOnly(root);
     });
   }
-  const clearSelBtn = document.getElementById('btn-batch-clear');
+  const clearSelBtn = root.querySelector('#btn-batch-clear');
   if (clearSelBtn) {
     clearSelBtn.addEventListener('click', () => {
       state.selectedTxIds.clear();
-      renderLedger(root);
+      renderLedgerListOnly(root);
     });
   }
-  const exitBatchBtn = document.getElementById('btn-batch-exit');
+  const exitBatchBtn = root.querySelector('#btn-batch-exit');
   if (exitBatchBtn) {
     exitBatchBtn.addEventListener('click', () => {
       exitBatchMode();
-      renderLedger(root);
+      syncFilterBarControls(root);
+      renderLedgerListOnly(root);
     });
   }
 
-  const approveBatchBtn = document.getElementById('btn-batch-approve');
+  const approveBatchBtn = root.querySelector('#btn-batch-approve');
   if (approveBatchBtn) {
     approveBatchBtn.addEventListener('click', () => {
       openBatchApproveModal(Array.from(state.selectedTxIds));
     });
   }
-  const catBatchBtn = document.getElementById('btn-batch-categorize');
+  const catBatchBtn = root.querySelector('#btn-batch-categorize');
   if (catBatchBtn) {
     catBatchBtn.addEventListener('click', () => {
       openBatchCategorizeModal(Array.from(state.selectedTxIds));
     });
   }
-  const delBatchBtn = document.getElementById('btn-batch-delete');
+  const delBatchBtn = root.querySelector('#btn-batch-delete');
   if (delBatchBtn) {
     delBatchBtn.addEventListener('click', () => {
       confirmBatchDelete(Array.from(state.selectedTxIds));
     });
   }
 
-  bindTxRowClicks();
+  bindTxRowClicks(root);
 }
 
-function renderLedgerListOnly() {
-  const root = document.getElementById('view-root');
-  const activeId = document.activeElement?.id;
-  const selStart = document.activeElement?.selectionStart;
-  renderLedger(root);
-  if (activeId === 'ledger-search') {
-    const el = document.getElementById('ledger-search');
-    if (el) {
-      el.focus();
-      if (selStart !== undefined) el.setSelectionRange(selStart, selStart);
-    }
-  }
-}
-
-function bindTxRowClicks() {
-  document.querySelectorAll('[data-quick-approve]').forEach((btn) => {
+function bindTxRowClicks(root = document.getElementById('view-root')) {
+  if (!root) return;
+  root.querySelectorAll('[data-quick-approve]').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
       const id = btn.dataset.quickApprove;
@@ -379,13 +452,13 @@ function bindTxRowClicks() {
     });
   });
 
-  document.querySelectorAll('[data-tx-id]').forEach((row) => {
+  root.querySelectorAll('[data-tx-id]').forEach((row) => {
     row.addEventListener('click', () => {
       const id = row.dataset.txId;
       if (state.batchMode) {
         if (state.selectedTxIds.has(id)) state.selectedTxIds.delete(id);
         else state.selectedTxIds.add(id);
-        renderLedger(document.getElementById('view-root'));
+        renderLedgerListOnly(root);
         return;
       }
       const tx = state.transactions.find((t) => t.id === id);
@@ -425,7 +498,7 @@ function openBatchApproveModal(ids) {
     }
     <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);margin-bottom:18px;cursor:pointer;">
       <input id="batch-approve-learn" type="checkbox" />
-      同時記住這些商戶的分類規則（僅套用於支出／轉帳）
+      同時記住這些商戶的分類規則（僅套用於支出／投資／轉帳）
     </label>
     <div style="display:flex;gap:10px;">
       <button id="btn-batch-approve-cancel" class="btn" style="flex:1;" type="button">取消</button>
@@ -473,6 +546,7 @@ function openBatchCategorizeModal(ids) {
       <div class="chip-row">
         <button class="chip active" data-btype="keep" type="button">維持原本類型</button>
         <button class="chip" data-btype="expense" type="button">支出</button>
+        <button class="chip" data-btype="investment" type="button">投資儲蓄</button>
         <button class="chip" data-btype="transfer" type="button">內部轉帳</button>
         <button class="chip" data-btype="income" type="button">收入</button>
         <button class="chip" data-btype="refund" type="button">退款</button>
@@ -511,7 +585,7 @@ function openBatchCategorizeModal(ids) {
       pickedType = btn.dataset.btype;
       document.querySelectorAll('[data-btype]').forEach((b) => b.classList.toggle('active', b === btn));
       const catSec = document.getElementById('batch-cat-section');
-      catSec.style.display = pickedType === 'transfer' || pickedType === 'income' ? 'none' : 'block';
+      catSec.style.display = (pickedType === 'transfer' || pickedType === 'income' || pickedType === 'investment') ? 'none' : 'block';
     });
   });
 
@@ -531,6 +605,7 @@ function openBatchCategorizeModal(ids) {
       if (pickedType !== 'keep') updates.type = pickedType;
       if (pickedType === 'transfer') updates.category = '內部轉帳';
       else if (pickedType === 'income') updates.category = '收入';
+      else if (pickedType === 'investment') updates.category = '投資儲蓄';
       else updates.category = pickedCat;
 
       if (document.getElementById('batch-cat-verify').checked) {

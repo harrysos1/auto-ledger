@@ -3,18 +3,22 @@ import {
   calculateNetShare,
   computeBudgetAlertCrossing,
   computeMonthlyStats,
+  computeRangeStats,
   convertToHkd,
   detectTransferType,
   extractCurrencyAmount,
   findDuplicateTransaction,
+  formatEmailMerchantRaw,
   generateLocalInsights,
   isAmountOnlyText,
   matchMerchantRule,
   mergeTransactions,
   normalizeMerchant,
   parseHsbcOrPaymeText,
+  stripEmailBoilerplate,
   summarizeNetSpend
 } from '../assets/js/parser-core.js';
+import { normalizePaymentMethod } from '../assets/js/config.js';
 import { buildCsvContent } from '../assets/js/exporter.js';
 import {
   formatHktDate,
@@ -539,9 +543,11 @@ test('refunds deduct cleanly across totals, breakdowns, daily series, and budget
   // Refund-only category clamped to 0 and omitted from breakdown
   assertEqual(stats.categoryBreakdown.find((c) => c.category === '旅行'), undefined);
 
-  // Payment breakdown: email had 100 - 150 -> clamped & omitted; apple_pay = 300
-  assertEqual(stats.paymentMethodBreakdown.find((p) => p.source === 'email'), undefined);
-  assertEqual(stats.paymentMethodBreakdown.find((p) => p.source === 'apple_pay').amount, 300);
+  // Channel & payment breakdowns: email/HSBC Email had 100 - 150 -> clamped & omitted; apple_pay / Apple Pay = 300
+  assertEqual(stats.sourceBreakdown.find((p) => p.source === 'email'), undefined);
+  assertEqual(stats.sourceBreakdown.find((p) => p.source === 'apple_pay').amount, 300);
+  assertEqual(stats.paymentMethodBreakdown.find((p) => p.method === 'HSBC Email'), undefined);
+  assertEqual(stats.paymentMethodBreakdown.find((p) => p.method === 'Apple Pay').amount, 300);
 
   // Top merchants: Uniqlo = 300; Hotel omitted
   assertEqual(stats.topMerchants.find((m) => m.merchant === 'Uniqlo').total, 300);
@@ -568,6 +574,162 @@ test('parseWalletNotification Octopus purchase uses purchase amount, not "new ba
     assertEqual(res.merchant, '八達通消費');
     assertEqual(res.status_hint, 'needs_review');
   }
+});
+
+// 36. P1.1: investment type excluded from totalExpense and counted as saved
+test('investment type is excluded from expenses and preserved in netSavings and savingsRate', () => {
+  const txs = [
+    { date: '2026-12-01', type: 'income', category: '薪金收入', merchant: 'Employer', source: 'manual', amount_hkd: 20000, my_share_hkd: 20000 },
+    { date: '2026-12-05', type: 'expense', category: '餐飲', merchant: 'Cafe', source: 'apple_pay', amount_hkd: 2000, my_share_hkd: 2000 },
+    { date: '2026-12-10', type: 'investment', category: '投資儲蓄', merchant: '月供投資 ETF', source: 'recurring', amount_hkd: 5000, my_share_hkd: 5000 }
+  ];
+  const stats = computeMonthlyStats(txs, [], '2026-12');
+  assertEqual(stats.totalIncome, 20000);
+  assertEqual(stats.totalExpense, 2000);
+  assertEqual(stats.totalInvestment, 5000);
+  assertEqual(stats.netSavings, 18000);
+  assertEqual(stats.savingsRate, 90);
+  assertEqual(stats.categoryBreakdown.find((c) => c.category === '投資儲蓄'), undefined);
+  assertEqual(stats.topMerchants.find((m) => m.merchant === '月供投資 ETF'), undefined);
+});
+
+// 37. P1.2: normalizePaymentMethod canonicalizes tools and keeps sourceBreakdown separate
+test('normalizePaymentMethod canonicalizes card/wallet labels cleanly', () => {
+  assertEqual(normalizePaymentMethod('Cash', 'manual'), '現金');
+  assertEqual(normalizePaymentMethod('Apple Wallet 八達通', 'apple_pay'), '八達通');
+  assertEqual(normalizePaymentMethod('octopus', 'wallet_notification'), '八達通');
+  assertEqual(normalizePaymentMethod('payme', 'email'), 'PayMe');
+  assertEqual(normalizePaymentMethod('轉數快', 'email'), 'HSBC FPS');
+  assertEqual(normalizePaymentMethod('hsbc 信用卡', 'apple_pay'), 'HSBC 信用卡');
+  assertEqual(normalizePaymentMethod('', 'apple_pay'), 'Apple Pay');
+
+  const txs = [
+    { date: '2026-12-03', type: 'expense', category: '交通', merchant: 'MTR', source: 'wallet_notification', payment_method: 'Apple Wallet 八達通', amount_hkd: 18, my_share_hkd: 18 },
+    { date: '2026-12-04', type: 'expense', category: '購物', merchant: '7-11', source: 'apple_pay', payment_method: 'Octopus', amount_hkd: 32, my_share_hkd: 32 }
+  ];
+  const stats = computeMonthlyStats(txs, [], '2026-12');
+  assertEqual(stats.paymentMethodBreakdown.length, 1);
+  assertEqual(stats.paymentMethodBreakdown[0].method, '八達通');
+  assertEqual(stats.paymentMethodBreakdown[0].amount, 50);
+  assertEqual(stats.sourceBreakdown.length, 2);
+});
+
+// 38. P1.3: matchMerchantRule determinism (exact > longest trimmed pattern > newest updated_at > earlier index)
+test('matchMerchantRule prioritizes exact, then longest pattern, then newest updated_at, then index', () => {
+  const rules = [
+    { id: 'r1', pattern: 'STARBUCKS', match_type: 'contains', category: '餐飲', updated_at: '2026-12-01T00:00:00Z' },
+    { id: 'r2', pattern: '  STARBUCKS COFFEE  ', match_type: 'contains', category: '其他', updated_at: '2026-01-01T00:00:00Z' },
+    { id: 'r3', pattern: 'STARBUCKS', match_type: 'exact', category: '購物', updated_at: '2025-01-01T00:00:00Z' },
+    { id: 'r4', pattern: 'PRET', match_type: 'contains', category: '餐飲', updated_at: '2026-02-01T00:00:00Z' },
+    { id: 'r5', pattern: 'PRET', match_type: 'contains', category: '家居', updated_at: '2026-05-01T00:00:00Z' },
+    { id: 'r6', pattern: 'KEETA', match_type: 'contains', category: '餐飲', updated_at: '2026-03-01T00:00:00Z' },
+    { id: 'r7', pattern: 'KEETA', match_type: 'contains', category: '娛樂', updated_at: '2026-03-01T00:00:00Z' }
+  ];
+  // Exact beats older/longer contains when merchant matches exact pattern
+  assertEqual(matchMerchantRule('STARBUCKS', 'STARBUCKS HK', rules).id, 'r3');
+  // Longer trimmed contains beats newer shorter contains
+  assertEqual(matchMerchantRule('STARBUCKS COFFEE HK', '', rules).id, 'r2');
+  // Equal length picks newer updated_at
+  assertEqual(matchMerchantRule('PRET A MANGER', '', rules).id, 'r5');
+  // Identical rank, length, and updated_at preserves earlier index
+  assertEqual(matchMerchantRule('KEETA DELIVERY', '', rules).id, 'r6');
+});
+
+// 39. P1.4: Custom alert_threshold_pct in stats and computeBudgetAlertCrossing
+test('custom alert_threshold_pct drives budget warning thresholds', () => {
+  const budgets = [
+    { category: '餐飲', monthly_limit_hkd: 1000, alert_threshold_pct: 60 },
+    { category: '購物', monthly_limit_hkd: 1000, alert_threshold_pct: 90 }
+  ];
+  const txs = [
+    { date: '2026-12-01', type: 'expense', category: '餐飲', merchant: 'Cafe', source: 'manual', amount_hkd: 620, my_share_hkd: 620 },
+    { date: '2026-12-02', type: 'expense', category: '購物', merchant: 'Mall', source: 'manual', amount_hkd: 850, my_share_hkd: 850 }
+  ];
+  const stats = computeMonthlyStats(txs, budgets, '2026-12');
+  assertEqual(stats.categoryBreakdown.find((c) => c.category === '餐飲').alertThreshold, 60);
+  assertEqual(stats.categoryBreakdown.find((c) => c.category === '購物').alertThreshold, 90);
+
+  const diningAlert = computeBudgetAlertCrossing(txs, budgets, '2026-12', '餐飲', {});
+  assertEqual(diningAlert.threshold, 60);
+  assertEqual(diningAlert.pct, 62);
+  assertEqual(computeBudgetAlertCrossing(txs, budgets, '2026-12', '購物', {}), null);
+});
+
+// 40. P1.5: Email boilerplate stripping and compact merchant_raw formatting
+test('stripEmailBoilerplate removes bank banners/footers and formatEmailMerchantRaw keeps concise summary', () => {
+  const rawEmail = [
+    'The Hongkong and Shanghai Banking Corporation Limited',
+    'Dear Valued Customer,',
+    'HSBC Credit Card Transaction Notification',
+    'You spent HKD 68.00 at PACIFIC COFFEE.',
+    'Card ending 1234',
+    'Please do not reply to this email.',
+    '* Card-not-present transactions refer to online purchases.'
+  ].join('\n');
+  const clean = stripEmailBoilerplate(rawEmail);
+  assertTrue(!clean.includes('Dear Valued Customer'));
+  assertTrue(!clean.includes('Please do not reply'));
+  assertTrue(!clean.includes('Card-not-present'));
+  assertTrue(clean.includes('PACIFIC COFFEE'));
+
+  const compact = formatEmailMerchantRaw('PACIFIC COFFEE', 'HSBC Credit Card Transaction Notification', clean);
+  assertTrue(compact.includes('PACIFIC COFFEE'));
+  assertTrue(compact.includes('Card ending 1234'));
+  assertTrue(compact.length <= 160);
+  assertTrue(!compact.includes('HSBC Credit Card Transaction Notification'));
+
+  const prefixed = formatEmailMerchantRaw('PACIFIC COFFEE', 'Alert', 'Approved card payment HKD 68.00 · Card ending 1234');
+  assertTrue(prefixed.startsWith('PACIFIC COFFEE | Approved card payment'));
+});
+
+// 41. P1.6: computeRangeStats aggregates multi-month slices
+test('computeRangeStats aggregates multi-month expenses, investments, and breakdowns', () => {
+  const txs = [
+    { date: '2026-11-15', type: 'expense', category: '餐飲', merchant: 'Sushi', source: 'apple_pay', payment_method: 'HSBC 信用卡', amount_hkd: 400, my_share_hkd: 400 },
+    { date: '2026-12-03', type: 'expense', category: '購物', merchant: 'MUJI', source: 'manual', payment_method: 'cash', amount_hkd: 250, my_share_hkd: 250 },
+    { date: '2026-12-10', type: 'investment', category: '投資儲蓄', merchant: 'ETF', source: 'recurring', payment_method: '銀行自動轉帳', amount_hkd: 3000, my_share_hkd: 3000 }
+  ];
+  const stats = computeRangeStats(txs, [], '近兩個月');
+  assertEqual(stats.rangeLabel, '近兩個月');
+  assertEqual(stats.totalExpense, 650);
+  assertEqual(stats.totalInvestment, 3000);
+  assertEqual(stats.count, 3);
+  assertEqual(stats.dailySeries.length, 0);
+  assertEqual(stats.paymentMethodBreakdown.find((p) => p.method === '現金').amount, 250);
+});
+
+// 42. P1.8: Recurring ±3-day / ≤HK$1 dedup merge and negative guards
+test('findDuplicateTransaction merges recurring + bank/wallet pair within ±3 days and HK$1', () => {
+  const recurringExisting = {
+    id: 'tx_rec',
+    date: '2026-12-01',
+    timestamp: '2026-12-01T08:00:00+08:00',
+    type: 'expense',
+    category: '訂閱服務',
+    merchant: 'Netflix',
+    source: 'recurring',
+    amount_hkd: 93
+  };
+  const emailWithinWindow = {
+    date: '2026-12-03',
+    timestamp: '2026-12-03T10:15:00+08:00',
+    type: 'expense',
+    merchant: 'NETFLIX.COM',
+    source: 'email',
+    amount_hkd: 93.8
+  };
+  assertEqual(findDuplicateTransaction(emailWithinWindow, [recurringExisting]).id, 'tx_rec');
+
+  // >3 days apart should NOT dedup
+  assertEqual(findDuplicateTransaction({ ...emailWithinWindow, date: '2026-12-05', timestamp: '2026-12-05T10:15:00+08:00' }, [recurringExisting]), null);
+  // >HK$1 diff should NOT dedup
+  assertEqual(findDuplicateTransaction({ ...emailWithinWindow, amount_hkd: 95 }, [recurringExisting]), null);
+  // Different type should NOT dedup
+  assertEqual(findDuplicateTransaction({ ...emailWithinWindow, type: 'refund' }, [recurringExisting]), null);
+  // Cross-month within ±3 days should NOT dedup
+  assertEqual(findDuplicateTransaction({ ...emailWithinWindow, date: '2026-11-30', timestamp: '2026-11-30T10:15:00+08:00' }, [recurringExisting]), null);
+  // Generic merchant should NOT dedup against recurring
+  assertEqual(findDuplicateTransaction({ ...emailWithinWindow, merchant: '八達通消費' }, [recurringExisting]), null);
 });
 
 export function runAllTests() {

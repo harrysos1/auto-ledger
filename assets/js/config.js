@@ -81,6 +81,13 @@ export const SPECIAL_CATEGORIES = {
     bg: 'rgba(16, 185, 129, 0.16)',
     icon: '<path d="M12 2v20"/><path d="m17 5-5-3-5 3"/><path d="M17 17H7a2 2 0 0 1-2-2v-3"/>'
   },
+  投資儲蓄: {
+    id: '投資儲蓄',
+    label: '投資儲蓄',
+    color: '#0EA5E9',
+    bg: 'rgba(14, 165, 233, 0.16)',
+    icon: '<polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/>'
+  },
   內部轉帳: {
     id: '內部轉帳',
     label: '內部轉帳',
@@ -111,6 +118,42 @@ export const PAYMENT_SOURCES = {
 
 export function getSourceMeta(source) {
   return PAYMENT_SOURCES[source] || { id: source || 'manual', label: source || '其他', color: '#94A3B8' };
+}
+
+export function normalizePaymentMethod(paymentMethod, source = 'manual') {
+  const raw = String(paymentMethod || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return getSourceMeta(source).label;
+  if (/^cash$/i.test(raw)) return '現金';
+  if (/^(?:octopus|apple\s*wallet\s*八達通)$/i.test(raw)) return '八達通';
+  if (/^payme$/i.test(raw)) return 'PayMe';
+  if (/^(?:fps|轉數快(?:\s*fps)?|hsbc\s*fps)$/i.test(raw)) return 'HSBC FPS';
+  if (/^hsbc\s*信用卡$/i.test(raw)) return 'HSBC 信用卡';
+  if (/^dbs\s*信用卡$/i.test(raw)) return 'DBS 信用卡';
+  return raw;
+}
+
+const PAYMENT_METHOD_COLORS = {
+  'HSBC 信用卡': '#EF4444',
+  'Apple Pay (HSBC Red)': '#F43F5E',
+  'Apple Pay (HSBC Visa)': '#EC4899',
+  'Apple Pay': '#E2E8F0',
+  八達通: '#F97316',
+  PayMe: '#E11D48',
+  'HSBC FPS': '#38BDF8',
+  創興銀行FPS: '#06B6D4',
+  '創興銀行 FPS': '#06B6D4',
+  現金: '#10B981',
+  'AEON Visa Credit Card': '#A855F7',
+  'DBS 信用卡': '#F59E0B',
+  手動補記: '#64748B'
+};
+
+const METHOD_FALLBACK_PALETTE = ['#818CF8', '#14B8A6', '#F59E0B', '#EC4899', '#38BDF8', '#A855F7', '#10B981'];
+
+export function getPaymentMethodColor(methodLabel, index = 0) {
+  const key = String(methodLabel || '').trim();
+  if (PAYMENT_METHOD_COLORS[key]) return PAYMENT_METHOD_COLORS[key];
+  return METHOD_FALLBACK_PALETTE[Math.abs(index) % METHOD_FALLBACK_PALETTE.length];
 }
 
 export const QUICK_CURRENCIES = ['HKD', 'JPY', 'USD', 'EUR'];

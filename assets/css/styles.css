@@ -845,6 +845,7 @@ button, input, select, textarea {
 }
 .tag.aa { background: var(--accent-indigo-soft); color: #A5B4FC; }
 .tag.fx { background: rgba(6, 182, 212, 0.15); color: #67E8F9; }
+.tag.investment { background: rgba(14, 165, 233, 0.16); color: #7DD3FC; }
 .tag.transfer { background: rgba(100, 116, 139, 0.2); color: #94A3B8; }
 
 .tx-right {
@@ -858,6 +859,7 @@ button, input, select, textarea {
 }
 
 .tx-amount.income { color: #34D399; }
+.tx-amount.investment { color: #38BDF8; }
 .tx-amount.transfer { color: var(--text-muted); }
 .tx-amount.pending-amount {
   color: #FBBF24;
@@ -1670,3 +1672,103 @@ body.batch-mode-active .fab-add {
     padding-bottom: 22px;
   }
 }
+
+/* M2 Mini Segmented Tabs, Budget Thresholds & Dock Badge */
+.mini-seg-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-subtle);
+}
+
+.mini-seg-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.16s ease;
+}
+
+.mini-seg-tab:hover {
+  color: var(--text-primary);
+}
+
+.mini-seg-tab.active {
+  background: var(--accent-emerald-soft);
+  color: #34D399;
+  box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.28);
+}
+
+.budget-edit-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.budget-thresh-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.budget-thresh-wrap:focus-within {
+  border-color: rgba(16, 185, 129, 0.48);
+  color: var(--text-secondary);
+}
+
+.budget-thresh-input {
+  width: 42px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: right;
+  outline: none;
+  padding: 0;
+}
+
+.dock-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dock-badge {
+  position: absolute;
+  top: -5px;
+  right: -9px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-amber);
+  color: #0B111E;
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 16px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--bg-surface-solid);
+}
+

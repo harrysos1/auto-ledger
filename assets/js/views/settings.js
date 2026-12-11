@@ -1,5 +1,5 @@
 import { CATEGORIES } from '../config.js';
-import { computeMonthlyStats } from '../parser-core.js';
+import { computeRangeStats } from '../parser-core.js';
 import {
   LedgerApi,
   getDefaultNotificationSettings,
@@ -9,8 +9,8 @@ import {
   saveStoredConfig
 } from '../api.js';
 import { exportCsv, exportExcel, exportJson } from '../exporter.js';
-import { escapeHtml, loadInitialData, showToast, state, updateTopbarChrome } from '../state.js';
-import { openConfirmModal } from '../components/modals.js';
+import { ensureHistoryLoaded, escapeHtml, loadInitialData, showToast, state, updateTopbarChrome } from '../state.js';
+import { openConfirmModal, openRuleModal } from '../components/modals.js';
 
 function getExportFilteredRows() {
   const { start, end, category, includeTransfers } = state.exportRange;
@@ -52,6 +52,7 @@ export function renderSettings(root) {
             <select id="exp-cat" class="input">
               <option value="all">全部分類</option>
               ${CATEGORIES.map((c) => `<option value="${c.id}" ${state.exportRange.category === c.id ? 'selected' : ''}>${c.label}</option>`).join('')}
+              <option value="投資儲蓄" ${state.exportRange.category === '投資儲蓄' ? 'selected' : ''}>投資儲蓄</option>
             </select>
           </div>
           <div class="form-field" style="justify-content:flex-end;">
@@ -82,7 +83,7 @@ export function renderSettings(root) {
           </div>
           <div class="form-field">
             <label class="field-label" for="cfg-api-token">API Token（與後端 Properties 一致）</label>
-            <input id="cfg-api-token" class="input" type="password" placeholder="輸入自訂存取 Token" value="${escapeHtml(cfg.apiToken)}" />
+            <input id="cfg-api-token" class="input" type="password" placeholder="輸入完整存取 API_TOKEN" value="${escapeHtml(cfg.apiToken)}" />
           </div>
           <div class="form-field">
             <label class="field-label" for="cfg-pin">App 解鎖 PIN 碼（選填，留空不鎖定）</label>
@@ -139,7 +140,7 @@ export function renderSettings(root) {
             </label>
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);cursor:pointer;">
               <input id="tg-budget-alert" type="checkbox" ${notif.budgetAlertEnabled ? 'checked' : ''} />
-              啟用分類預算達 80% / 100% 時發送超支提醒（每月每級只提一次）
+              啟用分類預算達自訂預警線（預設 80%）/ 100% 時發送超支提醒（每月每級只提一次）
             </label>
           </div>
         </div>
@@ -178,17 +179,27 @@ export function renderSettings(root) {
       <!-- Budgets Editor -->
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">各分類月度預算上限 (HKD)</h3>
+          <div>
+            <h3 class="card-title">各分類月度預算上限與預警線</h3>
+            <span class="card-subtitle">金額上限 (HKD) · 自訂警告門檻 (%)</span>
+          </div>
           <button id="btn-save-budgets" class="btn btn-sm btn-primary" type="button">儲存預算</button>
         </div>
         <div class="form-grid">
           ${CATEGORIES.map((cat) => {
             const b = state.budgets.find((x) => x.category === cat.id);
             const val = b ? b.monthly_limit_hkd : 0;
+            const thresh = Math.min(100, Math.max(10, Number(b && b.alert_threshold_pct) || 80));
             return `
               <div class="form-field">
                 <label class="field-label">${cat.label}</label>
-                <input class="input num budget-input" data-budget-cat="${cat.id}" type="number" min="0" step="100" value="${val}" />
+                <div class="budget-edit-pair">
+                  <input class="input num budget-input" data-budget-cat="${cat.id}" type="number" min="0" step="100" value="${val}" aria-label="${cat.label} 月度上限" />
+                  <div class="budget-thresh-wrap" title="預警線百分比 (10-100%)">
+                    <input class="input num budget-thresh-input" data-budget-thresh="${cat.id}" type="number" min="10" max="100" step="5" value="${thresh}" aria-label="${cat.label} 預警線百分比" />
+                    <span>%</span>
+                  </div>
+                </div>
               </div>
             `;
           }).join('')}
@@ -198,23 +209,36 @@ export function renderSettings(root) {
       <!-- Learned Merchant Rules -->
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">商戶自動分類規則庫 (${state.rules.length})</h3>
-          <span class="card-subtitle">優先於 AI 秒速分類</span>
+          <div>
+            <h3 class="card-title">商戶自動分類規則庫 (${state.rules.length})</h3>
+            <span class="card-subtitle">優先權：完全相符 &gt; 較長關鍵字 &gt; 最新更新</span>
+          </div>
+          <button id="btn-add-rule" class="btn btn-sm btn-primary" type="button">+ 新增規則</button>
         </div>
         <div style="max-height:360px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;">
-          ${state.rules
-            .map(
-              (r) => `
-            <div class="recurring-row">
-              <div>
-                <div style="font-weight:600;font-size:13px;">${escapeHtml(r.pattern)} <span class="tag">${escapeHtml(r.category)}</span></div>
-                <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">比對: ${r.match_type || 'contains'} · 命中 ${r.hit_count || 0} 次</div>
-              </div>
-              <button class="btn btn-sm btn-danger" data-del-rule="${escapeHtml(r.id || r.pattern)}" type="button">刪除</button>
-            </div>
-          `
-            )
-            .join('')}
+          ${
+            state.rules.length
+              ? state.rules
+                  .map(
+                    (r) => `
+                  <div class="recurring-row">
+                    <div style="min-width:0;">
+                      <div style="font-weight:600;font-size:13px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span>${escapeHtml(r.pattern)}</span>
+                        <span class="tag ${r.type === 'investment' ? 'investment' : ''}">${escapeHtml(r.category)}</span>
+                      </div>
+                      <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">比對: ${escapeHtml(r.match_type || 'contains')} · 命中 ${r.hit_count || 0} 次</div>
+                    </div>
+                    <div style="display:flex;gap:6px;flex-shrink:0;">
+                      <button class="btn btn-sm" data-edit-rule="${escapeHtml(r.id || r.pattern)}" type="button">編輯</button>
+                      <button class="btn btn-sm btn-danger" data-del-rule="${escapeHtml(r.id || r.pattern)}" type="button">刪除</button>
+                    </div>
+                  </div>
+                `
+                  )
+                  .join('')
+              : '<div class="empty-state" style="padding:20px 0;">暫未有商戶規則，點擊右上角「+ 新增規則」或喺核對帳目時勾選記住分類。</div>'
+          }
         </div>
       </div>
     </div>
@@ -223,34 +247,59 @@ export function renderSettings(root) {
   // Export range listeners
   const syncExportCount = () => {
     const count = getExportFilteredRows().length;
-    document.getElementById('export-count-badge').textContent = `共 ${count} 筆符合`;
+    const badge = document.getElementById('export-count-badge');
+    if (badge) badge.textContent = `共 ${count} 筆符合`;
   };
+  const prepareExportRows = async () => {
+    await ensureHistoryLoaded(state.exportRange.start || 'all');
+    syncExportCount();
+    return getExportFilteredRows();
+  };
+
   document.getElementById('exp-start').addEventListener('change', (e) => { state.exportRange.start = e.target.value; syncExportCount(); });
   document.getElementById('exp-end').addEventListener('change', (e) => { state.exportRange.end = e.target.value; syncExportCount(); });
   document.getElementById('exp-cat').addEventListener('change', (e) => { state.exportRange.category = e.target.value; syncExportCount(); });
   document.getElementById('exp-transfers').addEventListener('change', (e) => { state.exportRange.includeTransfers = e.target.checked; syncExportCount(); });
 
-  document.getElementById('btn-export-csv').addEventListener('click', () => {
-    const rows = getExportFilteredRows();
-    exportCsv(rows, `auto-ledger-${state.exportRange.start || 'all'}.csv`);
-    showToast(`已匯出 ${rows.length} 筆 CSV 帳目`);
-  });
-
-  document.getElementById('btn-export-xlsx').addEventListener('click', () => {
+  document.getElementById('btn-export-csv').addEventListener('click', async () => {
     try {
-      const rows = getExportFilteredRows();
-      const stats = computeMonthlyStats(rows, state.budgets, state.yearMonth);
-      exportExcel(rows, stats, `auto-ledger-${state.yearMonth}.xlsx`);
-      showToast(`已匯出 Excel 多分頁報表 (${rows.length} 筆)`);
+      const rows = await prepareExportRows();
+      exportCsv(rows, `auto-ledger-${state.exportRange.start || 'all'}.csv`);
+      showToast(`已匯出 ${rows.length} 筆 CSV 帳目`);
     } catch (err) {
-      showToast(err.message, 'error');
+      showToast(err.message || 'CSV 匯出失敗', 'error');
     }
   });
 
-  document.getElementById('btn-export-json').addEventListener('click', () => {
-    const rows = getExportFilteredRows();
-    exportJson({ exportedAt: new Date().toISOString(), transactions: rows, rules: state.rules, budgets: state.budgets }, `auto-ledger-backup.json`);
-    showToast('已匯出 JSON 完整備份');
+  document.getElementById('btn-export-xlsx').addEventListener('click', async () => {
+    const xlsxBtn = document.getElementById('btn-export-xlsx');
+    const origLabel = xlsxBtn.textContent;
+    xlsxBtn.disabled = true;
+    xlsxBtn.textContent = '載入中...';
+    try {
+      const rows = await prepareExportRows();
+      const rangeLabel = (state.exportRange.start || state.exportRange.end)
+        ? `${state.exportRange.start || '起點'} 至 ${state.exportRange.end || '最新'}`
+        : '全部篩選區間';
+      const stats = computeRangeStats(rows, state.budgets, rangeLabel);
+      await exportExcel(rows, stats, `auto-ledger-${state.exportRange.start || state.yearMonth}.xlsx`);
+      showToast(`已匯出 Excel 多分頁報表 (${rows.length} 筆)`);
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      xlsxBtn.disabled = false;
+      xlsxBtn.textContent = origLabel;
+    }
+  });
+
+  document.getElementById('btn-export-json').addEventListener('click', async () => {
+    try {
+      const rows = await prepareExportRows();
+      exportJson({ exportedAt: new Date().toISOString(), transactions: rows, rules: state.rules, budgets: state.budgets }, `auto-ledger-backup.json`);
+      showToast('已匯出 JSON 完整備份');
+    } catch (err) {
+      showToast(err.message || 'JSON 備份失敗', 'error');
+    }
   });
 
   // Connection & PIN
@@ -397,19 +446,35 @@ export function renderSettings(root) {
     });
   }
 
-  // Save budgets
+  // Save budgets (with custom alert_threshold_pct)
   document.getElementById('btn-save-budgets').addEventListener('click', async () => {
     const inputs = document.querySelectorAll('.budget-input');
-    const nextBudgets = Array.from(inputs).map((inp) => ({
-      category: inp.dataset.budgetCat,
-      monthly_limit_hkd: Math.max(0, Number(inp.value) || 0),
-      alert_threshold_pct: 80
-    }));
+    const nextBudgets = Array.from(inputs).map((inp) => {
+      const cat = inp.dataset.budgetCat;
+      const threshEl = document.querySelector(`.budget-thresh-input[data-budget-thresh="${cat}"]`);
+      const alert_threshold_pct = Math.min(100, Math.max(10, Number(threshEl ? threshEl.value : 80) || 80));
+      return {
+        category: cat,
+        monthly_limit_hkd: Math.max(0, Number(inp.value) || 0),
+        alert_threshold_pct
+      };
+    });
     state.budgets = await LedgerApi.saveBudgets(nextBudgets);
-    showToast('已儲存月度預算設定');
+    renderSettings(root);
+    showToast('已儲存月度預算與預警線設定');
   });
 
-  // Delete rule
+  // Add / Edit / Delete merchant rules
+  document.getElementById('btn-add-rule').addEventListener('click', () => openRuleModal(null));
+
+  document.querySelectorAll('[data-edit-rule]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.editRule;
+      const rule = state.rules.find((r) => (r.id || r.pattern) === key);
+      if (rule) openRuleModal(rule);
+    });
+  });
+
   document.querySelectorAll('[data-del-rule]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const key = btn.dataset.delRule;

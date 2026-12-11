@@ -1,4 +1,4 @@
-import { getCategoryMeta, getSourceMeta, formatHKD } from './config.js';
+import { getCategoryMeta, getPaymentMethodColor, getSourceMeta, formatHKD } from './config.js';
 
 const chartRegistry = new Map();
 
@@ -216,22 +216,28 @@ export function renderSixMonthChart(canvas, monthlySeries = []) {
   chartRegistry.set(canvas.id, chart);
 }
 
-export function renderPaymentMethodChart(canvas, paymentBreakdown = []) {
+export function renderPaymentMethodChart(canvas, paymentBreakdown = [], mode = 'method') {
   const Chart = getChartLib();
   if (!Chart || !canvas) return;
   destroyExisting(canvas);
 
-  const items = paymentBreakdown.length ? paymentBreakdown : [{ source: 'manual', amount: 0, pct: 0 }];
+  const items = paymentBreakdown.length
+    ? paymentBreakdown
+    : [{ method: '暫無支出', label: '暫無支出', source: 'manual', amount: 0, pct: 0 }];
+
+  const isSource = mode === 'source';
+  const labels = items.map((p) => (isSource ? (p.label || getSourceMeta(p.source).label) : (p.method || p.label || getSourceMeta(p.source).label)));
+  const colors = items.map((p, idx) => (isSource ? getSourceMeta(p.source).color : getPaymentMethodColor(labels[idx], idx)));
 
   const chart = new Chart(canvas, {
     type: 'bar',
     data: {
-      labels: items.map((p) => getSourceMeta(p.source).label),
+      labels,
       datasets: [
         {
           label: '消費金額 (HKD)',
           data: items.map((p) => p.amount),
-          backgroundColor: items.map((p) => getSourceMeta(p.source).color),
+          backgroundColor: colors,
           borderRadius: 8,
           barThickness: 18
         }

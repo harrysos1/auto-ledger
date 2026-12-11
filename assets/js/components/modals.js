@@ -180,8 +180,9 @@ export function openEditModal(tx) {
         : ''
     }
 
-    <div class="seg-tabs" style="grid-template-columns: repeat(4, 1fr); margin-bottom:14px;">
+    <div class="seg-tabs" style="grid-template-columns: repeat(5, 1fr); margin-bottom:14px;">
       <button class="seg-tab ${selectedType === 'expense' ? 'active' : ''}" data-edit-type="expense" type="button">支出</button>
+      <button class="seg-tab ${selectedType === 'investment' ? 'active' : ''}" data-edit-type="investment" type="button">投資</button>
       <button class="seg-tab ${selectedType === 'transfer' ? 'active' : ''}" data-edit-type="transfer" type="button">轉帳</button>
       <button class="seg-tab ${selectedType === 'income' ? 'active' : ''}" data-edit-type="income" type="button">收入</button>
       <button class="seg-tab ${selectedType === 'refund' ? 'active' : ''}" data-edit-type="refund" type="button">退款</button>
@@ -213,11 +214,13 @@ export function openEditModal(tx) {
     <div id="edit-fx-hint" class="fx-hint-box" style="${selectedCurrency === 'HKD' ? 'display:none;' : ''}"></div>
 
     <div style="margin-bottom:14px;">
-      <div class="field-label" style="margin-bottom:8px;">快速選擇分類</div>
-      <div class="chip-row" id="edit-cat-chips">
-        ${CATEGORIES.map((c) => `<button class="chip ${selectedCat === c.id ? 'active' : ''}" data-pick-cat="${c.id}" type="button">${c.label}</button>`).join('')}
+      <div id="edit-cat-chips-wrap" style="${selectedType === 'transfer' || selectedType === 'income' || selectedType === 'investment' ? 'display:none;' : ''}">
+        <div class="field-label" style="margin-bottom:8px;">快速選擇分類</div>
+        <div class="chip-row" id="edit-cat-chips">
+          ${CATEGORIES.map((c) => `<button class="chip ${selectedCat === c.id ? 'active' : ''}" data-pick-cat="${c.id}" type="button">${c.label}</button>`).join('')}
+        </div>
       </div>
-      <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-secondary);margin-top:10px;cursor:pointer;">
+      <label id="edit-learn-wrap" style="display:${selectedType === 'income' ? 'none' : 'flex'};align-items:center;gap:8px;font-size:12.5px;color:var(--text-secondary);margin-top:10px;cursor:pointer;">
         <input id="edit-learn-rule" type="checkbox" ${defaultLearnRule ? 'checked' : ''} />
         記住此商戶分類規則（下次自動套用）
       </label>
@@ -327,7 +330,16 @@ export function openEditModal(tx) {
       selectedType = btn.dataset.editType;
       document.querySelectorAll('[data-edit-type]').forEach((b) => b.classList.toggle('active', b === btn));
       if (selectedType === 'transfer') selectedCat = '內部轉帳';
-      if (selectedType === 'income') selectedCat = '收入';
+      else if (selectedType === 'income') selectedCat = '收入';
+      else if (selectedType === 'investment') selectedCat = '投資儲蓄';
+      else if (selectedCat === '內部轉帳' || selectedCat === '收入' || selectedCat === '投資儲蓄') selectedCat = '其他';
+
+      const catWrap = document.getElementById('edit-cat-chips-wrap');
+      if (catWrap) {
+        catWrap.style.display = (selectedType === 'transfer' || selectedType === 'income' || selectedType === 'investment') ? 'none' : 'block';
+      }
+      const learnWrap = document.getElementById('edit-learn-wrap');
+      if (learnWrap) learnWrap.style.display = selectedType === 'income' ? 'none' : 'flex';
     });
   });
 
@@ -372,10 +384,10 @@ export function openEditModal(tx) {
         amount_orig: nextOrig,
         amount_hkd: nextHkd,
         recovered_hkd: Number(document.getElementById('edit-recovered').value) || 0,
-        category: selectedType === 'transfer' ? '內部轉帳' : selectedType === 'income' ? '收入' : selectedCat,
+        category: selectedType === 'transfer' ? '內部轉帳' : selectedType === 'income' ? '收入' : selectedType === 'investment' ? '投資儲蓄' : selectedCat,
         note: cleanedNote
       };
-      const learnRule = document.getElementById('edit-learn-rule').checked;
+      const learnRule = selectedType !== 'income' && document.getElementById('edit-learn-rule').checked;
       const res = await LedgerApi.updateTransaction(tx.id, updates, learnRule, state.fxRates);
       const idx = state.transactions.findIndex((item) => item.id === tx.id);
       if (idx !== -1 && res.transaction) state.transactions[idx] = res.transaction;
@@ -425,8 +437,9 @@ export function openQuickAddModal() {
       <button id="modal-close" class="icon-btn" type="button">✕</button>
     </div>
 
-    <div class="seg-tabs" style="margin-bottom:14px;">
+    <div class="seg-tabs" style="grid-template-columns: repeat(4, 1fr); margin-bottom:14px;">
       <button class="seg-tab active" data-add-type="expense" type="button">支出</button>
+      <button class="seg-tab" data-add-type="investment" type="button">投資儲蓄</button>
       <button class="seg-tab" data-add-type="income" type="button">收入 / 出糧</button>
       <button class="seg-tab" data-add-type="transfer" type="button">內部轉帳</button>
     </div>
@@ -442,7 +455,7 @@ export function openQuickAddModal() {
       </div>
       <div class="form-field">
         <label class="field-label" for="add-merchant">商戶 / 項目</label>
-        <input id="add-merchant" class="input" placeholder="例如：現金茶餐廳、日本藥妝" />
+        <input id="add-merchant" class="input" placeholder="例如：現金茶餐廳、月供 ETF" />
       </div>
       <div class="form-field">
         <label class="field-label" for="add-method">付款方式</label>
@@ -533,13 +546,21 @@ export function openQuickAddModal() {
     }
     const dateVal = document.getElementById('add-date').value || today;
     const nowTime = formatHktTimeWithSeconds(new Date());
+    const fallbackMerchant =
+      txType === 'income'
+        ? '收入入帳'
+        : txType === 'investment'
+          ? '投資撥備'
+          : txType === 'transfer'
+            ? '內部轉帳'
+            : '手動記帳';
     try {
       const created = await LedgerApi.addTransaction({
         type: txType,
         amount_orig: amountOrig,
         currency: selectedCurrency,
-        merchant: document.getElementById('add-merchant').value.trim() || (txType === 'income' ? '收入入帳' : '手動記帳'),
-        category: txType === 'income' ? '收入' : txType === 'transfer' ? '內部轉帳' : selectedCat,
+        merchant: document.getElementById('add-merchant').value.trim() || fallbackMerchant,
+        category: txType === 'income' ? '收入' : txType === 'transfer' ? '內部轉帳' : txType === 'investment' ? '投資儲蓄' : selectedCat,
         payment_method: document.getElementById('add-method').value,
         recovered_hkd: Number(document.getElementById('add-recovered').value) || 0,
         date: dateVal,
@@ -561,21 +582,30 @@ export function openQuickAddModal() {
 
 export function openRecurringModal(existingRec = null) {
   const isEdit = Boolean(existingRec);
+  let recType = (existingRec && existingRec.type === 'investment') ? 'investment' : 'expense';
   let selectedCurrency = String((existingRec && existingRec.currency) || 'HKD').toUpperCase();
   const initialActive = existingRec
     ? (existingRec.active !== false && String(existingRec.active).toLowerCase() !== 'false')
     : true;
-  const initialCat = (existingRec && existingRec.category) || '訂閱服務';
+  const initialCat = (existingRec && existingRec.category && existingRec.category !== '投資儲蓄')
+    ? existingRec.category
+    : '訂閱服務';
 
   openModal(`
     <div class="modal-header">
-      <h3 class="modal-title">${isEdit ? '編輯每月固定支出' : '新增每月固定支出'}</h3>
+      <h3 class="modal-title">${isEdit ? '編輯每月固定排程' : '新增每月固定排程'}</h3>
       <button id="modal-close" class="icon-btn" type="button">✕</button>
     </div>
+
+    <div class="seg-tabs" style="grid-template-columns: repeat(2, 1fr); margin-bottom:14px;">
+      <button class="seg-tab ${recType === 'expense' ? 'active' : ''}" data-rec-type="expense" type="button">固定支出</button>
+      <button class="seg-tab ${recType === 'investment' ? 'active' : ''}" data-rec-type="investment" type="button">投資儲蓄</button>
+    </div>
+
     <div class="form-grid" style="margin-bottom:12px;">
       <div class="form-field full">
         <label class="field-label" for="rec-name">項目名稱</label>
-        <input id="rec-name" class="input" placeholder="例如：Spotify、ChatGPT Plus、電話費" value="${escapeHtml(existingRec ? existingRec.name : '')}" />
+        <input id="rec-name" class="input" placeholder="例如：Spotify、住宅月租、月供 ETF" value="${escapeHtml(existingRec ? existingRec.name : '')}" />
       </div>
       <div class="form-field full">
         <label class="field-label">扣款幣別</label>
@@ -589,7 +619,7 @@ export function openRecurringModal(existingRec = null) {
         <label class="field-label" id="rec-amt-label" for="rec-amt">金額 (${escapeHtml(selectedCurrency)})</label>
         <input id="rec-amt" class="input num" type="number" step="0.01" placeholder="88" value="${existingRec ? existingRec.amount : ''}" />
       </div>
-      <div class="form-field">
+      <div class="form-field" id="rec-cat-wrap" style="${recType === 'investment' ? 'display:none;' : ''}">
         <label class="field-label" for="rec-cat">分類</label>
         <select id="rec-cat" class="input">
           ${CATEGORIES.map((c) => `<option value="${c.id}" ${c.id === initialCat ? 'selected' : ''}>${c.label}</option>`).join('')}
@@ -618,6 +648,14 @@ export function openRecurringModal(existingRec = null) {
   `);
 
   document.getElementById('modal-close').addEventListener('click', closeModal);
+
+  document.querySelectorAll('[data-rec-type]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      recType = btn.dataset.recType === 'investment' ? 'investment' : 'expense';
+      document.querySelectorAll('[data-rec-type]').forEach((b) => b.classList.toggle('active', b === btn));
+      document.getElementById('rec-cat-wrap').style.display = recType === 'investment' ? 'none' : 'flex';
+    });
+  });
 
   const updateRecFxHint = () => {
     const amt = Number(document.getElementById('rec-amt').value) || 0;
@@ -660,8 +698,8 @@ export function openRecurringModal(existingRec = null) {
       day_of_month: Math.min(31, Math.max(1, Number(document.getElementById('rec-day').value) || 1)),
       amount,
       currency: selectedCurrency,
-      category: document.getElementById('rec-cat').value,
-      type: (existingRec && existingRec.type) || 'expense',
+      category: recType === 'investment' ? '投資儲蓄' : document.getElementById('rec-cat').value,
+      type: recType,
       payment_method: document.getElementById('rec-method').value.trim() || 'HSBC 信用卡',
       active: document.getElementById('rec-active').checked,
       last_run_ym: (existingRec && existingRec.last_run_ym) || ''
@@ -675,9 +713,116 @@ export function openRecurringModal(existingRec = null) {
       state.recurring = await LedgerApi.saveRecurring(next);
       closeModal();
       renderCurrentView();
-      showToast(isEdit ? '已更新固定支出項目' : '已新增固定支出項目');
+      showToast(isEdit ? '已更新固定排程項目' : '已新增固定排程項目');
     } catch (err) {
       showToast(err.message || '儲存失敗', 'error');
+    }
+  });
+}
+
+export function openRuleModal(existingRule = null) {
+  const isEdit = Boolean(existingRule);
+  let ruleType = (existingRule && existingRule.type) || 'expense';
+  const initialMatchType = (existingRule && existingRule.match_type) || 'contains';
+  const initialCat = (existingRule && existingRule.category && !['收入', '內部轉帳', '投資儲蓄'].includes(existingRule.category))
+    ? existingRule.category
+    : '餐飲';
+
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">${isEdit ? '編輯商戶自動分類規則' : '新增商戶自動分類規則'}</h3>
+      <button id="modal-close" class="icon-btn" type="button">✕</button>
+    </div>
+
+    <div class="seg-tabs" style="grid-template-columns: repeat(4, 1fr); margin-bottom:14px;">
+      <button class="seg-tab ${ruleType === 'expense' ? 'active' : ''}" data-rule-type="expense" type="button">支出</button>
+      <button class="seg-tab ${ruleType === 'investment' ? 'active' : ''}" data-rule-type="investment" type="button">投資儲蓄</button>
+      <button class="seg-tab ${ruleType === 'transfer' ? 'active' : ''}" data-rule-type="transfer" type="button">內部轉帳</button>
+      <button class="seg-tab ${ruleType === 'income' ? 'active' : ''}" data-rule-type="income" type="button">收入</button>
+    </div>
+
+    <div class="form-grid" style="margin-bottom:14px;">
+      <div class="form-field full">
+        <label class="field-label" for="rule-pattern">比對關鍵字 (Pattern)</label>
+        <input id="rule-pattern" class="input" placeholder="例如：STARBUCKS、CHAN T** M**、^UBER.*EATS" value="${escapeHtml(existingRule ? existingRule.pattern : '')}" autofocus />
+      </div>
+      <div class="form-field">
+        <label class="field-label" for="rule-match-type">比對模式</label>
+        <select id="rule-match-type" class="input">
+          <option value="contains" ${initialMatchType === 'contains' ? 'selected' : ''}>包含關鍵字 (contains)</option>
+          <option value="exact" ${initialMatchType === 'exact' ? 'selected' : ''}>完全相符 (exact · 最高優先)</option>
+          <option value="regex" ${initialMatchType === 'regex' ? 'selected' : ''}>正規表達式 (regex)</option>
+        </select>
+      </div>
+      <div class="form-field" id="rule-cat-wrap" style="${ruleType === 'expense' ? '' : 'display:none;'}">
+        <label class="field-label" for="rule-cat">套用分類</label>
+        <select id="rule-cat" class="input">
+          ${CATEGORIES.map((c) => `<option value="${c.id}" ${c.id === initialCat ? 'selected' : ''}>${c.label}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-field full">
+        <label class="field-label" for="rule-norm-name">顯示商戶名稱（選填，留空沿用關鍵字）</label>
+        <input id="rule-norm-name" class="input" placeholder="例如：Starbucks" value="${escapeHtml(existingRule ? (existingRule.normalized_name || '') : '')}" />
+      </div>
+    </div>
+
+    <div style="display:flex;gap:10px;">
+      <button id="btn-rule-cancel" class="btn" style="flex:1;" type="button">取消</button>
+      <button id="btn-rule-save" class="btn btn-primary" style="flex:1;" type="button">${isEdit ? '儲存修改' : '新增規則'}</button>
+    </div>
+  `);
+
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+  document.getElementById('btn-rule-cancel').addEventListener('click', closeModal);
+
+  document.querySelectorAll('[data-rule-type]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      ruleType = btn.dataset.ruleType;
+      document.querySelectorAll('[data-rule-type]').forEach((b) => b.classList.toggle('active', b === btn));
+      document.getElementById('rule-cat-wrap').style.display = ruleType === 'expense' ? 'flex' : 'none';
+    });
+  });
+
+  document.getElementById('btn-rule-save').addEventListener('click', async () => {
+    const pattern = document.getElementById('rule-pattern').value.trim();
+    if (!pattern) {
+      showToast('請輸入商戶比對關鍵字', 'error');
+      document.getElementById('rule-pattern').focus();
+      return;
+    }
+    const matchType = document.getElementById('rule-match-type').value;
+    if (matchType === 'regex') {
+      try {
+        new RegExp(pattern, 'i');
+      } catch (_) {
+        showToast('正規表達式語法不正確，請檢查括號或符號', 'error');
+        return;
+      }
+    }
+    const normalizedName = document.getElementById('rule-norm-name').value.trim() || pattern;
+    const category = ruleType === 'transfer'
+      ? '內部轉帳'
+      : (ruleType === 'income' ? '收入' : (ruleType === 'investment' ? '投資儲蓄' : document.getElementById('rule-cat').value));
+
+    const saveBtn = document.getElementById('btn-rule-save');
+    saveBtn.disabled = true;
+    saveBtn.textContent = '儲存中...';
+    try {
+      state.rules = await LedgerApi.saveRule({
+        ...(existingRule && existingRule.id ? { id: existingRule.id } : {}),
+        pattern,
+        match_type: matchType,
+        type: ruleType,
+        category,
+        normalized_name: normalizedName
+      });
+      closeModal();
+      renderCurrentView();
+      showToast(isEdit ? '已更新商戶規則' : '已新增商戶規則');
+    } catch (err) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = isEdit ? '儲存修改' : '新增規則';
+      showToast(err.message || '儲存規則失敗', 'error');
     }
   });
 }

@@ -17,9 +17,17 @@ export function renderAnalytics(root) {
   }
 
   const topMax = stats.topMerchants.length ? stats.topMerchants[0].total : 1;
-  const activeRecurringTotal = state.recurring
-    .filter((r) => r.active !== false && String(r.active).toLowerCase() !== 'false')
+  const activeRecurring = state.recurring.filter(
+    (r) => r.active !== false && String(r.active).toLowerCase() !== 'false'
+  );
+  const activeExpenseTotal = activeRecurring
+    .filter((r) => r.type !== 'investment')
     .reduce((acc, r) => acc + convertToHkd(r.amount, r.currency || 'HKD', state.fxRates).amount_hkd, 0);
+  const activeInvestTotal = activeRecurring
+    .filter((r) => r.type === 'investment')
+    .reduce((acc, r) => acc + convertToHkd(r.amount, r.currency || 'HKD', state.fxRates).amount_hkd, 0);
+  const payMode = state.paymentChartMode === 'source' ? 'source' : 'method';
+  const activePayBreakdown = payMode === 'source' ? stats.sourceBreakdown : stats.paymentMethodBreakdown;
 
   root.innerHTML = `
     <div class="grid-2">
@@ -33,8 +41,14 @@ export function renderAnalytics(root) {
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">付款方式佔比</h3>
-          <span class="card-subtitle">${state.yearMonth}</span>
+          <div>
+            <h3 class="card-title">付款方式佔比</h3>
+            <span class="card-subtitle">${state.yearMonth}</span>
+          </div>
+          <div class="mini-seg-tabs" role="tablist" aria-label="切換顯示維度">
+            <button class="mini-seg-tab ${payMode === 'method' ? 'active' : ''}" data-pay-mode="method" type="button">付款工具</button>
+            <button class="mini-seg-tab ${payMode === 'source' ? 'active' : ''}" data-pay-mode="source" type="button">入帳渠道</button>
+          </div>
         </div>
         <div class="chart-box"><canvas id="chart-payment-methods"></canvas></div>
       </div>
@@ -75,7 +89,7 @@ export function renderAnalytics(root) {
         <div class="card-header">
           <div>
             <h3 class="card-title">固定支出與訂閱追蹤</h3>
-            <span class="card-subtitle">每月固定約 ${formatHKD(activeRecurringTotal, { decimals: 0 })} · 每年約 ${formatHKD(activeRecurringTotal * 12, { decimals: 0 })}</span>
+            <span class="card-subtitle">每月固定支出約 ${formatHKD(activeExpenseTotal, { decimals: 0 })} · 每年約 ${formatHKD(activeExpenseTotal * 12, { decimals: 0 })}${activeInvestTotal > 0 ? ` · 月供投資 ${formatHKD(activeInvestTotal, { decimals: 0 })}` : ''}</span>
           </div>
           <button id="btn-add-recurring" class="btn btn-sm btn-primary" type="button">+ 新增訂閱</button>
         </div>
@@ -85,6 +99,7 @@ export function renderAnalytics(root) {
               ? state.recurring
                   .map((r) => {
                     const isPaused = r.active === false || String(r.active).toLowerCase() === 'false';
+                    const isInv = r.type === 'investment';
                     const cur = String(r.currency || 'HKD').toUpperCase();
                     const isFx = cur !== 'HKD';
                     const hkdEst = convertToHkd(r.amount, cur, state.fxRates).amount_hkd;
@@ -93,6 +108,7 @@ export function renderAnalytics(root) {
                       <div style="min-width:0;">
                         <div style="font-weight:600;font-size:13.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                           <span>${escapeHtml(r.name)}</span>
+                          ${isInv ? '<span class="tag investment">投資儲蓄</span>' : ''}
                           ${isPaused ? '<span class="tag paused">已暫停</span>' : ''}
                           ${isFx ? `<span class="tag fx">${escapeHtml(cur)}</span>` : ''}
                         </div>
@@ -119,7 +135,16 @@ export function renderAnalytics(root) {
   `;
 
   renderSixMonthChart(document.getElementById('chart-six-month'), sixMonths);
-  renderPaymentMethodChart(document.getElementById('chart-payment-methods'), stats.paymentMethodBreakdown);
+  renderPaymentMethodChart(document.getElementById('chart-payment-methods'), activePayBreakdown, payMode);
+
+  document.querySelectorAll('[data-pay-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.paymentChartMode = btn.dataset.payMode === 'source' ? 'source' : 'method';
+      document.querySelectorAll('[data-pay-mode]').forEach((b) => b.classList.toggle('active', b === btn));
+      const nextData = state.paymentChartMode === 'source' ? stats.sourceBreakdown : stats.paymentMethodBreakdown;
+      renderPaymentMethodChart(document.getElementById('chart-payment-methods'), nextData, state.paymentChartMode);
+    });
+  });
 
   document.getElementById('btn-add-recurring').addEventListener('click', () => openRecurringModal(null));
 

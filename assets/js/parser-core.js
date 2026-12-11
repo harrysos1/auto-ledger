@@ -1,25 +1,31 @@
-import { CURRENCIES } from './config.js';
+import { CURRENCIES, getSourceMeta, normalizePaymentMethod } from './config.js';
 import {
   extractCurrencyAmount,
   findDuplicateTransaction,
+  formatEmailMerchantRaw,
   isAmountOnlyText,
   isGenericOctopusMerchant,
   isGenericPlaceholderMerchant,
+  matchMerchantRule,
   parseAmountValue,
   personalNetHkd,
   spendContributionHkd,
+  stripEmailBoilerplate,
   summarizeNetSpend
 } from './shared-core.js';
 
 export {
   extractCurrencyAmount,
   findDuplicateTransaction,
+  formatEmailMerchantRaw,
   isAmountOnlyText,
   isGenericOctopusMerchant,
   isGenericPlaceholderMerchant,
+  matchMerchantRule,
   parseAmountValue,
   personalNetHkd,
   spendContributionHkd,
+  stripEmailBoilerplate,
   summarizeNetSpend
 };
 
@@ -64,49 +70,6 @@ export function detectTransferType(merchant, rawText = '') {
     '繳付您的信用卡款項'
   ];
   return transferKeywords.some((kw) => combined.includes(kw)) ? 'transfer' : null;
-}
-
-/**
- * Normalize line endings, remove zero-width chars, and trim HSBC/PayMe email footers
- * so merchant regexes never accidentally match footer boilerplate.
- */
-export function stripEmailBoilerplate(raw) {
-  if (!raw || typeof raw !== 'string') return '';
-  let text = raw
-    .replace(/\r\n?/g, '\n')
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
-    .replace(/\[image:[^\]]*\]/gi, ' ');
-
-  const footerMarkers = [
-    /\*?\s*card-not-present transactions refer to/i,
-    /\n\s*you may check further details of the above transaction/i,
-    /\n\s*if you have any questions,\s*please contact our customer service/i,
-    /\n\s*if you didn't make this (?:payment|top up|bank transfer)/i,
-    /\n\s*thank you for choosing hsbc/i,
-    /\n\s*this is a servicing email from hsbc/i,
-    /\n\s*這封是來自滙豐的服務電郵/,
-    /\n\s*please do not reply to this email/i,
-    /\n\s*請勿回覆此電郵/,
-    /\n\s*please log on to hsbc online/i,
-    /\n\s*©\s*copyright\.?\s*the hongkong/i,
-    /\n\s*如需協助，請致電本行客戶服務熱線/,
-    /\n\s*多謝使用本行服務/,
-    /\n\s*創興銀行\s*謹啟/
-  ];
-
-  for (const marker of footerMarkers) {
-    const idx = text.search(marker);
-    if (idx !== -1) {
-      text = text.slice(0, idx);
-    }
-  }
-
-  return text
-    .split('\n')
-    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
-    .filter(Boolean)
-    .join('\n')
-    .trim();
 }
 
 /**
@@ -169,7 +132,7 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
         source: 'payme',
         type: 'transfer',
         merchant: 'PayMe 提現至銀行',
-        merchant_raw: full.slice(0, 160),
+        merchant_raw: formatEmailMerchantRaw('PayMe 提現至銀行', cleanSubj, cleanBody),
         amount_orig: amt.amount,
         currency: 'HKD',
         payment_method: 'PayMe',
@@ -187,7 +150,7 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
         source: 'payme',
         type: 'transfer',
         merchant: 'PayMe 增值',
-        merchant_raw: full.slice(0, 160),
+        merchant_raw: formatEmailMerchantRaw('PayMe 增值', cleanSubj, cleanBody),
         amount_orig: amt.amount,
         currency: 'HKD',
         payment_method: 'PayMe',
@@ -215,11 +178,12 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
         p2pNote = noteAfterAmt[1].trim();
       }
 
+      const merchName = `PayMe 收款 - ${payer}`;
       return {
         source: 'payme',
         type: 'income',
-        merchant: `PayMe 收款 - ${payer}`,
-        merchant_raw: full.slice(0, 160),
+        merchant: merchName,
+        merchant_raw: formatEmailMerchantRaw(merchName, cleanSubj, cleanBody),
         amount_orig: amount,
         currency: 'HKD',
         payment_method: 'PayMe',
@@ -253,7 +217,7 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
         source: 'payme',
         type: 'expense',
         merchant: bizName,
-        merchant_raw: full.slice(0, 160),
+        merchant_raw: formatEmailMerchantRaw(bizName, cleanSubj, cleanBody),
         amount_orig: amount,
         currency: 'HKD',
         payment_method: 'PayMe',
@@ -284,7 +248,7 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
         source: 'payme',
         type: 'expense',
         merchant: recipient,
-        merchant_raw: `${recipient}${p2pNote ? ' - ' + p2pNote : ''} | ${full}`.slice(0, 160),
+        merchant_raw: formatEmailMerchantRaw(`${recipient}${p2pNote ? ' - ' + p2pNote : ''}`, cleanSubj, cleanBody),
         amount_orig: amount,
         currency: 'HKD',
         payment_method: 'PayMe',
@@ -300,11 +264,12 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
     const amt = extractCurrencyAmount(cleanBody) || extractCurrencyAmount(full);
     if (!amt) return null;
     const cardMatch = cleanBody.match(/(?:結尾號碼為|ending\s+(?:with|in))[:：\s]*(\d{4})/i);
+    const repayMerch = cardMatch ? `信用卡還款 (*${cardMatch[1]})` : '信用卡還款';
     return {
       source: 'email',
       type: 'transfer',
-      merchant: cardMatch ? `信用卡還款 (*${cardMatch[1]})` : '信用卡還款',
-      merchant_raw: full.slice(0, 160),
+      merchant: repayMerch,
+      merchant_raw: formatEmailMerchantRaw(repayMerch, cleanSubj, cleanBody),
       amount_orig: amt.amount,
       currency: amt.currency,
       payment_method: 'HSBC 戶口',
@@ -328,7 +293,7 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
       source: 'fps',
       type: 'income',
       merchant: payer,
-      merchant_raw: full.slice(0, 160),
+      merchant_raw: formatEmailMerchantRaw(payer, cleanSubj, cleanBody),
       amount_orig: amt.amount,
       currency: amt.currency,
       payment_method: 'HSBC FPS',
@@ -362,11 +327,12 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
       noteParts.push(`手續費 HK$${feeMatch[1]}`);
     }
 
+    const fpsMerch = partyMatch ? normalizeMerchant(partyMatch[1]) : (isIncoming ? 'FPS 轉數快入帳' : 'FPS 轉數快轉出');
     return {
       source: 'fps',
       type: isIncoming ? 'income' : 'expense',
-      merchant: partyMatch ? normalizeMerchant(partyMatch[1]) : (isIncoming ? 'FPS 轉數快入帳' : 'FPS 轉數快轉出'),
-      merchant_raw: full.slice(0, 160),
+      merchant: fpsMerch,
+      merchant_raw: formatEmailMerchantRaw(fpsMerch, cleanSubj, cleanBody),
       amount_orig: amt.amount,
       currency: amt.currency,
       payment_method: isChongHing ? '創興銀行 FPS' : 'HSBC FPS',
@@ -399,7 +365,7 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
       source: lower.includes('sms') || full.length < 220 ? 'sms' : 'email',
       type: transferCheck || 'expense',
       merchant,
-      merchant_raw: full.slice(0, 160),
+      merchant_raw: formatEmailMerchantRaw(merchant, cleanSubj, cleanBody),
       amount_orig: amt.amount,
       currency: amt.currency,
       payment_method: 'HSBC 信用卡',
@@ -408,38 +374,6 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
     };
   }
 
-  return null;
-}
-
-/**
- * Match a transaction against saved MerchantRules (exact -> contains -> regex).
- */
-export function matchMerchantRule(merchant, rawText = '', rules = []) {
-  const target = `${merchant || ''}`.toLowerCase();
-  const rawLower = `${rawText || ''}`.toLowerCase();
-  const combined = `${target} ${rawLower}`;
-
-  for (const rule of rules) {
-    if (!rule || !rule.pattern) continue;
-    const pat = String(rule.pattern).trim();
-    const patLower = pat.toLowerCase();
-    const matchType = rule.match_type || 'contains';
-
-    let matched = false;
-    if (matchType === 'exact') {
-      matched = target === patLower;
-    } else if (matchType === 'regex') {
-      try {
-        matched = new RegExp(pat, 'i').test(combined);
-      } catch (_) {
-        matched = false;
-      }
-    } else {
-      matched = combined.includes(patLower);
-    }
-
-    if (matched) return rule;
-  }
   return null;
 }
 
@@ -776,25 +710,22 @@ export function mergeTransactions(existing, incoming) {
   return merged;
 }
 
-/**
- * Compute comprehensive monthly statistics for Overview & Analytics.
- */
-export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) {
-  const ymRows = transactions.filter((t) => (t.date || '').startsWith(yearMonth));
-
+function computeStatsForRows(rows = [], budgets = [], opts = {}) {
   let totalExpense = 0;
   let totalGrossExpense = 0;
   let totalIncome = 0;
+  let totalInvestment = 0;
   let transferTotal = 0;
   let needsReviewCount = 0;
   let totalRecovered = 0;
 
   const categoryMap = new Map();
-  const paymentMap = new Map();
+  const methodMap = new Map();
+  const sourceMap = new Map();
   const merchantMap = new Map();
   const dailyMap = new Map();
 
-  for (const t of ymRows) {
+  for (const t of rows) {
     if (t.status === 'needs_review') needsReviewCount += 1;
 
     const net = personalNetHkd(t);
@@ -811,13 +742,21 @@ export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) 
       continue;
     }
 
+    if (t.type === 'investment') {
+      totalInvestment += net;
+      continue;
+    }
+
     if (t.type === 'refund') {
       totalExpense -= net;
       const cat = t.category || '其他';
       categoryMap.set(cat, (categoryMap.get(cat) || 0) - net);
 
       const src = t.source || 'manual';
-      paymentMap.set(src, (paymentMap.get(src) || 0) - net);
+      sourceMap.set(src, (sourceMap.get(src) || 0) - net);
+
+      const method = normalizePaymentMethod(t.payment_method, src);
+      methodMap.set(method, (methodMap.get(method) || 0) - net);
 
       const merch = t.merchant || '未知商戶';
       const prevM = merchantMap.get(merch) || { merchant: merch, total: 0, count: 0, category: cat };
@@ -840,7 +779,10 @@ export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) 
     categoryMap.set(cat, (categoryMap.get(cat) || 0) + net);
 
     const src = t.source || 'manual';
-    paymentMap.set(src, (paymentMap.get(src) || 0) + net);
+    sourceMap.set(src, (sourceMap.get(src) || 0) + net);
+
+    const method = normalizePaymentMethod(t.payment_method, src);
+    methodMap.set(method, (methodMap.get(method) || 0) + net);
 
     const merch = t.merchant || '未知商戶';
     const prevM = merchantMap.get(merch) || { merchant: merch, total: 0, count: 0, category: cat };
@@ -856,6 +798,7 @@ export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) 
 
   totalExpense = Math.round(Math.max(0, totalExpense) * 100) / 100;
   totalIncome = Math.round(totalIncome * 100) / 100;
+  totalInvestment = Math.round(Math.max(0, totalInvestment) * 100) / 100;
   const netSavings = Math.round((totalIncome - totalExpense) * 100) / 100;
   const savingsRate = totalIncome > 0 ? Math.round((netSavings / totalIncome) * 1000) / 10 : 0;
 
@@ -864,12 +807,14 @@ export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) 
       const amount = Math.round(Math.max(0, rawAmount) * 100) / 100;
       const budgetObj = budgets.find((b) => b.category === category);
       const limit = budgetObj ? Number(budgetObj.monthly_limit_hkd) : 0;
+      const alertThreshold = budgetObj ? (Number(budgetObj.alert_threshold_pct) || 80) : 80;
       const pctOfExpense = totalExpense > 0 ? Math.round((amount / totalExpense) * 1000) / 10 : 0;
       const budgetPct = limit > 0 ? Math.round((amount / limit) * 1000) / 10 : 0;
       return {
         category,
         amount,
         limit,
+        alertThreshold,
         pctOfExpense,
         budgetPct
       };
@@ -877,11 +822,25 @@ export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) 
     .filter((c) => c.amount > 0)
     .sort((a, b) => b.amount - a.amount);
 
-  const paymentMethodBreakdown = Array.from(paymentMap.entries())
+  const paymentMethodBreakdown = Array.from(methodMap.entries())
+    .map(([method, rawAmount]) => {
+      const amount = Math.round(Math.max(0, rawAmount) * 100) / 100;
+      return {
+        method,
+        label: method,
+        amount,
+        pct: totalExpense > 0 ? Math.round((amount / totalExpense) * 1000) / 10 : 0
+      };
+    })
+    .filter((p) => p.amount > 0)
+    .sort((a, b) => b.amount - a.amount);
+
+  const sourceBreakdown = Array.from(sourceMap.entries())
     .map(([source, rawAmount]) => {
       const amount = Math.round(Math.max(0, rawAmount) * 100) / 100;
       return {
         source,
+        label: getSourceMeta(source).label,
         amount,
         pct: totalExpense > 0 ? Math.round((amount / totalExpense) * 1000) / 10 : 0
       };
@@ -895,36 +854,55 @@ export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) 
     .sort((a, b) => b.total - a.total)
     .slice(0, 10);
 
-  // Build full daily series for the selected month
-  const [y, m] = yearMonth.split('-').map(Number);
-  const daysInMonth = y && m ? new Date(y, m, 0).getDate() : 30;
   const dailySeries = [];
-  for (let d = 1; d <= daysInMonth; d++) {
-    const dd = String(d).padStart(2, '0');
-    const dateKey = `${yearMonth}-${dd}`;
-    dailySeries.push({
-      day: d,
-      date: dateKey,
-      amount: Math.round(Math.max(0, dailyMap.get(dateKey) || 0) * 100) / 100
-    });
+  if (opts.yearMonth) {
+    const [y, m] = String(opts.yearMonth).split('-').map(Number);
+    const daysInMonth = y && m ? new Date(y, m, 0).getDate() : 30;
+    for (let d = 1; d <= daysInMonth; d++) {
+      const dd = String(d).padStart(2, '0');
+      const dateKey = `${opts.yearMonth}-${dd}`;
+      dailySeries.push({
+        day: d,
+        date: dateKey,
+        amount: Math.round(Math.max(0, dailyMap.get(dateKey) || 0) * 100) / 100
+      });
+    }
   }
 
   return {
-    yearMonth,
-    count: ymRows.length,
+    yearMonth: opts.yearMonth || opts.rangeLabel || '全部篩選區間',
+    ...(opts.rangeLabel ? { rangeLabel: opts.rangeLabel } : {}),
+    count: rows.length,
     totalExpense,
     totalGrossExpense: Math.round(totalGrossExpense * 100) / 100,
     totalRecovered: Math.round(totalRecovered * 100) / 100,
     totalIncome,
+    totalInvestment,
     netSavings,
     savingsRate,
     transferTotal: Math.round(transferTotal * 100) / 100,
     needsReviewCount,
     categoryBreakdown,
     paymentMethodBreakdown,
+    sourceBreakdown,
     topMerchants,
     dailySeries
   };
+}
+
+/**
+ * Compute comprehensive monthly statistics for Overview & Analytics.
+ */
+export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) {
+  const ymRows = transactions.filter((t) => (t.date || '').startsWith(yearMonth));
+  return computeStatsForRows(ymRows, budgets, { yearMonth });
+}
+
+/**
+ * Compute range-consistent statistics across any filtered transaction list (for Excel export & custom periods).
+ */
+export function computeRangeStats(transactions = [], budgets = [], rangeLabel = '全部篩選區間') {
+  return computeStatsForRows(transactions, budgets, { rangeLabel });
 }
 
 /**
@@ -932,9 +910,17 @@ export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) 
  */
 export function generateLocalInsights(currentStats, prevStats, transactions = [], budgets = []) {
   const insights = [];
-  const { yearMonth, totalExpense, totalIncome, savingsRate, categoryBreakdown, totalRecovered } = currentStats;
+  const {
+    yearMonth,
+    totalExpense,
+    totalIncome,
+    totalInvestment = 0,
+    savingsRate,
+    categoryBreakdown,
+    totalRecovered
+  } = currentStats;
 
-  if (totalExpense === 0 && totalIncome === 0) {
+  if (totalExpense === 0 && totalIncome === 0 && totalInvestment === 0) {
     return [`${yearMonth} 暫時未有記帳紀錄，你可以用右下角「+」手動補記，或等候 Apple Pay / 八達通自動寫入。`];
   }
 
@@ -959,21 +945,28 @@ export function generateLocalInsights(currentStats, prevStats, transactions = []
     insights.push(`最大開支類別為「${top.category}」，佔總支出 ${top.pctOfExpense}%（HK$${top.amount.toLocaleString()}）。`);
   }
 
-  // 3. Budget alerts
+  // 3. Budget alerts (respecting custom per-category threshold)
   const overBudget = categoryBreakdown.filter((c) => c.limit > 0 && c.budgetPct >= 100);
-  const nearBudget = categoryBreakdown.filter((c) => c.limit > 0 && c.budgetPct >= 80 && c.budgetPct < 100);
+  const nearBudget = categoryBreakdown.filter(
+    (c) => c.limit > 0 && c.budgetPct >= (c.alertThreshold || 80) && c.budgetPct < 100
+  );
   if (overBudget.length > 0) {
     insights.push(`預算警示：${overBudget.map((b) => `「${b.category}」(${b.budgetPct}%)`).join('、')} 已超出本月上限。`);
   } else if (nearBudget.length > 0) {
     insights.push(`接近預算上限：${nearBudget.map((b) => `「${b.category}」(${b.budgetPct}%)`).join('、')}，月底前可稍為留意。`);
   }
 
-  // 4. AA split recovery callout
+  // 4. Investment allocation callout
+  if (totalInvestment > 0) {
+    insights.push(`本月已撥備 HK$${Math.round(totalInvestment).toLocaleString()} 至投資儲蓄（已計入儲蓄結餘，不計入消費支出）。`);
+  }
+
+  // 5. AA split recovery callout
   if (totalRecovered > 0) {
     insights.push(`本月透過 AA 拆帳已扣減 HK$${totalRecovered.toLocaleString()} 代付／朋友夾錢金額，帳目只計個人實付。`);
   }
 
-  // 5. Largest single expense
+  // 6. Largest single expense
   const monthExpenses = transactions.filter((t) => (t.date || '').startsWith(yearMonth) && t.type === 'expense');
   if (monthExpenses.length > 0) {
     const maxTx = monthExpenses.reduce((a, b) => ((b.my_share_hkd || b.amount_hkd) > (a.my_share_hkd || a.amount_hkd) ? b : a));

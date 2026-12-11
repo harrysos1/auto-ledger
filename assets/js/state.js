@@ -35,6 +35,9 @@ export const state = {
   notifications: getDefaultNotificationSettings(),
   capabilities: { hasGemini: false },
   liveInsights: null,
+  paymentChartMode: 'method',
+  loadedSince: '',
+  hasOlderTransactions: false,
   batchMode: false,
   selectedTxIds: new Set(),
   isSyncing: false,
@@ -83,19 +86,24 @@ export function updateTopbarChrome() {
   const reviewCount = state.transactions.filter(
     (t) => (t.date || '').startsWith(state.yearMonth) && t.status === 'needs_review'
   ).length;
-  const badge = document.getElementById('sidebar-review-badge');
-  if (reviewCount > 0) {
-    badge.style.display = 'inline-block';
-    badge.textContent = reviewCount;
-  } else {
-    badge.style.display = 'none';
-  }
+  const badgeText = reviewCount > 99 ? '99+' : String(reviewCount);
+  ['sidebar-review-badge', 'mobile-review-badge'].forEach((elId) => {
+    const badge = document.getElementById(elId);
+    if (!badge) return;
+    if (reviewCount > 0) {
+      badge.style.display = 'inline-flex';
+      badge.textContent = badgeText;
+    } else {
+      badge.style.display = 'none';
+    }
+  });
 }
 
 const appHandlers = {
   renderCurrentView: () => {},
   setView: null,
-  loadInitialData: async () => {}
+  loadInitialData: async () => {},
+  ensureHistoryLoaded: async () => {}
 };
 
 export function registerAppHandlers(handlers = {}) {
@@ -107,6 +115,9 @@ export function registerAppHandlers(handlers = {}) {
   }
   if (typeof handlers.loadInitialData === 'function') {
     appHandlers.loadInitialData = handlers.loadInitialData;
+  }
+  if (typeof handlers.ensureHistoryLoaded === 'function') {
+    appHandlers.ensureHistoryLoaded = handlers.ensureHistoryLoaded;
   }
 }
 
@@ -131,4 +142,8 @@ export function setView(viewName) {
 
 export function loadInitialData() {
   return appHandlers.loadInitialData();
+}
+
+export function ensureHistoryLoaded(targetDate) {
+  return appHandlers.ensureHistoryLoaded(targetDate);
 }

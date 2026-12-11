@@ -55,7 +55,8 @@ export const DEFAULT_RECURRING = [
   { id: 'rec_2', name: '網上行光纖寬頻', day_of_month: 5, amount: 198, currency: 'HKD', category: '居住水電', type: 'expense', payment_method: 'HSBC 信用卡', active: true },
   { id: 'rec_3', name: 'Netflix 標準方案', day_of_month: 12, amount: 88, currency: 'HKD', category: '訂閱服務', type: 'expense', payment_method: 'HSBC 信用卡', active: true },
   { id: 'rec_4', name: 'Apple iCloud+ 200GB', day_of_month: 15, amount: 23, currency: 'HKD', category: '訂閱服務', type: 'expense', payment_method: 'Apple Pay', active: true },
-  { id: 'rec_5', name: '24/7 Fitness 會籍', day_of_month: 20, amount: 520, currency: 'HKD', category: '醫療健康', type: 'expense', payment_method: 'HSBC 信用卡', active: true }
+  { id: 'rec_5', name: '24/7 Fitness 會籍', day_of_month: 20, amount: 520, currency: 'HKD', category: '醫療健康', type: 'expense', payment_method: 'HSBC 信用卡', active: true },
+  { id: 'rec_6', name: '月供投資 ETF', day_of_month: 5, amount: 3000, currency: 'HKD', category: '投資儲蓄', type: 'investment', payment_method: 'HSBC FPS', active: true }
 ];
 
 export function buildDemoLedger(referenceDate = new Date()) {
@@ -106,6 +107,7 @@ export function buildDemoLedger(referenceDate = new Date()) {
   pushTx(ym0, 3, '18:20', { source: 'octopus', merchant: '7-Eleven', merchant_raw: '7-ELEVEN #0412', category: '日用品', amount_orig: 34.5, payment_method: 'Apple Wallet 八達通' });
   pushTx(ym0, 4, '11:30', { source: 'email', merchant: 'OpenAI ChatGPT Plus', merchant_raw: 'OPENAI *CHATGPT SUBSCR', category: '訂閱服務', amount_orig: 20, currency: 'USD', fx_rate: 7.78, amount_hkd: 155.6, payment_method: 'HSBC 信用卡', note: '已合併銀行 Email 帳單' });
   pushTx(ym0, 5, '08:00', { source: 'recurring', merchant: '網上行光纖寬頻', category: '居住水電', amount_orig: 198, payment_method: 'HSBC 信用卡', status: 'verified' });
+  pushTx(ym0, 5, '08:00', { source: 'recurring', type: 'investment', merchant: '月供投資 ETF', category: '投資儲蓄', amount_orig: 3000, payment_method: 'HSBC FPS', status: 'verified', note: '每月固定投資撥備（不計入消費支出）' });
   pushTx(ym0, 5, '12:40', { source: 'octopus', merchant: '譚仔三哥', merchant_raw: 'TAMJAI SAMGOR', category: '餐飲', amount_orig: 54, payment_method: 'Apple Wallet 八達通' });
   pushTx(ym0, 5, '20:15', { source: 'email', merchant: 'HKTVmall', merchant_raw: 'HKTVMALL ONLINE', category: '購物', amount_orig: 648, payment_method: 'HSBC 信用卡', note: '已合併 HSBC 網購通知' });
   pushTx(ym0, Math.min(curDay, 6), '09:00', { source: 'fps', type: 'income', merchant: '公司出糧', merchant_raw: 'SALARY AUTOPAY', category: '收入', amount_orig: 36500, payment_method: 'HSBC FPS', status: 'verified', note: '月薪入帳' });

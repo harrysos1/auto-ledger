@@ -5,7 +5,8 @@
  * 2. Paste this entire file into Code.gs and save.
  * 3. Run `setupSpreadsheet()` once to initialize all 5 sheets & HK starter rules.
  * 4. Go to Project Settings -> Script Properties and add:
- *      - API_TOKEN: your secret password/token (e.g. my-secret-token-2026)
+ *      - API_TOKEN: your full admin secret token (e.g. my-secret-token-2026)
+ *      - INGEST_TOKEN: (optional) scoped token restricted to `ingest` & `ping` for iPhone Shortcuts
  *      - GEMINI_API_KEY: (optional) your Gemini API key from aistudio.google.com
  * 5. Deploy -> New deployment -> Web app -> Execute as: Me, Who has access: Anyone.
  * 6. Run `installTriggers()` once to enable 10-min Gmail sync & daily recurring billing.
@@ -155,11 +156,130 @@ function merchantsLikelySame(a, b) {
   return false;
 }
 
+/* ==================== Email Boilerplate Cleaning ==================== */
+
+/**
+ * Normalize line endings, remove zero-width/image placeholders, strip standalone bank
+ * header/greeting lines, and trim HSBC/PayMe/Chong Hing email footers.
+ */
+function stripEmailBoilerplate(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  let text = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\[image:[^\]]*\]/gi, ' ');
+
+  const footerMarkers = [
+    /\*?\s*card-not-present transactions refer to/i,
+    /\n\s*you may check further details of the above transaction/i,
+    /\n\s*if you have any questions,\s*please contact our customer service/i,
+    /\n\s*if you didn't make this (?:payment|top up|bank transfer)/i,
+    /\n\s*thank you for choosing hsbc/i,
+    /\n\s*this is a servicing email from hsbc/i,
+    /\n\s*這封是來自[滙匯]豐的服務電郵/,
+    /\n\s*please do not reply to this email/i,
+    /\n\s*請勿回覆此電郵/,
+    /\n\s*please log on to hsbc online/i,
+    /\n\s*©\s*copyright\.?\s*the hongkong/i,
+    /\n\s*如需協助，請致電本行客戶服務熱線/,
+    /\n\s*多謝使用本行服務/,
+    /\n\s*創興銀行\s*謹啟/
+  ];
+
+  for (let i = 0; i < footerMarkers.length; i++) {
+    const idx = text.search(footerMarkers[i]);
+    if (idx !== -1) text = text.slice(0, idx);
+  }
+
+  const headerBannerLineRe = /^(?:(?:the\s+)?hongkong\s+and\s+shanghai\s+banking\s+corporation(?:\s+limited)?\.?|香港上海[滙匯]豐銀行有限公司|dear\s+(?:valued\s+)?customer[,:]?|尊敬的客戶[:：]?|親愛的客戶[:：]?|致尊貴客戶[:：]?|view\s+this\s+email\s+in\s+(?:a|your)\s+browser.*|如(?:閣下)?無法正常(?:瀏覽|顯示)此電郵.*|personal\s+banking|個人理財|hsbc\s+hong\s+kong|hsbc\s+hk|[滙匯]豐香港)$/i;
+
+  return text
+    .split('\n')
+    .map(function (line) { return line.replace(/[ \t]+/g, ' ').trim(); })
+    .filter(function (line) { return line.length > 0 && !headerBannerLineRe.test(line); })
+    .join('\n')
+    .trim();
+}
+
+/**
+ * Build a concise merchant_raw snippet with notification title boilerplate removed
+ * before slicing to 160 chars so the actual merchant/details are always preserved.
+ */
+function formatEmailMerchantRaw(merchant, subject, cleanBody) {
+  const genericTitleLineRe = /^(?:(?:hsbc\s+)?credit\s+card\s+transaction\s+notification|[滙匯]豐信用卡交易通知|fund\s+transfer\s+credit\s+advice(?:\s+轉[賬帳]存款通知書)?|轉[賬帳]存款通知書|successful\s+payment\s+transfer(?:\s*\/\s*付款轉[賬帳]成功)?|付款轉[賬帳]成功|transaction|payme\s+from\s+hsbc|(?:this\s+is\s+to\s+inform\s+you|please\s+note\s+that|謹此通知).*)$/i;
+
+  const lines = String(cleanBody || '')
+    .split('\n')
+    .map(function (line) { return line.replace(/[ \t]+/g, ' ').trim(); })
+    .filter(function (line) { return line.length > 0 && !genericTitleLineRe.test(line); });
+
+  let summary = lines.join(' · ').trim();
+  const subj = String(subject || '').replace(/\s+/g, ' ').trim();
+  const merch = String(merchant || '').trim();
+  if (!summary) summary = subj || merch;
+
+  if (merch && summary.slice(0, 80).toLowerCase().indexOf(merch.toLowerCase()) === -1) {
+    summary = merch + ' | ' + summary;
+  }
+  return summary.slice(0, 160);
+}
+
+/* ==================== Merchant Rules ==================== */
+
+/**
+ * Match a transaction against MerchantRules using deterministic priority:
+ * exact > longest trimmed pattern > newest updated_at > earlier index.
+ */
+function matchMerchantRule(merchant, rawText, rules) {
+  const list = rules || [];
+  const target = String(merchant || '').trim().toLowerCase();
+  const combined = (target + ' ' + String(rawText || '').toLowerCase()).trim();
+
+  let best = null;
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    if (!r || !r.pattern) continue;
+    const pat = String(r.pattern).trim();
+    if (!pat) continue;
+    const patLower = pat.toLowerCase();
+    const matchType = r.match_type || 'contains';
+
+    let matched = false;
+    if (matchType === 'exact') {
+      matched = target === patLower;
+    } else if (matchType === 'regex') {
+      try {
+        matched = new RegExp(pat, 'i').test(combined);
+      } catch (e) {
+        matched = false;
+      }
+    } else {
+      matched = combined.indexOf(patLower) !== -1;
+    }
+    if (!matched) continue;
+
+    const exactRank = matchType === 'exact' ? 1 : 0;
+    const patLen = pat.length;
+    const parsedTime = r.updated_at ? new Date(r.updated_at).getTime() : 0;
+    const updatedAtMs = isNaN(parsedTime) ? 0 : parsedTime;
+
+    if (
+      !best ||
+      exactRank > best.exactRank ||
+      (exactRank === best.exactRank && patLen > best.patLen) ||
+      (exactRank === best.exactRank && patLen === best.patLen && updatedAtMs > best.updatedAtMs)
+    ) {
+      best = { rule: r, exactRank: exactRank, patLen: patLen, updatedAtMs: updatedAtMs };
+    }
+  }
+  return best ? best.rule : null;
+}
+
 /* ==================== Deduplication ==================== */
 
 /**
  * Find an existing transaction that the incoming one duplicates.
- * Priority: exact source_ref -> time window + amount tolerance + merchant guard.
+ * Priority: exact source_ref -> recurring ±3-day guard -> time window + amount tolerance + merchant guard.
  * Distinct non-generic merchants only merge across different sources with an exact amount match
  * (e.g. Apple Pay "McDonald's" vs bank email "MCD RESTAURANTS" for the same HK$42.00).
  * Scans newest-first.
@@ -170,10 +290,13 @@ function findDuplicateTransaction(incoming, existingList, options) {
   const defaultWindowMinutes = opts.defaultWindowMinutes || 15;
   const emailWindowMinutes = opts.emailWindowMinutes || 120;
   const amountToleranceHkd = opts.amountToleranceHkd !== undefined ? opts.amountToleranceHkd : 0.5;
+  const recurringWindowDays = opts.recurringWindowDays !== undefined ? opts.recurringWindowDays : 3;
+  const recurringAmountToleranceHkd = opts.recurringAmountToleranceHkd !== undefined ? opts.recurringAmountToleranceHkd : 1.0;
   if (!incoming) return null;
 
   const incTime = new Date(incoming.timestamp).getTime();
   const incAmt = Number(incoming.amount_hkd);
+  const incYm = String(incoming.date || incoming.timestamp || '').slice(0, 7);
 
   for (let i = list.length - 1; i >= 0; i--) {
     const item = list[i];
@@ -187,6 +310,20 @@ function findDuplicateTransaction(incoming, existingList, options) {
     const itemTime = new Date(item.timestamp).getTime();
     if (isNaN(itemTime)) continue;
 
+    const m1 = incoming.merchant || '';
+    const m2 = item.merchant || '';
+    const isRecurringPair = (incoming.source === 'recurring') !== (item.source === 'recurring');
+
+    if (isRecurringPair) {
+      if (incoming.type && item.type && incoming.type !== item.type) continue;
+      const itemYm = String(item.date || item.timestamp || '').slice(0, 7);
+      if (!incYm || !itemYm || incYm !== itemYm) continue;
+      if (Math.abs(incTime - itemTime) > recurringWindowDays * 86400000) continue;
+      if (Math.abs(incAmt - itemAmt) > recurringAmountToleranceHkd) continue;
+      if (isGenericDedupMerchant(m1) || isGenericDedupMerchant(m2) || !merchantsLikelySame(m1, m2)) continue;
+      return item;
+    }
+
     const diffMinutes = Math.abs(incTime - itemTime) / 60000;
     const windowLimit = (incoming.source === 'email' || item.source === 'email') ? emailWindowMinutes : defaultWindowMinutes;
     if (diffMinutes > windowLimit) continue;
@@ -197,8 +334,6 @@ function findDuplicateTransaction(incoming, existingList, options) {
     const sameSource = incoming.source === item.source;
     if (sameSource && diffMinutes > 2) continue;
 
-    const m1 = incoming.merchant || '';
-    const m2 = item.merchant || '';
     if (!isGenericDedupMerchant(m1) && !isGenericDedupMerchant(m2) && !merchantsLikelySame(m1, m2)) {
       if (sameSource || amtDiff > 0.01) continue;
     }
@@ -263,6 +398,9 @@ function summarizeNetSpend(transactions, yearMonth, category) {
     isGenericDedupMerchant: isGenericDedupMerchant,
     merchantTokens: merchantTokens,
     merchantsLikelySame: merchantsLikelySame,
+    stripEmailBoilerplate: stripEmailBoilerplate,
+    formatEmailMerchantRaw: formatEmailMerchantRaw,
+    matchMerchantRule: matchMerchantRule,
     findDuplicateTransaction: findDuplicateTransaction,
     personalNetHkd: personalNetHkd,
     spendContributionHkd: spendContributionHkd,
@@ -409,9 +547,9 @@ function installTriggers() {
 function doGet(e) {
   try {
     const params = (e && e.parameter) || {};
-    verifyToken_(params.token);
     const action = params.action || 'ping';
-    return jsonResponse_(routeAction_(action, params));
+    const tokenScope = verifyToken_(params.token, action);
+    return jsonResponse_(routeAction_(action, params, tokenScope));
   } catch (err) {
     return jsonResponse_({ ok: false, error: err.message });
   }
@@ -430,10 +568,10 @@ function doPost(e) {
       payload: safePayload
     });
     console.log('doPost received:', JSON.stringify(safeLog));
-    verifyToken_(body.token);
     const action = body.action || 'ingest';
+    const tokenScope = verifyToken_(body.token, action);
     const payload = body.payload !== undefined ? body.payload : body;
-    const result = routeAction_(action, payload);
+    const result = routeAction_(action, payload, tokenScope);
     console.log('doPost result:', JSON.stringify({ ok: result.ok, action: result.action, skipped: result.skipped, reason: result.reason }));
     return jsonResponse_(result);
   } catch (err) {
@@ -442,14 +580,24 @@ function doPost(e) {
   }
 }
 
-function verifyToken_(provided) {
-  const expected = PropertiesService.getScriptProperties().getProperty('API_TOKEN');
+function verifyToken_(provided, action) {
+  const props = PropertiesService.getScriptProperties();
+  const expected = props.getProperty('API_TOKEN');
   if (!expected) {
     throw new Error('尚未於 Script Properties 設定 API_TOKEN');
   }
-  if (!provided || String(provided).trim() !== String(expected).trim()) {
-    throw new Error('API Token 驗證失敗');
+  const cleanProvided = provided ? String(provided).trim() : '';
+  if (cleanProvided && cleanProvided === String(expected).trim()) {
+    return 'admin';
   }
+  const ingestToken = String(props.getProperty('INGEST_TOKEN') || '').trim();
+  if (ingestToken && cleanProvided && cleanProvided === ingestToken) {
+    if (action === 'ingest' || action === 'ping') {
+      return 'ingest';
+    }
+    throw new Error('權限不足：此 Token 僅限自動入帳 (ingest)');
+  }
+  throw new Error('API Token 驗證失敗');
 }
 
 function jsonResponse_(obj) {
@@ -458,22 +606,129 @@ function jsonResponse_(obj) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
-function routeAction_(action, payload) {
+const BOOTSTRAP_CACHE_CHUNK_SIZE = 25000;
+const BOOTSTRAP_CACHE_TTL = 600;
+const BOOTSTRAP_VER_TTL = 21600;
+
+function defaultBootstrapSince_() {
+  const ym = Utilities.formatDate(new Date(), 'Asia/Hong_Kong', 'yyyy-MM');
+  const y = Number(ym.slice(0, 4));
+  const m = Number(ym.slice(5, 7));
+  const totalMonths = y * 12 + (m - 1) - 12;
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonth = (totalMonths % 12) + 1;
+  return targetYear + '-' + ('0' + targetMonth).slice(-2) + '-01';
+}
+
+function getBootstrapCache_(cacheKey) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const ver = cache.get('boot_v');
+    if (!ver) return null;
+    const prefix = 'boot_' + ver + '_' + cacheKey + '_';
+    const count = Number(cache.get(prefix + 'n')) || 0;
+    if (count <= 0) return null;
+    const parts = [];
+    for (let i = 0; i < count; i++) {
+      const chunk = cache.get(prefix + i);
+      if (chunk === null || chunk === undefined) return null;
+      parts.push(chunk);
+    }
+    return JSON.parse(parts.join(''));
+  } catch (e) {
+    return null;
+  }
+}
+
+function setBootstrapCache_(cacheKey, obj) {
+  try {
+    const cache = CacheService.getScriptCache();
+    let ver = cache.get('boot_v');
+    if (!ver) {
+      ver = Utilities.getUuid().slice(0, 8) + '_' + Date.now();
+      cache.put('boot_v', ver, BOOTSTRAP_VER_TTL);
+    }
+    const raw = JSON.stringify(obj);
+    const chunks = [];
+    for (let i = 0; i < raw.length; i += BOOTSTRAP_CACHE_CHUNK_SIZE) {
+      chunks.push(raw.slice(i, i + BOOTSTRAP_CACHE_CHUNK_SIZE));
+    }
+    if (!chunks.length || chunks.length > 25) return;
+    const prefix = 'boot_' + ver + '_' + cacheKey + '_';
+    for (let i = 0; i < chunks.length; i++) {
+      cache.put(prefix + i, chunks[i], BOOTSTRAP_CACHE_TTL);
+    }
+    cache.put(prefix + 'n', String(chunks.length), BOOTSTRAP_CACHE_TTL);
+  } catch (e) {}
+}
+
+function invalidateBootstrapCache_() {
+  try {
+    const cache = CacheService.getScriptCache();
+    const ver = Utilities.getUuid().slice(0, 8) + '_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+    cache.put('boot_v', ver, BOOTSTRAP_VER_TTL);
+  } catch (e) {}
+}
+
+function buildBootstrapPayload_(payload) {
+  const opts = payload || {};
+  const since = opts.since === 'all'
+    ? ''
+    : (opts.since ? String(opts.since).slice(0, 10) : defaultBootstrapSince_());
+  const cacheKey = since || 'all';
+  const cached = getBootstrapCache_(cacheKey);
+  if (cached) return cached;
+
+  const allTx = readObjects_(SHEETS.TX);
+  const filteredTx = since
+    ? allTx.filter(function (t) { return !t.date || String(t.date) >= since; })
+    : allTx;
+
+  const result = {
+    ok: true,
+    transactions: filteredTx.reverse(),
+    loadedSince: cacheKey,
+    hasOlderTransactions: filteredTx.length < allTx.length,
+    totalTransactionCount: allTx.length,
+    rules: readObjects_(SHEETS.RULES),
+    budgets: readObjects_(SHEETS.BUDGETS),
+    recurring: readObjects_(SHEETS.RECURRING),
+    notifications: getNotificationSettingsSummary_(),
+    lastSync: getSetting_('last_gmail_sync'),
+    fxRates: getFxRatesMap_(),
+    capabilities: getCapabilities_()
+  };
+  setBootstrapCache_(cacheKey, result);
+  return result;
+}
+
+function loadTransactionsByRange_(payload) {
+  const opts = payload || {};
+  const start = opts.start ? String(opts.start).slice(0, 10) : '';
+  const end = opts.end ? String(opts.end).slice(0, 10) : '';
+  const allTx = readObjects_(SHEETS.TX);
+  const filtered = allTx.filter(function (t) {
+    const d = String(t.date || '');
+    if (start && (!d || d < start)) return false;
+    if (end && (!d || d > end)) return false;
+    return true;
+  });
+  return {
+    ok: true,
+    transactions: filtered.reverse(),
+    start: start,
+    end: end
+  };
+}
+
+function routeAction_(action, payload, tokenScope) {
   switch (action) {
     case 'ping':
-      return { ok: true, status: 'connected', serverTime: new Date().toISOString() };
+      return { ok: true, status: 'connected', scope: tokenScope || 'admin', serverTime: new Date().toISOString() };
     case 'bootstrap':
-      return {
-        ok: true,
-        transactions: readObjects_(SHEETS.TX).reverse(),
-        rules: readObjects_(SHEETS.RULES),
-        budgets: readObjects_(SHEETS.BUDGETS),
-        recurring: readObjects_(SHEETS.RECURRING),
-        notifications: getNotificationSettingsSummary_(),
-        lastSync: getSetting_('last_gmail_sync'),
-        fxRates: getFxRatesMap_(),
-        capabilities: getCapabilities_()
-      };
+      return buildBootstrapPayload_(payload || {});
+    case 'loadTransactionsByRange':
+      return loadTransactionsByRange_(payload || {});
     case 'ingest':
       return processIncomingTransaction_(payload);
     case 'addTransaction':
@@ -517,13 +772,18 @@ function classifyIncomingTransaction_(incoming, statusHint) {
     return;
   }
 
-  // Check MerchantRules first so user-defined transfer rules (e.g. own masked name) override income/expense
+  // Check MerchantRules first so user-defined transfer/investment rules override income/expense
   const matchedRule = matchRuleOnly_(incoming.merchant, incoming.merchant_raw + ' ' + incoming.note);
 
   // Classification (MerchantRules -> Gemini -> Fallback)
   if (incoming.type === 'transfer' || (matchedRule && matchedRule.type === 'transfer')) {
     incoming.type = 'transfer';
     incoming.category = '內部轉帳';
+    if (matchedRule && matchedRule.normalized_name) incoming.merchant = matchedRule.normalized_name;
+    incoming.status = 'auto';
+  } else if (incoming.type === 'investment' || (matchedRule && matchedRule.type === 'investment')) {
+    incoming.type = 'investment';
+    incoming.category = '投資儲蓄';
     if (matchedRule && matchedRule.normalized_name) incoming.merchant = matchedRule.normalized_name;
     incoming.status = 'auto';
   } else if (incoming.type === 'income') {
@@ -724,6 +984,7 @@ function processIncomingTransaction_(payload) {
     classifyIncomingTransaction_(incoming, parsed.status_hint);
 
     appendObject_(SHEETS.TX, incoming);
+    invalidateBootstrapCache_();
     try {
       notifyNewTransactionIfEnabled_(incoming);
       checkAndNotifyBudgetAlert_(incoming);
@@ -764,6 +1025,7 @@ function addManualTransaction_(payload) {
     source_ref: payload.source_ref || ''
   };
   appendObject_(SHEETS.TX, tx);
+  invalidateBootstrapCache_();
   try {
     checkAndNotifyBudgetAlert_(tx);
   } catch (notifyErr) {
@@ -774,32 +1036,15 @@ function addManualTransaction_(payload) {
 
 function matchRuleOnly_(merchant, rawText) {
   const rules = readObjects_(SHEETS.RULES);
-  const target = String(merchant || '').toLowerCase();
-  const combined = (target + ' ' + String(rawText || '').toLowerCase());
-
-  for (let i = 0; i < rules.length; i++) {
-    const r = rules[i];
-    if (!r.pattern) continue;
-    const pat = String(r.pattern).trim();
-    const mt = r.match_type || 'contains';
-    let matched = false;
-    if (mt === 'exact') matched = target === pat.toLowerCase();
-    else if (mt === 'regex') {
-      try { matched = new RegExp(pat, 'i').test(combined); } catch (e) { matched = false; }
-    } else {
-      matched = combined.indexOf(pat.toLowerCase()) !== -1;
-    }
-    if (matched) {
-      incrementRuleHit_(r.id);
-      return {
-        category: r.category || '其他',
-        normalized_name: r.normalized_name || '',
-        type: r.type || 'expense',
-        confidence: 1.0
-      };
-    }
-  }
-  return null;
+  const hit = SharedCore.matchMerchantRule(merchant, rawText, rules);
+  if (!hit) return null;
+  incrementRuleHit_(hit.id);
+  return {
+    category: hit.category || '其他',
+    normalized_name: hit.normalized_name || '',
+    type: hit.type || 'expense',
+    confidence: 1.0
+  };
 }
 
 function classifyTransaction_(merchant, rawText, amountHkd) {
@@ -877,6 +1122,7 @@ function syncHsbcPaymeEmails() {
   }
 
   setSetting_('last_gmail_sync', formatTimestampHkt_(new Date()));
+  invalidateBootstrapCache_();
   return { ok: true, added: added, merged: merged, skipped: skipped };
 }
 
@@ -899,40 +1145,7 @@ function reprocessRecentEmails(days) {
 }
 
 function stripEmailBoilerplate_(raw) {
-  if (!raw) return '';
-  let text = String(raw)
-    .replace(/\r\n?/g, '\n')
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
-    .replace(/\[image:[^\]]*\]/gi, ' ');
-
-  const footerMarkers = [
-    /\*?\s*card-not-present transactions refer to/i,
-    /\n\s*you may check further details of the above transaction/i,
-    /\n\s*if you have any questions,\s*please contact our customer service/i,
-    /\n\s*if you didn't make this (?:payment|top up|bank transfer)/i,
-    /\n\s*thank you for choosing hsbc/i,
-    /\n\s*this is a servicing email from hsbc/i,
-    /\n\s*這封是來自滙豐的服務電郵/,
-    /\n\s*please do not reply to this email/i,
-    /\n\s*請勿回覆此電郵/,
-    /\n\s*please log on to hsbc online/i,
-    /\n\s*©\s*copyright\.?\s*the hongkong/i,
-    /\n\s*如需協助，請致電本行客戶服務熱線/,
-    /\n\s*多謝使用本行服務/,
-    /\n\s*創興銀行\s*謹啟/
-  ];
-
-  for (let i = 0; i < footerMarkers.length; i++) {
-    const idx = text.search(footerMarkers[i]);
-    if (idx !== -1) text = text.slice(0, idx);
-  }
-
-  return text
-    .split('\n')
-    .map(function (line) { return line.replace(/[ \t]+/g, ' ').trim(); })
-    .filter(function (line) { return line.length > 0; })
-    .join('\n')
-    .trim();
+  return SharedCore.stripEmailBoilerplate(raw);
 }
 
 function isNonTransactionEmail_(text, subject, sender) {
@@ -985,7 +1198,8 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
       if (!amt) return null;
       return {
         source: 'payme', type: 'transfer', merchant: 'PayMe 提現至銀行',
-        merchant_raw: full.slice(0, 160), amount_orig: amt.amount, currency: 'HKD',
+        merchant_raw: SharedCore.formatEmailMerchantRaw('PayMe 提現至銀行', cleanSubj, cleanBody),
+        amount_orig: amt.amount, currency: 'HKD',
         payment_method: 'PayMe', category_hint: '內部轉帳', status_hint: 'auto'
       };
     }
@@ -995,7 +1209,8 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
       if (!amt) return null;
       return {
         source: 'payme', type: 'transfer', merchant: 'PayMe 增值',
-        merchant_raw: full.slice(0, 160), amount_orig: amt.amount, currency: 'HKD',
+        merchant_raw: SharedCore.formatEmailMerchantRaw('PayMe 增值', cleanSubj, cleanBody),
+        amount_orig: amt.amount, currency: 'HKD',
         payment_method: 'PayMe', category_hint: '內部轉帳', status_hint: 'auto'
       };
     }
@@ -1014,9 +1229,11 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
       if (noteAfterAmt && !/^\d{2}:\d{2}\s+\d{2}\/\d{2}\/\d{4}$/.test(noteAfterAmt[1].trim())) {
         p2pNote = noteAfterAmt[1].trim();
       }
+      const merchName = 'PayMe 收款 - ' + payer;
       return {
-        source: 'payme', type: 'income', merchant: 'PayMe 收款 - ' + payer,
-        merchant_raw: full.slice(0, 160), amount_orig: amount, currency: 'HKD',
+        source: 'payme', type: 'income', merchant: merchName,
+        merchant_raw: SharedCore.formatEmailMerchantRaw(merchName, cleanSubj, cleanBody),
+        amount_orig: amount, currency: 'HKD',
         payment_method: 'PayMe', category_hint: '收入', status_hint: 'needs_review', note: p2pNote
       };
     }
@@ -1038,7 +1255,8 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
 
       return {
         source: 'payme', type: 'expense', merchant: bizName,
-        merchant_raw: full.slice(0, 160), amount_orig: amount, currency: 'HKD',
+        merchant_raw: SharedCore.formatEmailMerchantRaw(bizName, cleanSubj, cleanBody),
+        amount_orig: amount, currency: 'HKD',
         payment_method: 'PayMe', note: noteParts.join(' · ')
       };
     }
@@ -1059,7 +1277,7 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
       }
       return {
         source: 'payme', type: 'expense', merchant: recipient,
-        merchant_raw: (recipient + (p2pNote ? ' - ' + p2pNote : '') + ' | ' + full).slice(0, 160),
+        merchant_raw: SharedCore.formatEmailMerchantRaw(recipient + (p2pNote ? ' - ' + p2pNote : ''), cleanSubj, cleanBody),
         amount_orig: amount, currency: 'HKD', payment_method: 'PayMe', note: p2pNote
       };
     }
@@ -1071,10 +1289,12 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
     const amt = extractCurrencyAmount_(cleanBody) || extractCurrencyAmount_(full);
     if (!amt) return null;
     const cardMatch = cleanBody.match(/(?:結尾號碼為|ending\s+(?:with|in))[:：\s]*(\d{4})/i);
+    const repayMerch = cardMatch ? '信用卡還款 (*' + cardMatch[1] + ')' : '信用卡還款';
     return {
       source: 'email', type: 'transfer',
-      merchant: cardMatch ? '信用卡還款 (*' + cardMatch[1] + ')' : '信用卡還款',
-      merchant_raw: full.slice(0, 160), amount_orig: amt.amount, currency: amt.currency,
+      merchant: repayMerch,
+      merchant_raw: SharedCore.formatEmailMerchantRaw(repayMerch, cleanSubj, cleanBody),
+      amount_orig: amt.amount, currency: amt.currency,
       payment_method: 'HSBC 戶口', category_hint: '內部轉帳', status_hint: 'auto'
     };
   }
@@ -1091,7 +1311,8 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
 
     return {
       source: 'fps', type: 'income', merchant: payer,
-      merchant_raw: full.slice(0, 160), amount_orig: amt.amount, currency: amt.currency,
+      merchant_raw: SharedCore.formatEmailMerchantRaw(payer, cleanSubj, cleanBody),
+      amount_orig: amt.amount, currency: amt.currency,
       payment_method: 'HSBC FPS', category_hint: '收入', status_hint: 'needs_review',
       note: bankName ? '來源銀行：' + bankName : ''
     };
@@ -1117,10 +1338,12 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
     const feeMatch = cleanBody.match(/(?:^|\n)手續費[:：\s]+(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
     if (feeMatch && parseAmount_(feeMatch[1]) > 0) noteParts.push('手續費 HK$' + feeMatch[1]);
 
+    const fpsMerch = partyMatch ? normalizeMerchant_(partyMatch[1]) : (isIncoming ? 'FPS 轉數快入帳' : 'FPS 轉數快轉出');
     return {
       source: 'fps', type: isIncoming ? 'income' : 'expense',
-      merchant: partyMatch ? normalizeMerchant_(partyMatch[1]) : (isIncoming ? 'FPS 轉數快入帳' : 'FPS 轉數快轉出'),
-      merchant_raw: full.slice(0, 160), amount_orig: amt.amount, currency: amt.currency,
+      merchant: fpsMerch,
+      merchant_raw: SharedCore.formatEmailMerchantRaw(fpsMerch, cleanSubj, cleanBody),
+      amount_orig: amt.amount, currency: amt.currency,
       payment_method: isChongHing ? '創興銀行 FPS' : 'HSBC FPS',
       category_hint: isIncoming ? '收入' : '', status_hint: 'needs_review',
       note: noteParts.join(' · ')
@@ -1147,7 +1370,7 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
       source: lower.indexOf('sms') !== -1 || full.length < 220 ? 'sms' : 'email',
       type: transferType || 'expense',
       merchant: merchant,
-      merchant_raw: full.slice(0, 160),
+      merchant_raw: SharedCore.formatEmailMerchantRaw(merchant, cleanSubj, cleanBody),
       amount_orig: amt.amount,
       currency: amt.currency,
       payment_method: 'HSBC 信用卡',
@@ -1198,6 +1421,7 @@ function runDailyRecurringCheck() {
     const rows = readObjects_(SHEETS.RECURRING);
     const existingTx = readObjects_(SHEETS.TX);
     const rawLastRuns = sheet.getRange(2, 10, sheet.getLastRow() - 1, 1).getValues();
+    let touched = false;
 
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
@@ -1208,6 +1432,7 @@ function runDailyRecurringCheck() {
         const rawCell = rawLastRuns[i] ? rawLastRuns[i][0] : '';
         if (rawCell instanceof Date || String(rawCell) !== ym) {
           sheet.getRange(i + 2, 10).setNumberFormat('@').setValue(ym);
+          touched = true;
         }
         continue;
       }
@@ -1218,6 +1443,7 @@ function runDailyRecurringCheck() {
       const recRef = 'recurring_' + (r.id || i) + '_' + ym;
       if (isRecurringAlreadyLogged_(r, ym, existingTx)) {
         sheet.getRange(i + 2, 10).setNumberFormat('@').setValue(ym);
+        touched = true;
         continue;
       }
 
@@ -1238,6 +1464,7 @@ function runDailyRecurringCheck() {
         existingTx.push(created.transaction);
       }
       sheet.getRange(i + 2, 10).setNumberFormat('@').setValue(ym);
+      touched = true;
       try {
         if (created && created.transaction) {
           notifyNewTransactionIfEnabled_(created.transaction);
@@ -1246,6 +1473,7 @@ function runDailyRecurringCheck() {
         console.error('Telegram recurring notification error:', notifyErr.message);
       }
     }
+    if (touched) invalidateBootstrapCache_();
   } finally {
     lock.releaseLock();
   }
@@ -1397,6 +1625,7 @@ function getCapabilities_() {
   const props = PropertiesService.getScriptProperties();
   return {
     hasGemini: Boolean(String(props.getProperty('GEMINI_API_KEY') || '').trim()),
+    hasIngestToken: Boolean(String(props.getProperty('INGEST_TOKEN') || '').trim()),
     currencies: SharedCore.SUPPORTED_CURRENCY_CODES
   };
 }
@@ -1699,6 +1928,7 @@ function updateTransactionById_(id, updates, learnRule) {
   const data = sheet.getDataRange().getValues();
   const headers = data[0];
   const idCol = headers.indexOf('id');
+  const dateCol = headers.indexOf('date');
 
   for (let r = 1; r < data.length; r++) {
     if (data[r][idCol] === id) {
@@ -1710,6 +1940,10 @@ function updateTransactionById_(id, updates, learnRule) {
         ? updates.status
         : 'verified';
       const merged = Object.assign({}, current, updates, { status: nextStatus });
+      if (merged.type === 'transfer') merged.category = '內部轉帳';
+      else if (merged.type === 'income') merged.category = '收入';
+      else if (merged.type === 'investment') merged.category = '投資儲蓄';
+
       if (merged.date) merged.date = String(merged.date).slice(0, 10);
       if (typeof merged.timestamp === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(merged.timestamp.trim())) {
         const tsParsed = new Date(merged.timestamp.trim());
@@ -1721,8 +1955,12 @@ function updateTransactionById_(id, updates, learnRule) {
       merged.my_share_hkd = Math.round((gross - rec) * 100) / 100;
       merged.dedup_key = (merged.date || formatDateHkt_(new Date())) + '_' + gross.toFixed(2);
 
+      if (dateCol !== -1) {
+        sheet.getRange(r + 1, dateCol + 1).setNumberFormat('@');
+      }
       const rowVals = headers.map(function (h) { return merged[h]; });
       sheet.getRange(r + 1, 1, 1, headers.length).setValues([rowVals]);
+      invalidateBootstrapCache_();
 
       if (learnRule && merged.merchant && merged.type !== 'income' && !isGenericPlaceholderMerchant_(merged.merchant)) {
         upsertRule_({
@@ -1746,6 +1984,7 @@ function deleteById_(sheetName, id) {
   for (let r = data.length - 1; r >= 1; r--) {
     if (data[r][idCol] === id) {
       sheet.deleteRow(r + 1);
+      invalidateBootstrapCache_();
       return;
     }
   }
@@ -1854,6 +2093,7 @@ function batchUpdateTransactions_(ids, updates, learnRule) {
         sheet.getRange(2, dateCol + 1, data.length - 1, 1).setNumberFormat('@');
       }
       sheet.getRange(2, 1, data.length - 1, headers.length).setValues(data.slice(1));
+      invalidateBootstrapCache_();
     }
 
     if (learnRule && updatedList.length > 0) {
@@ -1923,6 +2163,7 @@ function batchDeleteTransactions_(ids) {
         sheet.getRange(2, 1, keptRows.length, headers.length).setValues(keptRows);
         sheet.deleteRows(keptRows.length + 2, deletedCount);
       }
+      invalidateBootstrapCache_();
     }
 
     return { ok: true, deletedCount: deletedCount };
@@ -1935,9 +2176,13 @@ function replaceBudgets_(budgets) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.BUDGETS);
   if (sheet.getLastRow() > 1) sheet.getRange(2, 1, sheet.getLastRow() - 1, 3).clearContent();
   if (budgets.length) {
-    const rows = budgets.map(function (b) { return [b.category, Number(b.monthly_limit_hkd) || 0, Number(b.alert_threshold_pct) || 80]; });
+    const rows = budgets.map(function (b) {
+      const thresh = Math.min(100, Math.max(10, Number(b.alert_threshold_pct) || 80));
+      return [b.category, Number(b.monthly_limit_hkd) || 0, thresh];
+    });
     sheet.getRange(2, 1, rows.length, 3).setValues(rows);
   }
+  invalidateBootstrapCache_();
   return readObjects_(SHEETS.BUDGETS);
 }
 
@@ -1962,41 +2207,78 @@ function replaceRecurring_(list) {
     sheet.getRange(2, 10, rows.length, 1).setNumberFormat('@');
     sheet.getRange(2, 1, rows.length, 10).setValues(rows);
   }
+  invalidateBootstrapCache_();
   return readObjects_(SHEETS.RECURRING);
 }
 
 function upsertRule_(rule) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RULES);
   const rows = readObjects_(SHEETS.RULES);
-  const patLower = String(rule.pattern || '').trim().toLowerCase();
+  const pat = String((rule && rule.pattern) || '').trim();
+  if (!pat) throw new Error('規則關鍵字不可為空');
+
+  const patLower = pat.toLowerCase();
+  const ruleType = (rule && rule.type) || 'expense';
+  const finalCat = ruleType === 'transfer'
+    ? '內部轉帳'
+    : (ruleType === 'income' ? '收入' : (ruleType === 'investment' ? '投資儲蓄' : ((rule && rule.category) || '其他')));
+  const matchType = (rule && (rule.match_type === 'exact' || rule.match_type === 'regex')) ? rule.match_type : 'contains';
+  const normName = String((rule && rule.normalized_name) || pat).trim() || pat;
   const now = new Date().toISOString();
-  for (let i = 0; i < rows.length; i++) {
-    if (String(rows[i].pattern).toLowerCase() === patLower) {
-      sheet.getRange(i + 2, 4, 1, 5).setValues([[rule.category, rule.type || 'expense', rule.normalized_name || rule.pattern, (Number(rows[i].hit_count) || 0) + 1, now]]);
-      return readObjects_(SHEETS.RULES);
+
+  let hitIdx = -1;
+  let matchedById = false;
+  if (rule && rule.id) {
+    for (let i = 0; i < rows.length; i++) {
+      if (String(rows[i].id || '') === String(rule.id)) {
+        hitIdx = i;
+        matchedById = true;
+        break;
+      }
     }
   }
+  if (hitIdx === -1) {
+    for (let i = 0; i < rows.length; i++) {
+      if (String(rows[i].pattern || '').trim().toLowerCase() === patLower) {
+        hitIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (hitIdx !== -1) {
+    const prevHits = Number(rows[hitIdx].hit_count) || 0;
+    const nextHits = matchedById ? prevHits : prevHits + 1;
+    sheet.getRange(hitIdx + 2, 2, 1, 7).setValues([[pat, matchType, finalCat, ruleType, normName, nextHits, now]]);
+    invalidateBootstrapCache_();
+    return readObjects_(SHEETS.RULES);
+  }
+
   appendObject_(SHEETS.RULES, {
     id: 'rule_' + Utilities.getUuid().slice(0, 6),
-    pattern: rule.pattern,
-    match_type: rule.match_type || 'contains',
-    category: rule.category,
-    type: rule.type || 'expense',
-    normalized_name: rule.normalized_name || rule.pattern,
-    hit_count: 1,
+    pattern: pat,
+    match_type: matchType,
+    category: finalCat,
+    type: ruleType,
+    normalized_name: normName,
+    hit_count: (rule && rule.hit_count !== undefined) ? (Number(rule.hit_count) || 1) : 1,
     updated_at: now
   });
+  invalidateBootstrapCache_();
   return readObjects_(SHEETS.RULES);
 }
 
 function deleteRule_(id, pattern) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RULES);
   const data = sheet.getDataRange().getValues();
+  let deleted = false;
   for (let r = data.length - 1; r >= 1; r--) {
     if ((id && data[r][0] === id) || (pattern && data[r][1] === pattern)) {
       sheet.deleteRow(r + 1);
+      deleted = true;
     }
   }
+  if (deleted) invalidateBootstrapCache_();
 }
 
 function incrementRuleHit_(id) {
@@ -2081,6 +2363,7 @@ function saveNotificationSettings_(payload) {
       [TG_PROPS.ENABLED]: 'false',
       [TG_PROPS.BUDGET_ALERT_ENABLED]: 'false'
     });
+    invalidateBootstrapCache_();
     return { ok: true, notifications: getNotificationSettingsSummary_() };
   }
 
@@ -2129,6 +2412,7 @@ function saveNotificationSettings_(payload) {
   if (Object.keys(updates).length > 0) {
     props.setProperties(updates);
   }
+  invalidateBootstrapCache_();
 
   return { ok: true, notifications: getNotificationSettingsSummary_() };
 }
@@ -2240,6 +2524,8 @@ function notifyNewTransactionIfEnabled_(tx) {
     header = '⚠️ <b>待核對自動入帳</b>';
   } else if (tx.type === 'income') {
     header = '💰 <b>自動入帳（收入）</b>';
+  } else if (tx.type === 'investment') {
+    header = '📈 <b>自動入帳（投資儲蓄）</b>';
   } else if (tx.type === 'transfer') {
     header = '🔄 <b>自動入帳（內部轉帳）</b>';
   }
@@ -2281,9 +2567,11 @@ function checkAndNotifyBudgetAlert_(tx) {
 
   const budgets = readObjects_(SHEETS.BUDGETS);
   let limit = 0;
+  let warnThreshold = 80;
   for (let i = 0; i < budgets.length; i++) {
     if (budgets[i].category === tx.category) {
       limit = Number(budgets[i].monthly_limit_hkd) || 0;
+      warnThreshold = Math.min(100, Math.max(1, Number(budgets[i].alert_threshold_pct) || 80));
       break;
     }
   }
@@ -2294,9 +2582,9 @@ function checkAndNotifyBudgetAlert_(tx) {
   const spent = SharedCore.summarizeNetSpend(allTx, ym, tx.category).total;
 
   const pct = (spent / limit) * 100;
-  if (pct < 80) return;
+  if (pct < warnThreshold) return;
 
-  const level = pct >= 100 ? 100 : 80;
+  const level = pct >= 100 ? 100 : warnThreshold;
   let sentMap = {};
   try {
     sentMap = JSON.parse(props.getProperty(TG_PROPS.BUDGET_ALERTS_SENT) || '{}') || {};
@@ -2324,7 +2612,7 @@ function checkAndNotifyBudgetAlert_(tx) {
 
   monthSent[key] = true;
   if (level >= 100) {
-    monthSent[tx.category + ':80'] = true;
+    monthSent[tx.category + ':' + warnThreshold] = true;
   }
   const nextSentMap = {};
   nextSentMap[ym] = monthSent;

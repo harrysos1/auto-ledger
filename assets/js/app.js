@@ -39,6 +39,8 @@ async function loadInitialData() {
     state.fxRates = data.fxRates || getDefaultFxRates();
     state.notifications = data.notifications || getDefaultNotificationSettings();
     state.capabilities = data.capabilities || { hasGemini: false };
+    state.loadedSince = data.loadedSince || '';
+    state.hasOlderTransactions = Boolean(data.hasOlderTransactions);
     updateTopbarChrome();
     renderCurrentView();
     if (data.offlineFallback) {
@@ -49,7 +51,38 @@ async function loadInitialData() {
   }
 }
 
-registerAppHandlers({ renderCurrentView, loadInitialData });
+async function ensureHistoryLoaded(targetStartDate) {
+  if (
+    state.mode !== 'live' ||
+    !state.hasOlderTransactions ||
+    !targetStartDate ||
+    !state.loadedSince ||
+    state.loadedSince === 'all'
+  ) {
+    return;
+  }
+  const isAll = targetStartDate === 'all';
+  if (!isAll && targetStartDate >= state.loadedSince) {
+    return;
+  }
+  try {
+    const res = await LedgerApi.loadTransactionsByRange(isAll ? '' : targetStartDate, state.loadedSince);
+    const existingIds = new Set(state.transactions.map((t) => t.id));
+    const extras = (res.transactions || []).filter((t) => t && !existingIds.has(t.id));
+    if (extras.length > 0) {
+      state.transactions = [...state.transactions, ...extras].sort((a, b) =>
+        String(b.timestamp || b.date || '').localeCompare(String(a.timestamp || a.date || ''))
+      );
+      updateTopbarChrome();
+    }
+    state.loadedSince = targetStartDate;
+    if (isAll) state.hasOlderTransactions = false;
+  } catch (err) {
+    showToast(`載入較早帳目失敗：${err.message}`, 'error');
+  }
+}
+
+registerAppHandlers({ renderCurrentView, loadInitialData, ensureHistoryLoaded });
 
 async function handleManualSync() {
   if (state.isSyncing) return;
@@ -85,29 +118,40 @@ async function handleManualSync() {
   }
 }
 
-async function initPinGate() {
+function initPinGate() {
   const cfg = getStoredConfig();
-  if (!cfg.pinHash) return;
+  if (!cfg.pinHash) return Promise.resolve();
 
   const overlay = document.getElementById('pin-overlay');
-  overlay.classList.add('open');
   const input = document.getElementById('pin-unlock-input');
   const errEl = document.getElementById('pin-error');
+  const unlockBtn = document.getElementById('pin-unlock-btn');
+  errEl.textContent = '';
+  input.value = '';
+  overlay.classList.add('open');
+  setTimeout(() => input.focus(), 40);
 
-  const attemptUnlock = async () => {
-    const hashed = await hashPin(input.value.trim());
-    if (hashed === cfg.pinHash) {
-      overlay.classList.remove('open');
-      errEl.textContent = '';
-    } else {
-      errEl.textContent = 'PIN 碼不正確，請再試';
-      input.value = '';
-    }
-  };
+  return new Promise((resolve) => {
+    const attemptUnlock = async () => {
+      const hashed = await hashPin(input.value.trim());
+      if (hashed === cfg.pinHash) {
+        unlockBtn.removeEventListener('click', attemptUnlock);
+        input.removeEventListener('keydown', onKeyDown);
+        overlay.classList.remove('open');
+        errEl.textContent = '';
+        resolve();
+      } else {
+        errEl.textContent = 'PIN 碼不正確，請再試';
+        input.value = '';
+        input.focus();
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Enter') attemptUnlock();
+    };
 
-  document.getElementById('pin-unlock-btn').addEventListener('click', attemptUnlock);
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') attemptUnlock();
+    unlockBtn.addEventListener('click', attemptUnlock);
+    input.addEventListener('keydown', onKeyDown);
   });
 }
 
@@ -139,17 +183,18 @@ function applyHashSetup() {
 
 document.addEventListener('DOMContentLoaded', async () => {
   registerServiceWorker();
-  const hashSetup = applyHashSetup();
   await initPinGate();
+  const hashSetup = applyHashSetup();
 
   document.querySelectorAll('[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => setView(btn.dataset.view));
   });
 
-  document.getElementById('btn-prev-month').addEventListener('click', () => {
+  document.getElementById('btn-prev-month').addEventListener('click', async () => {
     state.yearMonth = shiftMonth(state.yearMonth, -1);
     state.selectedTxIds.clear();
     updateTopbarChrome();
+    await ensureHistoryLoaded(`${shiftMonth(state.yearMonth, -5)}-01`);
     renderCurrentView();
   });
 
