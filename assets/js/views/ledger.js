@@ -1,0 +1,584 @@
+import {
+  CATEGORIES,
+  PAYMENT_SOURCES,
+  formatHKD,
+  formatHktTime,
+  getCategoryMeta,
+  getSourceMeta,
+  renderCategoryIcon
+} from '../config.js';
+import { calculateNetShare } from '../parser-core.js';
+import { LedgerApi } from '../api.js';
+import {
+  escapeHtml,
+  exitBatchMode,
+  isPendingOctopusAmount,
+  renderCurrentView,
+  showToast,
+  state,
+  updateTopbarChrome
+} from '../state.js';
+import {
+  closeModal,
+  openConfirmModal,
+  openEditModal,
+  openModal
+} from '../components/modals.js';
+
+function getFilteredTransactions() {
+  const f = state.filters;
+  const q = f.search.trim().toLowerCase();
+
+  return state.transactions.filter((t) => {
+    if (!(t.date || '').startsWith(state.yearMonth)) return false;
+    if (!f.showTransfers && t.type === 'transfer') return false;
+    if (f.onlyReview && t.status !== 'needs_review') return false;
+    if (f.onlySplit && !(Number(t.recovered_hkd) > 0)) return false;
+    if (f.category !== 'all' && t.category !== f.category) return false;
+    if (f.source !== 'all' && t.source !== f.source) return false;
+    if (q) {
+      const hay = `${t.merchant || ''} ${t.merchant_raw || ''} ${t.note || ''} ${t.category || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+export function renderLedger(root) {
+  const rows = getFilteredTransactions();
+  const f = state.filters;
+  const visibleIds = new Set(rows.map((r) => r.id));
+
+  // Keep selected set pruned to currently visible filtered transactions
+  for (const id of Array.from(state.selectedTxIds)) {
+    if (!visibleIds.has(id)) state.selectedTxIds.delete(id);
+  }
+  document.body.classList.toggle('batch-mode-active', state.batchMode);
+
+  const reviewRows = rows.filter((r) => r.status === 'needs_review');
+  const approvableReviewRows = reviewRows.filter((r) => !isPendingOctopusAmount(r));
+
+  // Group by date
+  const groups = new Map();
+  for (const t of rows) {
+    const d = t.date || '未知日期';
+    if (!groups.has(d)) groups.set(d, []);
+    groups.get(d).push(t);
+  }
+  const sortedDates = Array.from(groups.keys()).sort((a, b) => b.localeCompare(a));
+
+  const catOptions = ['<option value="all">全部分類</option>']
+    .concat(CATEGORIES.map((c) => `<option value="${c.id}" ${f.category === c.id ? 'selected' : ''}>${c.label}</option>`))
+    .concat([`<option value="收入" ${f.category === '收入' ? 'selected' : ''}>收入</option>`])
+    .concat([`<option value="內部轉帳" ${f.category === '內部轉帳' ? 'selected' : ''}>內部轉帳</option>`])
+    .join('');
+
+  const srcOptions = ['<option value="all">全部來源</option>']
+    .concat(Object.values(PAYMENT_SOURCES).map((s) => `<option value="${s.id}" ${f.source === s.id ? 'selected' : ''}>${s.label}</option>`))
+    .join('');
+
+  const batchBannerHtml = state.batchMode
+    ? `
+      <div class="batch-toolbar">
+        <div class="batch-toolbar-left">
+          <span>批量管理模式</span>
+          <span class="tag aa num">已選 ${state.selectedTxIds.size} / ${rows.length} 筆</span>
+        </div>
+        <div class="batch-toolbar-actions">
+          <button id="btn-batch-select-all" class="btn btn-sm" type="button">全選目前列表</button>
+          ${approvableReviewRows.length > 0 ? `<button id="btn-batch-select-review" class="btn btn-sm" type="button">全選待核對 (${approvableReviewRows.length})</button>` : ''}
+          <button id="btn-batch-clear" class="btn btn-sm" type="button">取消全選</button>
+          <button id="btn-batch-exit" class="btn btn-sm" type="button">退出批量</button>
+        </div>
+      </div>
+    `
+    : (f.onlyReview && approvableReviewRows.length > 0
+        ? `
+          <div class="batch-toolbar">
+            <div class="batch-toolbar-left">
+              <span>目前有 <strong>${approvableReviewRows.length} 筆</strong> 待核對帳目，可單行按 ✓ 快速確認，或進入批量核對。</span>
+            </div>
+            <button id="btn-enter-batch-review" class="btn btn-sm btn-primary" type="button">一鍵全選批量核對</button>
+          </div>
+        `
+        : '');
+
+  const listHtml = sortedDates.length
+    ? sortedDates
+        .map((dateStr) => {
+          const items = groups.get(dateStr);
+          const dayExpense = items
+            .filter((i) => i.type === 'expense')
+            .reduce((acc, i) => acc + (i.my_share_hkd ?? i.amount_hkd ?? 0), 0);
+
+          return `
+          <div class="tx-day-group">
+            <div class="tx-day-header">
+              <span>${dateStr}</span>
+              <span class="num">${dayExpense > 0 ? `當日支出 ${formatHKD(dayExpense)}` : ''}</span>
+            </div>
+            <div class="tx-list">
+              ${items
+                .map((t) => {
+                  const catMeta = getCategoryMeta(t.category);
+                  const srcMeta = getSourceMeta(t.source);
+                  const net = t.my_share_hkd ?? calculateNetShare(t.amount_hkd, t.recovered_hkd);
+                  const isSplit = Number(t.recovered_hkd) > 0;
+                  const isFx = t.currency && t.currency !== 'HKD';
+                  const timeStr = formatHktTime(t.timestamp);
+                  const isSelected = state.batchMode && state.selectedTxIds.has(t.id);
+                  const pendingOctopus = isPendingOctopusAmount(t);
+
+                  let amtStr = `-${formatHKD(net)}`;
+                  let amtClass = '';
+                  if (pendingOctopus) {
+                    amtStr = '待補銀碼';
+                    amtClass = 'pending-amount';
+                  } else if (t.type === 'income') {
+                    amtStr = `+${formatHKD(t.amount_hkd)}`;
+                    amtClass = 'income';
+                  } else if (t.type === 'transfer') {
+                    amtStr = `${formatHKD(t.amount_hkd)}`;
+                    amtClass = 'transfer';
+                  } else if (t.type === 'refund') {
+                    amtStr = `+${formatHKD(net)}`;
+                    amtClass = 'income';
+                  }
+
+                  return `
+                  <div class="tx-row ${t.status === 'needs_review' ? 'needs-review' : ''} ${isSelected ? 'selected' : ''}" data-tx-id="${escapeHtml(t.id)}">
+                    <div class="tx-left">
+                      ${
+                        state.batchMode
+                          ? `<span class="tx-checkbox" aria-hidden="true">
+                               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
+                             </span>`
+                          : ''
+                      }
+                      <div class="tx-icon" style="background:${catMeta.bg};color:${catMeta.color};">
+                        ${renderCategoryIcon(t.category, 18)}
+                      </div>
+                      <div class="tx-info">
+                        <div class="tx-merchant">
+                          <span>${escapeHtml(t.merchant)}</span>
+                          ${pendingOctopus ? '<span class="tag pending-amount">待補金額</span>' : (t.status === 'needs_review' ? '<span class="tag review">待核對</span>' : '')}
+                          ${isSplit ? '<span class="tag aa">AA 拆帳</span>' : ''}
+                          ${t.type === 'transfer' ? '<span class="tag transfer">內部轉帳</span>' : ''}
+                        </div>
+                        <div class="tx-meta">
+                          <span>${escapeHtml(t.category)}</span>
+                          <span>·</span>
+                          <span>${escapeHtml(srcMeta.label)}</span>
+                          ${timeStr ? `<span>· ${timeStr}</span>` : ''}
+                          ${isFx ? `<span class="tag fx">${escapeHtml(t.currency)} ${Number(t.amount_orig).toLocaleString()}</span>` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <div class="tx-right-wrap">
+                      <div class="tx-right">
+                        <div class="tx-amount num ${amtClass}">${amtStr}</div>
+                        ${
+                          isSplit
+                            ? `<div class="tx-sub-amount num"><span class="strike">${formatHKD(t.amount_hkd, { decimals: 0 })}</span>實付</div>`
+                            : ''
+                        }
+                      </div>
+                      ${
+                        !state.batchMode && t.status === 'needs_review' && !pendingOctopus
+                          ? `<button class="tx-quick-approve" data-quick-approve="${escapeHtml(t.id)}" type="button" title="一鍵確認核對" aria-label="一鍵確認核對">
+                               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><polyline points="20 6 9 17 4 12"/></svg>
+                             </button>`
+                          : ''
+                      }
+                    </div>
+                  </div>
+                `;
+                })
+                .join('')}
+            </div>
+          </div>
+        `;
+        })
+        .join('')
+    : `<div class="card empty-state">找不到符合篩選條件的帳目，試下清除搜尋或切換月份。</div>`;
+
+  const selectedRows = rows.filter((r) => state.selectedTxIds.has(r.id));
+  const selectedSum = selectedRows.reduce((acc, r) => acc + (Number(r.my_share_hkd ?? r.amount_hkd) || 0), 0);
+
+  const batchActionBarHtml =
+    state.batchMode && selectedRows.length > 0
+      ? `
+        <div class="batch-action-bar">
+          <div class="batch-action-bar-inner">
+            <div style="font-size:13px;font-weight:600;">
+              已選 <strong class="num">${selectedRows.length}</strong> 筆
+              <span class="num" style="color:var(--text-muted);margin-left:6px;">合計 ${formatHKD(selectedSum, { decimals: 0 })}</span>
+            </div>
+            <div class="batch-action-btns">
+              <button id="btn-batch-approve" class="btn btn-sm btn-primary" type="button">✓ 批量確認</button>
+              <button id="btn-batch-categorize" class="btn btn-sm" type="button">改分類 / 類型</button>
+              <button id="btn-batch-delete" class="btn btn-sm btn-danger" type="button">刪除</button>
+            </div>
+          </div>
+        </div>
+      `
+      : '';
+
+  root.innerHTML = `
+    <div class="card filter-bar">
+      <div class="search-row">
+        <input id="ledger-search" class="input search-input" type="search" placeholder="搜尋商戶、分類或備註..." value="${escapeHtml(f.search)}" />
+        <select id="ledger-cat-filter" class="input">${catOptions}</select>
+        <select id="ledger-src-filter" class="input">${srcOptions}</select>
+      </div>
+      <div class="chip-row">
+        <button class="chip ${f.onlyReview ? 'active' : ''}" id="chip-review" type="button">只看待核對</button>
+        <button class="chip ${f.onlySplit ? 'active' : ''}" id="chip-split" type="button">只看 AA 拆帳</button>
+        <button class="chip ${f.showTransfers ? 'active' : ''}" id="chip-transfers" type="button">顯示八達通增值/轉帳</button>
+        <button class="chip ${state.batchMode ? 'active' : ''}" id="chip-batch-mode" type="button">批量管理</button>
+        <button class="chip" id="chip-reset-filters" type="button">重設篩選</button>
+      </div>
+    </div>
+    ${batchBannerHtml}
+    <div style="${state.batchMode && selectedRows.length > 0 ? 'padding-bottom:84px;' : ''}">
+      ${listHtml}
+    </div>
+    ${batchActionBarHtml}
+  `;
+
+  document.getElementById('ledger-search').addEventListener('input', (e) => {
+    state.filters.search = e.target.value;
+    renderLedgerListOnly();
+  });
+  document.getElementById('ledger-cat-filter').addEventListener('change', (e) => {
+    state.filters.category = e.target.value;
+    renderLedger(root);
+  });
+  document.getElementById('ledger-src-filter').addEventListener('change', (e) => {
+    state.filters.source = e.target.value;
+    renderLedger(root);
+  });
+  document.getElementById('chip-review').addEventListener('click', () => {
+    state.filters.onlyReview = !state.filters.onlyReview;
+    renderLedger(root);
+  });
+  document.getElementById('chip-split').addEventListener('click', () => {
+    state.filters.onlySplit = !state.filters.onlySplit;
+    renderLedger(root);
+  });
+  document.getElementById('chip-transfers').addEventListener('click', () => {
+    state.filters.showTransfers = !state.filters.showTransfers;
+    renderLedger(root);
+  });
+  document.getElementById('chip-batch-mode').addEventListener('click', () => {
+    if (state.batchMode) {
+      exitBatchMode();
+    } else {
+      state.batchMode = true;
+      state.selectedTxIds.clear();
+    }
+    renderLedger(root);
+  });
+  document.getElementById('chip-reset-filters').addEventListener('click', () => {
+    state.filters = { search: '', category: 'all', source: 'all', onlyReview: false, onlySplit: false, showTransfers: true };
+    exitBatchMode();
+    renderLedger(root);
+  });
+
+  const enterBatchReviewBtn = document.getElementById('btn-enter-batch-review');
+  if (enterBatchReviewBtn) {
+    enterBatchReviewBtn.addEventListener('click', () => {
+      state.batchMode = true;
+      state.selectedTxIds = new Set(approvableReviewRows.map((r) => r.id));
+      renderLedger(root);
+    });
+  }
+
+  const selectAllBtn = document.getElementById('btn-batch-select-all');
+  if (selectAllBtn) {
+    selectAllBtn.addEventListener('click', () => {
+      state.selectedTxIds = new Set(rows.map((r) => r.id));
+      renderLedger(root);
+    });
+  }
+  const selectReviewBtn = document.getElementById('btn-batch-select-review');
+  if (selectReviewBtn) {
+    selectReviewBtn.addEventListener('click', () => {
+      state.selectedTxIds = new Set(approvableReviewRows.map((r) => r.id));
+      renderLedger(root);
+    });
+  }
+  const clearSelBtn = document.getElementById('btn-batch-clear');
+  if (clearSelBtn) {
+    clearSelBtn.addEventListener('click', () => {
+      state.selectedTxIds.clear();
+      renderLedger(root);
+    });
+  }
+  const exitBatchBtn = document.getElementById('btn-batch-exit');
+  if (exitBatchBtn) {
+    exitBatchBtn.addEventListener('click', () => {
+      exitBatchMode();
+      renderLedger(root);
+    });
+  }
+
+  const approveBatchBtn = document.getElementById('btn-batch-approve');
+  if (approveBatchBtn) {
+    approveBatchBtn.addEventListener('click', () => {
+      openBatchApproveModal(Array.from(state.selectedTxIds));
+    });
+  }
+  const catBatchBtn = document.getElementById('btn-batch-categorize');
+  if (catBatchBtn) {
+    catBatchBtn.addEventListener('click', () => {
+      openBatchCategorizeModal(Array.from(state.selectedTxIds));
+    });
+  }
+  const delBatchBtn = document.getElementById('btn-batch-delete');
+  if (delBatchBtn) {
+    delBatchBtn.addEventListener('click', () => {
+      confirmBatchDelete(Array.from(state.selectedTxIds));
+    });
+  }
+
+  bindTxRowClicks();
+}
+
+function renderLedgerListOnly() {
+  const root = document.getElementById('view-root');
+  const activeId = document.activeElement?.id;
+  const selStart = document.activeElement?.selectionStart;
+  renderLedger(root);
+  if (activeId === 'ledger-search') {
+    const el = document.getElementById('ledger-search');
+    if (el) {
+      el.focus();
+      if (selStart !== undefined) el.setSelectionRange(selStart, selStart);
+    }
+  }
+}
+
+function bindTxRowClicks() {
+  document.querySelectorAll('[data-quick-approve]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.quickApprove;
+      btn.disabled = true;
+      try {
+        const res = await LedgerApi.updateTransaction(id, { status: 'verified' }, false, state.fxRates);
+        const idx = state.transactions.findIndex((item) => item.id === id);
+        if (idx !== -1 && res.transaction) state.transactions[idx] = res.transaction;
+        updateTopbarChrome();
+        renderCurrentView();
+        showToast('已確認核對該筆帳目');
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message || '確認失敗', 'error');
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-tx-id]').forEach((row) => {
+    row.addEventListener('click', () => {
+      const id = row.dataset.txId;
+      if (state.batchMode) {
+        if (state.selectedTxIds.has(id)) state.selectedTxIds.delete(id);
+        else state.selectedTxIds.add(id);
+        renderLedger(document.getElementById('view-root'));
+        return;
+      }
+      const tx = state.transactions.find((t) => t.id === id);
+      if (tx) openEditModal(tx);
+    });
+  });
+}
+
+function mergeBatchUpdatedTransactions(updatedList) {
+  if (!Array.isArray(updatedList)) return;
+  const byId = new Map(updatedList.map((t) => [t.id, t]));
+  state.transactions = state.transactions.map((t) => byId.get(t.id) || t);
+}
+
+function openBatchApproveModal(ids) {
+  if (!ids.length) return;
+  const txById = new Map(state.transactions.map((t) => [t.id, t]));
+  const approvableIds = ids.filter((id) => !isPendingOctopusAmount(txById.get(id)));
+  const skippedPendingCount = ids.length - approvableIds.length;
+  if (!approvableIds.length) {
+    showToast('請先點擊待補金額帳目輸入銀碼，再核對', 'error');
+    return;
+  }
+
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">批量確認核對 (${approvableIds.length} 筆)</h3>
+      <button id="modal-close" class="icon-btn" type="button">✕</button>
+    </div>
+    <p style="margin:0 0 14px;font-size:13px;line-height:1.55;color:var(--text-secondary);">
+      將所選的 <strong>${approvableIds.length} 筆</strong> 帳目標記為「已核對」，保留各自現有的分類與類型。
+    </p>
+    ${
+      skippedPendingCount > 0
+        ? `<div class="pending-amount-banner" style="margin-bottom:14px;">已自動略過 ${skippedPendingCount} 筆待補金額八達通草稿（請先點擊補填實數）。</div>`
+        : ''
+    }
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);margin-bottom:18px;cursor:pointer;">
+      <input id="batch-approve-learn" type="checkbox" />
+      同時記住這些商戶的分類規則（僅套用於支出／轉帳）
+    </label>
+    <div style="display:flex;gap:10px;">
+      <button id="btn-batch-approve-cancel" class="btn" style="flex:1;" type="button">取消</button>
+      <button id="btn-batch-approve-go" class="btn btn-primary" style="flex:1;" type="button">確認標記已核對</button>
+    </div>
+  `);
+
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+  document.getElementById('btn-batch-approve-cancel').addEventListener('click', closeModal);
+  document.getElementById('btn-batch-approve-go').addEventListener('click', async () => {
+    const goBtn = document.getElementById('btn-batch-approve-go');
+    goBtn.disabled = true;
+    goBtn.textContent = '處理中...';
+    try {
+      const learnRule = document.getElementById('batch-approve-learn').checked;
+      const res = await LedgerApi.batchUpdateTransactions(approvableIds, { status: 'verified' }, learnRule);
+      mergeBatchUpdatedTransactions(res.transactions);
+      if (res.rules) state.rules = res.rules;
+      exitBatchMode();
+      closeModal();
+      updateTopbarChrome();
+      renderCurrentView();
+      showToast(`已批量確認 ${res.updatedCount ?? approvableIds.length} 筆帳目`);
+    } catch (err) {
+      goBtn.disabled = false;
+      goBtn.textContent = '確認標記已核對';
+      showToast(err.message || '批量確認失敗', 'error');
+    }
+  });
+}
+
+function openBatchCategorizeModal(ids) {
+  if (!ids.length) return;
+  let pickedType = 'keep';
+  let pickedCat = '餐飲';
+
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">批量修改分類 / 類型 (${ids.length} 筆)</h3>
+      <button id="modal-close" class="icon-btn" type="button">✕</button>
+    </div>
+
+    <div style="margin-bottom:14px;">
+      <div class="field-label" style="margin-bottom:8px;">帳目類型</div>
+      <div class="chip-row">
+        <button class="chip active" data-btype="keep" type="button">維持原本類型</button>
+        <button class="chip" data-btype="expense" type="button">支出</button>
+        <button class="chip" data-btype="transfer" type="button">內部轉帳</button>
+        <button class="chip" data-btype="income" type="button">收入</button>
+        <button class="chip" data-btype="refund" type="button">退款</button>
+      </div>
+    </div>
+
+    <div id="batch-cat-section" style="margin-bottom:14px;">
+      <div class="field-label" style="margin-bottom:8px;">目標分類</div>
+      <div class="chip-row">
+        ${CATEGORIES.map((c) => `<button class="chip ${pickedCat === c.id ? 'active' : ''}" data-bcat="${c.id}" type="button">${c.label}</button>`).join('')}
+      </div>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:18px;">
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);cursor:pointer;">
+        <input id="batch-cat-verify" type="checkbox" checked />
+        同時標記為已核對
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);cursor:pointer;">
+        <input id="batch-cat-learn" type="checkbox" />
+        記住這些商戶的新分類規則（下次自動套用）
+      </label>
+    </div>
+
+    <div style="display:flex;gap:10px;">
+      <button id="btn-batch-cat-cancel" class="btn" style="flex:1;" type="button">取消</button>
+      <button id="btn-batch-cat-go" class="btn btn-primary" style="flex:1;" type="button">套用至 ${ids.length} 筆</button>
+    </div>
+  `);
+
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+  document.getElementById('btn-batch-cat-cancel').addEventListener('click', closeModal);
+
+  document.querySelectorAll('[data-btype]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      pickedType = btn.dataset.btype;
+      document.querySelectorAll('[data-btype]').forEach((b) => b.classList.toggle('active', b === btn));
+      const catSec = document.getElementById('batch-cat-section');
+      catSec.style.display = pickedType === 'transfer' || pickedType === 'income' ? 'none' : 'block';
+    });
+  });
+
+  document.querySelectorAll('[data-bcat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      pickedCat = btn.dataset.bcat;
+      document.querySelectorAll('[data-bcat]').forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  document.getElementById('btn-batch-cat-go').addEventListener('click', async () => {
+    const goBtn = document.getElementById('btn-batch-cat-go');
+    goBtn.disabled = true;
+    goBtn.textContent = '更新中...';
+    try {
+      const updates = {};
+      if (pickedType !== 'keep') updates.type = pickedType;
+      if (pickedType === 'transfer') updates.category = '內部轉帳';
+      else if (pickedType === 'income') updates.category = '收入';
+      else updates.category = pickedCat;
+
+      if (document.getElementById('batch-cat-verify').checked) {
+        updates.status = 'verified';
+      }
+      const learnRule = document.getElementById('batch-cat-learn').checked;
+      const res = await LedgerApi.batchUpdateTransactions(ids, updates, learnRule);
+      mergeBatchUpdatedTransactions(res.transactions);
+      if (res.rules) state.rules = res.rules;
+      exitBatchMode();
+      closeModal();
+      updateTopbarChrome();
+      renderCurrentView();
+      showToast(`已批量更新 ${res.updatedCount ?? ids.length} 筆帳目`);
+    } catch (err) {
+      goBtn.disabled = false;
+      goBtn.textContent = `套用至 ${ids.length} 筆`;
+      showToast(err.message || '批量更新失敗', 'error');
+    }
+  });
+}
+
+function confirmBatchDelete(ids) {
+  if (!ids.length) return;
+  const targets = state.transactions.filter((t) => ids.includes(t.id));
+  const totalHkd = targets.reduce((acc, t) => acc + (Number(t.my_share_hkd ?? t.amount_hkd) || 0), 0);
+  const sampleNames = targets
+    .slice(0, 3)
+    .map((t) => t.merchant || '未知商戶')
+    .join('、') + (targets.length > 3 ? ` 等 ${targets.length} 筆` : '');
+
+  openConfirmModal({
+    title: `確認批量刪除 ${ids.length} 筆帳目？`,
+    message: '刪除後將會從帳本與統計報表中永久移除，無法復原。',
+    detailsHtml: `
+      <div class="confirm-summary-row"><span class="confirm-summary-label">筆數</span><span class="confirm-summary-val num">${ids.length} 筆</span></div>
+      <div class="confirm-summary-row"><span class="confirm-summary-label">包含項目</span><span class="confirm-summary-val">${escapeHtml(sampleNames)}</span></div>
+      <div class="confirm-summary-row"><span class="confirm-summary-label">合計金額</span><span class="confirm-summary-val num">${formatHKD(totalHkd)}</span></div>
+    `,
+    confirmLabel: `確認刪除 (${ids.length} 筆)`,
+    onConfirm: async () => {
+      const res = await LedgerApi.batchDeleteTransactions(ids);
+      const idSet = new Set(ids);
+      state.transactions = state.transactions.filter((item) => !idSet.has(item.id));
+      exitBatchMode();
+      updateTopbarChrome();
+      renderCurrentView();
+      showToast(`已批量刪除 ${res.deletedCount ?? ids.length} 筆帳目`);
+    }
+  });
+}

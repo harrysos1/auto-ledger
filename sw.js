@@ -1,4 +1,4 @@
-const CACHE_NAME = 'auto-ledger-v10';
+const CACHE_NAME = 'auto-ledger-v11';
 const STATIC_ASSETS = [
   './',
   './index.html',
@@ -11,6 +11,12 @@ const STATIC_ASSETS = [
   './assets/js/api.js',
   './assets/js/charts.js',
   './assets/js/exporter.js',
+  './assets/js/state.js',
+  './assets/js/components/modals.js',
+  './assets/js/views/overview.js',
+  './assets/js/views/ledger.js',
+  './assets/js/views/analytics.js',
+  './assets/js/views/settings.js',
   './assets/js/app.js',
   './assets/icons/icon-192.png',
   './assets/icons/icon-512.png',

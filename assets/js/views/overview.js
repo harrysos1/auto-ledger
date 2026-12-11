@@ -1,0 +1,255 @@
+import { CATEGORIES, formatHKD, getCategoryMeta, renderCategoryIcon } from '../config.js';
+import { computeMonthlyStats, generateLocalInsights } from '../parser-core.js';
+import { LedgerApi } from '../api.js';
+import { renderCategoryDonut, renderDailyTrendChart } from '../charts.js';
+import { escapeHtml, renderCurrentView, setView, shiftMonth, showToast, state } from '../state.js';
+
+function renderSavingsRing(savingsRate) {
+  const clamped = Math.max(0, Math.min(100, savingsRate));
+  const r = 38;
+  const circ = 2 * Math.PI * r;
+  const offset = circ - (clamped / 100) * circ;
+  const color = savingsRate >= 20 ? '#10B981' : savingsRate > 0 ? '#F59E0B' : '#F43F5E';
+
+  return `
+    <div class="savings-ring-wrap">
+      <svg width="94" height="94" viewBox="0 0 94 94">
+        <circle cx="47" cy="47" r="${r}" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="8" />
+        <circle cx="47" cy="47" r="${r}" fill="none" stroke="${color}" stroke-width="8"
+          stroke-linecap="round" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}"
+          transform="rotate(-90 47 47)" />
+      </svg>
+      <div class="savings-ring-label">
+        <span class="savings-ring-pct num">${Math.round(savingsRate)}%</span>
+        <span class="savings-ring-sub">儲蓄率</span>
+      </div>
+    </div>
+  `;
+}
+
+export function renderOverview(root) {
+  const prevYm = shiftMonth(state.yearMonth, -1);
+  const stats = computeMonthlyStats(state.transactions, state.budgets, state.yearMonth);
+  const prevStats = computeMonthlyStats(state.transactions, state.budgets, prevYm);
+
+  let momHtml = `<span class="mom-badge neutral">暫無上月對比</span>`;
+  if (prevStats.totalExpense > 0) {
+    const deltaPct = Math.round(((stats.totalExpense - prevStats.totalExpense) / prevStats.totalExpense) * 100);
+    if (deltaPct > 0) {
+      momHtml = `<span class="mom-badge up">▲ 較上月 +${deltaPct}%</span>`;
+    } else if (deltaPct < 0) {
+      momHtml = `<span class="mom-badge down">▼ 較上月 ${deltaPct}%</span>`;
+    } else {
+      momHtml = `<span class="mom-badge neutral">與上月持平</span>`;
+    }
+  }
+
+  const insights =
+    state.liveInsights && state.liveInsights.yearMonth === state.yearMonth
+      ? state.liveInsights.items
+      : generateLocalInsights(stats, prevStats, state.transactions, state.budgets);
+
+  const reviewBanner =
+    stats.needsReviewCount > 0
+      ? `
+      <div class="review-banner">
+        <div class="review-banner-text">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
+          <span>有 <strong>${stats.needsReviewCount} 筆</strong> AI 自動分類信心度較低的帳目待你確認，確認後系統會自動記住商戶規則。</span>
+        </div>
+        <button id="btn-goto-review" class="btn btn-sm" type="button" style="border-color:rgba(245,158,11,0.45);color:#FCD34D;">立即核對</button>
+      </div>
+    `
+      : '';
+
+  const legendHtml = stats.categoryBreakdown.length
+    ? stats.categoryBreakdown
+        .map((c) => {
+          const meta = getCategoryMeta(c.category);
+          return `
+          <div class="legend-row" data-cat-jump="${escapeHtml(c.category)}">
+            <div class="legend-left">
+              <span class="legend-dot" style="background:${meta.color}"></span>
+              <span>${escapeHtml(c.category)}</span>
+            </div>
+            <div class="num" style="color:var(--text-secondary);">
+              <strong style="color:var(--text-primary);">${formatHKD(c.amount, { decimals: 0 })}</strong>
+              <span style="margin-left:6px;font-size:11px;">${c.pctOfExpense}%</span>
+            </div>
+          </div>
+        `;
+        })
+        .join('')
+    : `<div class="empty-state" style="padding:18px 0;">本月暫無支出紀錄</div>`;
+
+  // Budget items sorted by usage % desc
+  const budgetRows = CATEGORIES.map((cat) => {
+    const b = state.budgets.find((item) => item.category === cat.id);
+    const limit = b ? Number(b.monthly_limit_hkd) : 0;
+    const found = stats.categoryBreakdown.find((c) => c.category === cat.id);
+    const spent = found ? found.amount : 0;
+    const pct = limit > 0 ? Math.min(100, Math.round((spent / limit) * 100)) : 0;
+    const realPct = limit > 0 ? Math.round((spent / limit) * 100) : 0;
+    return { cat, limit, spent, pct, realPct };
+  })
+    .filter((r) => r.limit > 0 || r.spent > 0)
+    .sort((a, b) => b.realPct - a.realPct);
+
+  root.innerHTML = `
+    ${reviewBanner}
+    <div class="bento-hero">
+      <div class="card hero-card">
+        <div class="hero-top">
+          <div>
+            <div class="hero-label">本月個人淨支出 (${state.yearMonth})</div>
+            <div class="hero-amount num">${formatHKD(stats.totalExpense)}</div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              ${momHtml}
+              ${
+                stats.totalRecovered > 0
+                  ? `<span class="tag aa">已扣減 AA 代付 ${formatHKD(stats.totalRecovered, { decimals: 0 })}</span>`
+                  : ''
+              }
+            </div>
+          </div>
+          ${renderSavingsRing(stats.savingsRate)}
+        </div>
+
+        <div class="hero-stats-row">
+          <div>
+            <div class="mini-stat-label">本月收入</div>
+            <div class="mini-stat-val income num">${formatHKD(stats.totalIncome, { decimals: 0 })}</div>
+          </div>
+          <div>
+            <div class="mini-stat-label">本月淨結餘</div>
+            <div class="mini-stat-val num ${stats.netSavings >= 0 ? 'positive' : 'negative'}">${formatHKD(stats.netSavings, { signed: true, decimals: 0 })}</div>
+          </div>
+          <div>
+            <div class="mini-stat-label">內部轉帳 (不計支出)</div>
+            <div class="mini-stat-val num" style="color:var(--text-secondary);">${formatHKD(stats.transferTotal, { decimals: 0 })}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card insight-card">
+        <div class="card-header">
+          <h3 class="card-title">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#818CF8" stroke-width="2"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>
+            AI 消費洞察
+          </h3>
+          <button id="btn-refresh-insight" class="btn btn-sm" type="button">
+            ${state.mode === 'live' ? 'Gemini 深度分析' : '即時分析'}
+          </button>
+        </div>
+        <ul class="insight-list">
+          ${insights.map((line) => `<li class="insight-item"><span class="insight-bullet"></span><span>${escapeHtml(line)}</span></li>`).join('')}
+        </ul>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">分類支出佔比</h3>
+          <span class="card-subtitle">點擊圖例可篩選明細</span>
+        </div>
+        <div class="donut-wrap">
+          <div class="donut-canvas-wrap">
+            <canvas id="chart-donut"></canvas>
+            <div class="donut-center">
+              <span style="font-size:11px;color:var(--text-muted);">總計</span>
+              <span class="num" style="font-size:15px;font-weight:700;">${formatHKD(stats.totalExpense, { decimals: 0 })}</span>
+            </div>
+          </div>
+          <div class="donut-legend">${legendHtml}</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">每日消費趨勢</h3>
+          <span class="card-subtitle">${stats.count} 筆紀錄</span>
+        </div>
+        <div class="chart-box">
+          <canvas id="chart-daily"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">分類預算進度</h3>
+        <button id="btn-edit-budgets" class="btn btn-sm" type="button">調整預算</button>
+      </div>
+      <div class="budget-grid">
+        ${budgetRows
+          .map(({ cat, limit, spent, pct, realPct }) => {
+            const cls = realPct >= 100 ? 'over' : realPct >= (state.budgets.find((b) => b.category === cat.id)?.alert_threshold_pct || 80) ? 'warn' : 'safe';
+            return `
+            <div class="budget-item">
+              <div class="budget-top">
+                <span class="budget-cat">
+                  <span style="color:${cat.color};display:inline-flex;">${renderCategoryIcon(cat.id, 15)}</span>
+                  ${cat.label}
+                </span>
+                <span class="num" style="font-weight:600;color:${cls === 'over' ? '#FDA4AF' : 'var(--text-primary)'};">${limit > 0 ? `${realPct}%` : '無上限'}</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill ${cls}" style="width:${limit > 0 ? pct : 0}%"></div>
+              </div>
+              <div class="budget-foot num">
+                <span>已用 ${formatHKD(spent, { decimals: 0 })}</span>
+                <span>${limit > 0 ? `上限 ${formatHKD(limit, { decimals: 0 })}` : '點擊調整'}</span>
+              </div>
+            </div>
+          `;
+          })
+          .join('')}
+      </div>
+    </div>
+  `;
+
+  renderCategoryDonut(document.getElementById('chart-donut'), stats.categoryBreakdown, (cat) => {
+    state.filters.category = cat;
+    setView('ledger');
+  });
+  renderDailyTrendChart(document.getElementById('chart-daily'), stats.dailySeries);
+
+  const reviewBtn = document.getElementById('btn-goto-review');
+  if (reviewBtn) {
+    reviewBtn.addEventListener('click', () => {
+      state.filters.onlyReview = true;
+      setView('ledger');
+    });
+  }
+
+  document.querySelectorAll('[data-cat-jump]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.filters.category = el.dataset.catJump;
+      setView('ledger');
+    });
+  });
+
+  document.getElementById('btn-edit-budgets').addEventListener('click', () => {
+    setView('settings');
+  });
+
+  document.getElementById('btn-refresh-insight').addEventListener('click', async () => {
+    if (state.mode === 'live') {
+      try {
+        showToast('正在請 Gemini 分析本月消費習慣...');
+        const res = await LedgerApi.generateInsight(state.yearMonth);
+        if (res && Array.isArray(res.insights)) {
+          state.liveInsights = { yearMonth: state.yearMonth, items: res.insights };
+          renderCurrentView();
+          showToast('已更新 Gemini AI 洞察');
+        }
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    } else {
+      showToast('已重新計算本月即時消費洞察');
+      renderCurrentView();
+    }
+  });
+}

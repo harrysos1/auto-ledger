@@ -1,0 +1,134 @@
+import { formatHktDate, getCurrentHktYearMonth } from './config.js';
+import { getDefaultFxRates, getDefaultNotificationSettings } from './api.js';
+
+export function isPendingOctopusAmount(tx) {
+  return Boolean(tx && tx.source === 'octopus' && Number(tx.amount_hkd) === 0 && tx.status === 'needs_review');
+}
+
+export function currentYearMonth() {
+  return getCurrentHktYearMonth();
+}
+
+export function shiftMonth(ym, delta) {
+  const [y, m] = ym.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+export function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export const state = {
+  view: 'overview',
+  yearMonth: currentYearMonth(),
+  mode: 'demo',
+  transactions: [],
+  rules: [],
+  budgets: [],
+  recurring: [],
+  fxRates: getDefaultFxRates(),
+  notifications: getDefaultNotificationSettings(),
+  capabilities: { hasGemini: false },
+  liveInsights: null,
+  batchMode: false,
+  selectedTxIds: new Set(),
+  isSyncing: false,
+  filters: {
+    search: '',
+    category: 'all',
+    source: 'all',
+    onlyReview: false,
+    onlySplit: false,
+    showTransfers: true
+  },
+  exportRange: {
+    start: `${currentYearMonth()}-01`,
+    end: formatHktDate(new Date()),
+    category: 'all',
+    includeTransfers: false
+  }
+};
+
+export function exitBatchMode() {
+  state.batchMode = false;
+  state.selectedTxIds.clear();
+  document.body.classList.remove('batch-mode-active');
+}
+
+export function showToast(msg, type = 'success') {
+  const box = document.getElementById('toast-container');
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transition = 'opacity 0.2s';
+    setTimeout(() => el.remove(), 220);
+  }, 3000);
+}
+
+export function updateTopbarChrome() {
+  document.getElementById('current-month-label').textContent = state.yearMonth;
+  const dot = document.getElementById('mode-dot');
+  const txt = document.getElementById('mode-text');
+  dot.className = `mode-dot ${state.mode === 'live' ? 'live' : 'demo'}`;
+  txt.textContent = state.mode === 'live' ? 'Live Google Sheets' : 'Demo 預覽';
+
+  const reviewCount = state.transactions.filter(
+    (t) => (t.date || '').startsWith(state.yearMonth) && t.status === 'needs_review'
+  ).length;
+  const badge = document.getElementById('sidebar-review-badge');
+  if (reviewCount > 0) {
+    badge.style.display = 'inline-block';
+    badge.textContent = reviewCount;
+  } else {
+    badge.style.display = 'none';
+  }
+}
+
+const appHandlers = {
+  renderCurrentView: () => {},
+  setView: null,
+  loadInitialData: async () => {}
+};
+
+export function registerAppHandlers(handlers = {}) {
+  if (typeof handlers.renderCurrentView === 'function') {
+    appHandlers.renderCurrentView = handlers.renderCurrentView;
+  }
+  if (typeof handlers.setView === 'function') {
+    appHandlers.setView = handlers.setView;
+  }
+  if (typeof handlers.loadInitialData === 'function') {
+    appHandlers.loadInitialData = handlers.loadInitialData;
+  }
+}
+
+export function renderCurrentView() {
+  appHandlers.renderCurrentView();
+}
+
+export function setView(viewName) {
+  if (typeof appHandlers.setView === 'function') {
+    appHandlers.setView(viewName);
+    return;
+  }
+  if (state.view === 'ledger' && viewName !== 'ledger') {
+    exitBatchMode();
+  }
+  state.view = viewName;
+  document.querySelectorAll('[data-view]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.view === viewName);
+  });
+  renderCurrentView();
+}
+
+export function loadInitialData() {
+  return appHandlers.loadInitialData();
+}
