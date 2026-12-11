@@ -557,3 +557,52 @@ export function computePendingSplitHkd(tx) {
   return Math.round(Math.max(0, expected - recovered) * 100) / 100;
 }
 
+export function normalizeOcrDraft(raw, activeCategories) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawAmt = src.amount_orig;
+  const isNeg = (typeof rawAmt === 'number' && rawAmt < 0) || /^\s*-/.test(String(rawAmt || ''));
+  const amountOrig = isNeg ? 0 : Math.round(Math.max(0, parseAmountValue(rawAmt)) * 100) / 100;
+
+  const rawCur = String(src.currency || 'HKD').trim().toUpperCase();
+  const currency = FALLBACK_FX_RATES[rawCur] ? rawCur : 'HKD';
+
+  const rawDate = String(src.date || '').trim();
+  let date = '';
+  const dateMatch = rawDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (dateMatch) {
+    const y = Number(dateMatch[1]);
+    const m = Number(dateMatch[2]);
+    const d = Number(dateMatch[3]);
+    if (y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= daysInMonthUtc_(y, m)) {
+      date = dateMatch[1] + '-' + dateMatch[2] + '-' + dateMatch[3];
+    }
+  }
+
+  const rawCat = String(src.category || '').trim();
+  let category = '其他';
+  if (Array.isArray(activeCategories) && activeCategories.length > 0) {
+    if (activeCategories.indexOf(rawCat) !== -1 || rawCat === '內部轉帳' || rawCat === '投資儲蓄') {
+      category = rawCat;
+    }
+  } else if (rawCat) {
+    category = rawCat;
+  }
+
+  const rawConf = Number(src.confidence);
+  const confidence = isFinite(rawConf)
+    ? Math.round(Math.min(1, Math.max(0, rawConf)) * 100) / 100
+    : 0;
+
+  return {
+    merchant: String(src.merchant || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+    date: date,
+    amount_orig: amountOrig,
+    currency: currency,
+    category: category,
+    payment_method: String(src.payment_method || '').replace(/\s+/g, ' ').trim().slice(0, 50),
+    note: String(src.note || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+    confidence: confidence
+  };
+}
+
+

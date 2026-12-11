@@ -18,7 +18,7 @@ function normalizeRecurringItem(item) {
 
 const STORAGE_KEYS = {
   CONFIG: 'auto_ledger_config_v1',
-  DEMO_STATE: 'auto_ledger_demo_state_v3',
+  DEMO_STATE: 'auto_ledger_demo_state_v4',
   LIVE_CACHE: 'auto_ledger_live_cache_v1'
 };
 
@@ -176,23 +176,41 @@ export function resetDemoState() {
 /**
  * Apps Script CORS-safe POST (Content-Type: text/plain;charset=utf-8 avoids OPTIONS preflight).
  */
-async function callGasApi(action, payload = {}) {
+async function callGasApi(action, payload = {}, options = {}) {
   const cfg = getStoredConfig();
   if (!cfg.gasUrl || !cfg.apiToken) {
     throw new Error('請先於設定頁填入 Apps Script 網址同個人 Token');
   }
 
-  const res = await fetch(cfg.gasUrl.trim(), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'text/plain;charset=utf-8'
-    },
-    body: JSON.stringify({
-      token: cfg.apiToken.trim(),
-      action,
-      payload
-    })
-  });
+  const timeoutMs = Number(options && options.timeoutMs) || 0;
+  const controller = timeoutMs > 0 && typeof AbortController === 'function' ? new AbortController() : null;
+  let timerId = null;
+  if (controller) {
+    timerId = setTimeout(() => controller.abort(), timeoutMs);
+  }
+
+  let res;
+  try {
+    res = await fetch(cfg.gasUrl.trim(), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8'
+      },
+      body: JSON.stringify({
+        token: cfg.apiToken.trim(),
+        action,
+        payload
+      }),
+      ...(controller ? { signal: controller.signal } : {})
+    });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error('AI 辨識逾時（超過 25 秒），請稍後再試或改用手動輸入');
+    }
+    throw err;
+  } finally {
+    if (timerId) clearTimeout(timerId);
+  }
 
   if (!res.ok) {
     throw new Error(`後端回應錯誤 (HTTP ${res.status})`);
@@ -754,6 +772,19 @@ export const LedgerApi = {
       updatedTransactions: (res.updatedTransactions || []).map(normalizeTransactionDateTime),
       incomingTransaction: res.incomingTransaction ? normalizeTransactionDateTime(res.incomingTransaction) : null
     };
+  },
+
+  async parseReceiptImage({ imageBase64, mimeType = 'image/jpeg' } = {}) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live' || !cfg.gasUrl) {
+      throw new Error('收據 OCR 僅支援 Live Google Sheets 模式（需設定 GEMINI_API_KEY）');
+    }
+    const res = await callGasApi(
+      'parseReceiptImage',
+      { imageBase64, mimeType },
+      { timeoutMs: 25000 }
+    );
+    return res.draft;
   }
 };
 

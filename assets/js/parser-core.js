@@ -1,4 +1,4 @@
-import { CURRENCIES, getSourceMeta, normalizePaymentMethod } from './config.js';
+import { CURRENCIES, formatHktDate, getCurrentHktYearMonth, getSourceMeta, normalizePaymentMethod } from './config.js';
 import {
   computePendingSplitHkd,
   extractCurrencyAmount,
@@ -11,6 +11,7 @@ import {
   isGenericPlaceholderMerchant,
   matchAccountForTx,
   matchMerchantRule,
+  normalizeOcrDraft,
   normalizeTagsString,
   parseAmountValue,
   parseLinkedAllocations,
@@ -33,6 +34,7 @@ export {
   isGenericPlaceholderMerchant,
   matchAccountForTx,
   matchMerchantRule,
+  normalizeOcrDraft,
   normalizeTagsString,
   parseAmountValue,
   parseLinkedAllocations,
@@ -1230,5 +1232,290 @@ export function computeTripRollups(transactions = []) {
     })
     .sort((a, b) => String(b.endDate || '').localeCompare(String(a.endDate || '')) || b.totalExpenseHkd - a.totalExpenseHkd);
 }
+
+function lastDayOfMonthStr(ym) {
+  const [y, m] = String(ym || '').split('-').map(Number);
+  if (!y || !m) return `${getCurrentHktYearMonth()}-28`;
+  const days = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return `${ym}-${String(days).padStart(2, '0')}`;
+}
+
+function shiftYmStr(ym, delta) {
+  const [y, m] = String(ym || '').split('-').map(Number);
+  if (!y || !m) return getCurrentHktYearMonth();
+  const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function listYmRange(startYm, endYm, maxMonths = 24) {
+  if (!/^\d{4}-\d{2}$/.test(startYm) || !/^\d{4}-\d{2}$/.test(endYm) || startYm > endYm) {
+    return [];
+  }
+  const list = [];
+  let cur = startYm;
+  while (cur <= endYm && list.length < maxMonths) {
+    list.push(cur);
+    cur = shiftYmStr(cur, 1);
+  }
+  return list;
+}
+
+/**
+ * Resolve multi-period analytics window ('month' | '3m' | '6m' | 'ytd' | 'custom').
+ */
+export function resolveAnalyticsPeriod(preset = 'month', anchorYm = '', customRange = {}, todayStr = '') {
+  const validPreset = ['month', '3m', '6m', 'ytd', 'custom'].includes(preset) ? preset : 'month';
+  const ym = /^\d{4}-\d{2}$/.test(String(anchorYm || '').trim())
+    ? String(anchorYm).trim()
+    : (/^\d{4}-\d{2}/.test(String(todayStr || '').trim())
+        ? String(todayStr).trim().slice(0, 7)
+        : getCurrentHktYearMonth());
+
+  if (validPreset === '3m') {
+    const startYm = shiftYmStr(ym, -2);
+    const months = listYmRange(startYm, ym);
+    return {
+      preset: '3m',
+      startDate: `${startYm}-01`,
+      endDate: lastDayOfMonthStr(ym),
+      months,
+      trendMonths: months,
+      label: `近 3 個月 (${startYm} ~ ${ym})`
+    };
+  }
+
+  if (validPreset === '6m') {
+    const startYm = shiftYmStr(ym, -5);
+    const months = listYmRange(startYm, ym);
+    return {
+      preset: '6m',
+      startDate: `${startYm}-01`,
+      endDate: lastDayOfMonthStr(ym),
+      months,
+      trendMonths: months,
+      label: `近 6 個月 (${startYm} ~ ${ym})`
+    };
+  }
+
+  if (validPreset === 'ytd') {
+    const year = ym.slice(0, 4);
+    const ytdStartYm = `${year}-01`;
+    const months = listYmRange(ytdStartYm, ym);
+    const trendMonths = listYmRange(shiftYmStr(ym, -11), ym);
+    return {
+      preset: 'ytd',
+      startDate: `${year}-01-01`,
+      endDate: lastDayOfMonthStr(ym),
+      months,
+      trendMonths,
+      label: `${year} 本年 YTD (${ytdStartYm} ~ ${ym})`
+    };
+  }
+
+  if (validPreset === 'custom') {
+    const rawStart = String((customRange && customRange.startDate) || '').trim().slice(0, 10);
+    const rawEnd = String((customRange && customRange.endDate) || '').trim().slice(0, 10);
+    let startDate = /^\d{4}-\d{2}-\d{2}$/.test(rawStart) ? rawStart : `${ym}-01`;
+    let endDate = /^\d{4}-\d{2}-\d{2}$/.test(rawEnd) ? rawEnd : lastDayOfMonthStr(ym);
+    if (startDate > endDate) {
+      const tmp = startDate;
+      startDate = endDate;
+      endDate = tmp;
+    }
+    const startYm = startDate.slice(0, 7);
+    const endYm = endDate.slice(0, 7);
+    const months = listYmRange(startYm, endYm);
+    const trendMonths = months.length >= 2 ? months : listYmRange(shiftYmStr(endYm, -5), endYm);
+    return {
+      preset: 'custom',
+      startDate,
+      endDate,
+      months: months.length ? months : [endYm],
+      trendMonths,
+      label: `${startDate} ~ ${endDate}`
+    };
+  }
+
+  return {
+    preset: 'month',
+    startDate: `${ym}-01`,
+    endDate: lastDayOfMonthStr(ym),
+    months: [ym],
+    trendMonths: listYmRange(shiftYmStr(ym, -5), ym),
+    label: ym
+  };
+}
+
+/**
+ * Compute KPIs, monthly income/expense/investment series, and Top 5 category trends for a period.
+ */
+export function computePeriodAnalytics(transactions = [], budgets = [], period = null) {
+  const p = period || resolveAnalyticsPeriod('month');
+  const round2 = (n) => Math.round(n * 100) / 100;
+
+  const periodTxs = (transactions || []).filter((t) => {
+    if (!t) return false;
+    const d = String(t.date || '').slice(0, 10);
+    return d && d >= p.startDate && d <= p.endDate;
+  });
+
+  const stats = computeRangeStats(periodTxs, budgets, p.label);
+  const periodMonthSet = new Set(p.months || []);
+  const activeMonthSet = new Set();
+  for (const t of periodTxs) {
+    if (t.type !== 'income' && t.type !== 'expense' && t.type !== 'refund' && t.type !== 'investment') continue;
+    const ym = String(t.date || '').slice(0, 7);
+    if (ym && (periodMonthSet.size === 0 || periodMonthSet.has(ym))) {
+      activeMonthSet.add(ym);
+    }
+  }
+
+  const monthsInPeriod = Math.max(1, (p.months || []).length);
+  const activeMonths = activeMonthSet.size > 0 ? activeMonthSet.size : monthsInPeriod;
+  const monthlyAvgExpense = round2(stats.totalExpense / Math.max(1, activeMonths));
+  const investRate = stats.totalIncome > 0
+    ? Math.round((stats.totalInvestment / stats.totalIncome) * 1000) / 10
+    : 0;
+  const cashLeftAfterInvest = round2(stats.totalIncome - stats.totalExpense - stats.totalInvestment);
+
+  const trendMonths = Array.isArray(p.trendMonths) && p.trendMonths.length ? p.trendMonths : (p.months || []);
+  const monthlySeries = trendMonths.map((ym) => {
+    const mStats = computeMonthlyStats(transactions, budgets, ym);
+    const byCategory = {};
+    for (const c of mStats.categoryBreakdown) {
+      byCategory[c.category] = c.amount;
+    }
+    return {
+      yearMonth: ym,
+      label: ym.slice(2),
+      income: mStats.totalIncome,
+      expense: mStats.totalExpense,
+      investment: mStats.totalInvestment,
+      netSavings: mStats.netSavings,
+      byCategory
+    };
+  });
+
+  const catSumMap = new Map();
+  for (const m of monthlySeries) {
+    for (const [cat, amt] of Object.entries(m.byCategory)) {
+      catSumMap.set(cat, (catSumMap.get(cat) || 0) + (Number(amt) || 0));
+    }
+  }
+  const topCats = Array.from(catSumMap.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([cat]) => cat);
+
+  const series = topCats.map((category) => ({
+    category,
+    data: monthlySeries.map((m) => round2(m.byCategory[category] || 0))
+  }));
+
+  const deltas = [];
+  if (monthlySeries.length >= 2) {
+    const latestMonth = monthlySeries[monthlySeries.length - 1];
+    const prevMonth = monthlySeries[monthlySeries.length - 2];
+    for (const category of topCats) {
+      const latest = round2(latestMonth.byCategory[category] || 0);
+      const previous = round2(prevMonth.byCategory[category] || 0);
+      const diff = round2(latest - previous);
+      const pctChange = previous > 0
+        ? Math.round((diff / previous) * 100)
+        : (latest > 0 ? 100 : 0);
+      deltas.push({ category, latest, previous, diff, pctChange });
+    }
+  }
+
+  return {
+    period: p,
+    stats,
+    monthsInPeriod,
+    activeMonths,
+    monthlyAvgExpense,
+    investRate,
+    cashLeftAfterInvest,
+    monthlySeries,
+    categoryTrend: {
+      labels: monthlySeries.map((m) => m.label),
+      series,
+      deltas
+    }
+  };
+}
+
+/**
+ * Compute recurring annual burn rate and upcoming billing schedule within windowDays.
+ */
+export function computeRecurringSchedule(recurring = [], fxRates = null, referenceDateStr = '', windowDays = 14) {
+  const refDate = /^\d{4}-\d{2}-\d{2}$/.test(String(referenceDateStr || '').trim())
+    ? String(referenceDateStr).trim().slice(0, 10)
+    : formatHktDate(new Date());
+  const [refY, refM, refD] = refDate.split('-').map(Number);
+  const refMs = Date.UTC(refY, refM - 1, refD);
+  const round2 = (n) => Math.round(n * 100) / 100;
+  const maxWin = Math.max(0, Number(windowDays) || 0);
+
+  const activeItems = (recurring || []).filter(
+    (r) => r && r.active !== false && String(r.active).toLowerCase() !== 'false'
+  );
+
+  let monthlyExpenseHkd = 0;
+  let monthlyInvestmentHkd = 0;
+  const upcoming = [];
+
+  for (const r of activeItems) {
+    const amountHkd = round2(convertToHkd(r.amount, r.currency || 'HKD', fxRates).amount_hkd);
+    if (r.type === 'investment') {
+      monthlyInvestmentHkd += amountHkd;
+    } else {
+      monthlyExpenseHkd += amountHkd;
+    }
+
+    const desiredDay = Math.min(31, Math.max(1, parseInt(r.day_of_month, 10) || 1));
+    const daysInCur = new Date(Date.UTC(refY, refM, 0)).getUTCDate();
+    const curDay = Math.min(desiredDay, daysInCur);
+    let candY = refY;
+    let candM = refM;
+    let candDay = curDay;
+    let candMs = Date.UTC(candY, candM - 1, candDay);
+
+    if (candMs < refMs) {
+      candY = refM === 12 ? refY + 1 : refY;
+      candM = refM === 12 ? 1 : refM + 1;
+      const daysInNext = new Date(Date.UTC(candY, candM, 0)).getUTCDate();
+      candDay = Math.min(desiredDay, daysInNext);
+      candMs = Date.UTC(candY, candM - 1, candDay);
+    }
+
+    const daysUntil = Math.round((candMs - refMs) / 86400000);
+    if (daysUntil >= 0 && daysUntil <= maxWin) {
+      const nextDate = `${candY}-${String(candM).padStart(2, '0')}-${String(candDay).padStart(2, '0')}`;
+      upcoming.push({
+        ...r,
+        amountHkd,
+        nextDate,
+        daysUntil
+      });
+    }
+  }
+
+  upcoming.sort((a, b) => a.daysUntil - b.daysUntil || b.amountHkd - a.amountHkd);
+
+  monthlyExpenseHkd = round2(monthlyExpenseHkd);
+  monthlyInvestmentHkd = round2(monthlyInvestmentHkd);
+  const annualExpenseHkd = round2(monthlyExpenseHkd * 12);
+  const annualInvestmentHkd = round2(monthlyInvestmentHkd * 12);
+
+  return {
+    monthlyExpenseHkd,
+    annualExpenseHkd,
+    monthlyInvestmentHkd,
+    annualInvestmentHkd,
+    totalAnnualCommitHkd: round2(annualExpenseHkd + annualInvestmentHkd),
+    upcoming
+  };
+}
+
 
 

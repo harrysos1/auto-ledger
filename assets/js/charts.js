@@ -158,26 +158,38 @@ export function renderSixMonthChart(canvas, monthlySeries = []) {
   if (!Chart || !canvas) return;
   destroyExisting(canvas);
 
+  const hasInvestment = monthlySeries.some((m) => (Number(m && m.investment) || 0) > 0);
+  const datasets = [
+    {
+      label: '收入',
+      data: monthlySeries.map((m) => m.income),
+      backgroundColor: 'rgba(16, 185, 129, 0.72)',
+      borderRadius: 6,
+      barPercentage: 0.65
+    },
+    {
+      label: '淨支出',
+      data: monthlySeries.map((m) => m.expense),
+      backgroundColor: 'rgba(99, 102, 241, 0.78)',
+      borderRadius: 6,
+      barPercentage: 0.65
+    }
+  ];
+  if (hasInvestment) {
+    datasets.push({
+      label: '投資儲蓄',
+      data: monthlySeries.map((m) => m.investment || 0),
+      backgroundColor: 'rgba(56, 189, 248, 0.78)',
+      borderRadius: 6,
+      barPercentage: 0.65
+    });
+  }
+
   const chart = new Chart(canvas, {
     type: 'bar',
     data: {
       labels: monthlySeries.map((m) => m.label),
-      datasets: [
-        {
-          label: '收入',
-          data: monthlySeries.map((m) => m.income),
-          backgroundColor: 'rgba(16, 185, 129, 0.72)',
-          borderRadius: 6,
-          barPercentage: 0.6
-        },
-        {
-          label: '淨支出',
-          data: monthlySeries.map((m) => m.expense),
-          backgroundColor: 'rgba(99, 102, 241, 0.78)',
-          borderRadius: 6,
-          barPercentage: 0.6
-        }
-      ]
+      datasets
     },
     options: {
       responsive: true,
@@ -201,6 +213,79 @@ export function renderSixMonthChart(canvas, monthlySeries = []) {
       },
       plugins: {
         legend: {
+          labels: { color: '#CBD5E1', boxWidth: 10, boxHeight: 10, usePointStyle: true }
+        },
+        tooltip: {
+          ...TOOLTIP_STYLE,
+          callbacks: {
+            label: (c) => ` ${c.dataset.label}: ${formatHKD(c.raw)}`
+          }
+        }
+      }
+    }
+  });
+
+  chartRegistry.set(canvas.id, chart);
+}
+
+export function renderCategoryTrendChart(canvas, categoryTrend = { labels: [], series: [] }) {
+  const Chart = getChartLib();
+  if (!Chart || !canvas) return;
+  destroyExisting(canvas);
+
+  const labels = Array.isArray(categoryTrend && categoryTrend.labels) ? categoryTrend.labels : [];
+  const series = Array.isArray(categoryTrend && categoryTrend.series) ? categoryTrend.series : [];
+  const datasets = series.length
+    ? series.map((s) => {
+        const meta = getCategoryMeta(s.category);
+        return {
+          label: s.category,
+          data: s.data || [],
+          borderColor: meta.color,
+          backgroundColor: meta.color,
+          tension: 0.32,
+          borderWidth: 2.2,
+          pointRadius: 2.5,
+          pointHoverRadius: 5,
+          fill: false
+        };
+      })
+    : [
+        {
+          label: '暫無分類趨勢',
+          data: labels.map(() => 0),
+          borderColor: 'rgba(148, 163, 184, 0.4)',
+          borderWidth: 1.5,
+          pointRadius: 0
+        }
+      ];
+
+  const chart = new Chart(canvas, {
+    type: 'line',
+    data: { labels, datasets },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        x: {
+          grid: { display: false },
+          ticks: { color: '#94A3B8', font: { size: 11 } }
+        },
+        y: {
+          beginAtZero: true,
+          grid: { color: 'rgba(255, 255, 255, 0.05)' },
+          border: { display: false },
+          ticks: {
+            color: '#64748B',
+            font: { size: 11 },
+            callback: (v) => (v >= 1000 ? `$${(v / 1000).toFixed(1)}k` : `$${v}`)
+          }
+        }
+      },
+      plugins: {
+        legend: {
+          display: true,
           labels: { color: '#CBD5E1', boxWidth: 10, boxHeight: 10, usePointStyle: true }
         },
         tooltip: {

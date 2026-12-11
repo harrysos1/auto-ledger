@@ -77,6 +77,12 @@ export function buildDemoLedger(referenceDate = new Date()) {
   const ym3 = shiftYearMonth(referenceDate, -3);
   const ym4 = shiftYearMonth(referenceDate, -4);
   const ym5 = shiftYearMonth(referenceDate, -5);
+  const ym6 = shiftYearMonth(referenceDate, -6);
+  const ym7 = shiftYearMonth(referenceDate, -7);
+  const ym8 = shiftYearMonth(referenceDate, -8);
+  const ym9 = shiftYearMonth(referenceDate, -9);
+  const ym10 = shiftYearMonth(referenceDate, -10);
+  const ym11 = shiftYearMonth(referenceDate, -11);
 
   const curDay = Math.min(referenceDate.getDate(), 28);
   const tx = [];
@@ -153,6 +159,7 @@ export function buildDemoLedger(referenceDate = new Date()) {
   pushTx(ym1, 1, '08:30', { source: 'recurring', merchant: '住宅月租', category: '居住水電', amount_orig: 8800, payment_method: 'HSBC FPS' });
   pushTx(ym1, 3, '09:00', { source: 'fps', type: 'income', merchant: '公司出糧', category: '收入', amount_orig: 36500, payment_method: 'HSBC FPS' });
   pushTx(ym1, 4, '13:10', { source: 'apple_pay', merchant: '大家樂', category: '餐飲', amount_orig: 62, payment_method: 'Apple Pay' });
+  pushTx(ym1, 5, '08:00', { source: 'recurring', type: 'investment', merchant: '月供投資 ETF', category: '投資儲蓄', amount_orig: 3000, payment_method: 'HSBC FPS', status: 'verified' });
   pushTx(ym1, 7, '19:40', { source: 'apple_pay', merchant: '海底撈火鍋', category: '餐飲', amount_orig: 1480, recovered_hkd: 1110, payment_method: 'Apple Pay', note: '4人聚餐 AA' });
   pushTx(ym1, 9, '18:10', { source: 'octopus', merchant: '港鐵 MTR', category: '交通', amount_orig: 420, payment_method: 'Apple Wallet 八達通' });
   pushTx(ym1, 11, '16:00', { source: 'apple_pay', merchant: 'Uniqlo', category: '購物', amount_orig: 890, payment_method: 'Apple Pay' });
@@ -163,17 +170,24 @@ export function buildDemoLedger(referenceDate = new Date()) {
   pushTx(ym1, 24, '11:00', { source: 'recurring', merchant: '訂閱組合 (Netflix/iCloud/寬頻/Gym)', category: '訂閱服務', amount_orig: 829, payment_method: 'HSBC 信用卡' });
   pushTx(ym1, 27, '18:30', { source: 'octopus', merchant: '惠康 Wellcome', category: '日用品', amount_orig: 460, payment_method: 'Apple Wallet 八達通' });
 
-  // --- Earlier Months (ym2..ym5) for 6-month trend chart ---
+  // --- Earlier Months (ym2..ym11) for 6-month / 12-month YTD analytics ---
   const historyProfiles = [
-    { ym: ym2, income: 36500, rent: 8800, food: 3420, shop: 1950, trans: 680, life: 1320, sub: 810 },
-    { ym: ym3, income: 35000, rent: 8800, food: 3890, shop: 1120, trans: 710, life: 1190, sub: 810 },
-    { ym: ym4, income: 35000, rent: 8800, food: 3150, shop: 2640, trans: 650, life: 1410, sub: 790 },
-    { ym: ym5, income: 35000, rent: 8800, food: 3620, shop: 980, trans: 720, life: 1250, sub: 790 }
+    { ym: ym2, income: 36500, rent: 8800, food: 3420, shop: 1950, trans: 680, life: 1320, sub: 810, invest: 3000 },
+    { ym: ym3, income: 35000, rent: 8800, food: 3890, shop: 1120, trans: 710, life: 1190, sub: 810, invest: 3000 },
+    { ym: ym4, income: 35000, rent: 8800, food: 3150, shop: 2640, trans: 650, life: 1410, sub: 790, invest: 3000 },
+    { ym: ym5, income: 35000, rent: 8800, food: 3620, shop: 980, trans: 720, life: 1250, sub: 790, invest: 3000 },
+    { ym: ym6, income: 35000, rent: 8800, food: 3380, shop: 1420, trans: 690, life: 1180, sub: 790, invest: 3000 },
+    { ym: ym7, income: 35000, rent: 8800, food: 3540, shop: 1750, trans: 640, life: 1290, sub: 790, invest: 3000 },
+    { ym: ym8, income: 35000, rent: 8800, food: 3290, shop: 1080, trans: 610, life: 1150, sub: 770, invest: 3000 },
+    { ym: ym9, income: 35000, rent: 8800, food: 3710, shop: 2180, trans: 700, life: 1340, sub: 770, invest: 3000 },
+    { ym: ym10, income: 35000, rent: 8800, food: 3480, shop: 1310, trans: 660, life: 1220, sub: 770, invest: 3000 },
+    { ym: ym11, income: 35000, rent: 8800, food: 3920, shop: 2450, trans: 740, life: 1480, sub: 770, invest: 3000 }
   ];
 
   for (const h of historyProfiles) {
     pushTx(h.ym, 1, '09:00', { source: 'fps', type: 'income', merchant: '公司出糧', category: '收入', amount_orig: h.income, payment_method: 'HSBC FPS' });
     pushTx(h.ym, 2, '08:30', { source: 'recurring', merchant: '住宅月租', category: '居住水電', amount_orig: h.rent, payment_method: 'HSBC FPS' });
+    pushTx(h.ym, 5, '08:00', { source: 'recurring', type: 'investment', merchant: '月供投資 ETF', category: '投資儲蓄', amount_orig: h.invest, payment_method: 'HSBC FPS', status: 'verified' });
     pushTx(h.ym, 8, '19:00', { source: 'apple_pay', merchant: '日常餐飲匯總', category: '餐飲', amount_orig: h.food, payment_method: 'Apple Pay' });
     pushTx(h.ym, 14, '15:30', { source: 'email', merchant: '網購與服飾', category: '購物', amount_orig: h.shop, payment_method: 'HSBC 信用卡' });
     pushTx(h.ym, 18, '09:10', { source: 'octopus', merchant: '港鐵及巴士交通', category: '交通', amount_orig: h.trans, payment_method: 'Apple Wallet 八達通' });

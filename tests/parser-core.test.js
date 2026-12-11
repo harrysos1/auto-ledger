@@ -5,7 +5,9 @@ import {
   computeBudgetAlertCrossing,
   computeMonthlyStats,
   computePendingSplitHkd,
+  computePeriodAnalytics,
   computeRangeStats,
+  computeRecurringSchedule,
   computeSplitSummary,
   computeTripRollups,
   convertToHkd,
@@ -21,10 +23,12 @@ import {
   matchMerchantRule,
   mergeTransactions,
   normalizeMerchant,
+  normalizeOcrDraft,
   normalizeTagsString,
   parseHsbcOrPaymeText,
   parseLinkedAllocations,
   parseTagsList,
+  resolveAnalyticsPeriod,
   stripEmailBoilerplate,
   summarizeNetSpend
 } from '../assets/js/parser-core.js';
@@ -37,6 +41,7 @@ import {
   normalizeTransactionDateTime,
   setRuntimeCategories
 } from '../assets/js/config.js';
+import { computeResizeDimensions } from '../assets/js/ocr.js';
 import { LedgerApi, resetDemoState } from '../assets/js/api.js';
 import { buildCsvContent } from '../assets/js/exporter.js';
 
@@ -946,6 +951,157 @@ await asyncTest('Demo LedgerApi.settleSplit settles Abbie 1-to-many without crea
       delete globalThis.localStorage;
     }
   }
+});
+
+// 50. M4: resolveAnalyticsPeriod supports month, 3m, 6m, ytd, and custom (leap clamp + swapped bounds)
+test('resolveAnalyticsPeriod computes accurate month, 3m, 6m, ytd, and custom windows', () => {
+  const m = resolveAnalyticsPeriod('month', '2024-02');
+  assertEqual(m.startDate, '2024-02-01');
+  assertEqual(m.endDate, '2024-02-29');
+  assertEqual(m.months.length, 1);
+  assertEqual(m.trendMonths.length, 6);
+
+  const p3 = resolveAnalyticsPeriod('3m', '2026-12');
+  assertEqual(p3.startDate, '2026-10-01');
+  assertEqual(p3.endDate, '2026-12-31');
+  assertEqual(p3.months.length, 3);
+
+  const p6 = resolveAnalyticsPeriod('6m', '2026-12');
+  assertEqual(p6.startDate, '2026-07-01');
+  assertEqual(p6.months.length, 6);
+
+  const ytd = resolveAnalyticsPeriod('ytd', '2026-12');
+  assertEqual(ytd.startDate, '2026-01-01');
+  assertEqual(ytd.endDate, '2026-12-31');
+  assertEqual(ytd.months.length, 12);
+  assertEqual(ytd.trendMonths.length, 12);
+
+  const swapped = resolveAnalyticsPeriod('custom', '2026-12', { startDate: '2026-11-30', endDate: '2026-09-01' });
+  assertEqual(swapped.startDate, '2026-09-01');
+  assertEqual(swapped.endDate, '2026-11-30');
+  assertEqual(swapped.months.length, 3);
+});
+
+// 51. M4: computePeriodAnalytics YTD KPIs, investment separation, activeMonths avg, 12m series & category trend
+test('computePeriodAnalytics aggregates multi-month YTD KPIs, investment separation, and category trend deltas', () => {
+  const txs = [
+    { date: '2026-01-05', type: 'income', category: '收入', amount_hkd: 30000, my_share_hkd: 30000 },
+    { date: '2026-01-10', type: 'expense', category: '餐飲', amount_hkd: 1000, my_share_hkd: 1000 },
+    { date: '2026-01-12', type: 'investment', category: '投資儲蓄', amount_hkd: 2000, my_share_hkd: 2000 },
+    { date: '2026-02-05', type: 'income', category: '收入', amount_hkd: 30000, my_share_hkd: 30000 },
+    { date: '2026-02-10', type: 'expense', category: '餐飲', amount_hkd: 1600, my_share_hkd: 1600 },
+    { date: '2026-02-11', type: 'expense', category: '交通', amount_hkd: 400, my_share_hkd: 400 },
+    { date: '2026-02-12', type: 'investment', category: '投資儲蓄', amount_hkd: 3000, my_share_hkd: 3000 }
+  ];
+  const ytd = resolveAnalyticsPeriod('ytd', '2026-12');
+  const res = computePeriodAnalytics(txs, [], ytd);
+  assertEqual(res.stats.totalIncome, 60000);
+  assertEqual(res.stats.totalExpense, 3000);
+  assertEqual(res.stats.totalInvestment, 5000);
+  assertEqual(res.stats.savingsRate, 95);
+  assertEqual(res.activeMonths, 2);
+  assertEqual(res.monthlyAvgExpense, 1500);
+  assertEqual(res.monthlySeries.length, 12);
+
+  const custom2m = resolveAnalyticsPeriod('custom', '2026-02', { startDate: '2026-01-01', endDate: '2026-02-28' });
+  const trendRes = computePeriodAnalytics(txs, [], custom2m);
+  const diningDelta = trendRes.categoryTrend.deltas.find((d) => d.category === '餐飲');
+  assertEqual(diningDelta.previous, 1000);
+  assertEqual(diningDelta.latest, 1600);
+  assertEqual(diningDelta.diff, 600);
+  assertEqual(diningDelta.pctChange, 60);
+});
+
+// 52. M4: computeRecurringSchedule annual burn rate and 14-day upcoming rollover + day-31 Feb clamp
+test('computeRecurringSchedule calculates annual burn rate and 14-day upcoming renewals across year & Feb boundaries', () => {
+  const recs = [
+    { id: 'r1', name: 'Netflix', day_of_month: 5, amount: 100, currency: 'HKD', type: 'expense', active: true },
+    { id: 'r2', name: 'ETF', day_of_month: 28, amount: 3000, currency: 'HKD', type: 'investment', active: true },
+    { id: 'r3', name: 'MonthEnd', day_of_month: 31, amount: 500, currency: 'HKD', type: 'expense', active: true },
+    { id: 'r4', name: 'Paused', day_of_month: 3, amount: 999, currency: 'HKD', type: 'expense', active: false }
+  ];
+
+  const decRollover = computeRecurringSchedule(recs, null, '2026-12-26', 14);
+  assertEqual(decRollover.monthlyExpenseHkd, 600);
+  assertEqual(decRollover.annualExpenseHkd, 7200);
+  assertEqual(decRollover.monthlyInvestmentHkd, 3000);
+  assertEqual(decRollover.annualInvestmentHkd, 36000);
+  assertEqual(decRollover.totalAnnualCommitHkd, 43200);
+  const netflixDec = decRollover.upcoming.find((u) => u.id === 'r1');
+  assertEqual(netflixDec.nextDate, '2027-01-05');
+  assertEqual(netflixDec.daysUntil, 10);
+  assertEqual(decRollover.upcoming.some((u) => u.id === 'r4'), false);
+
+  const febClamp = computeRecurringSchedule([recs[2]], null, '2025-02-20', 14);
+  assertEqual(febClamp.upcoming.length, 1);
+  assertEqual(febClamp.upcoming[0].nextDate, '2025-02-28');
+  assertEqual(febClamp.upcoming[0].daysUntil, 8);
+});
+
+// 53. M4: normalizeOcrDraft validates currency, calendar date, category whitelist, and confidence clamp
+test('normalizeOcrDraft validates JPY receipts and rejects invalid currency, impossible dates, and unknown categories', () => {
+  const active = ['餐飲', '交通', '稅務', '其他'];
+  const valid = normalizeOcrDraft({
+    merchant: '  Sushiro   Shibuya  ',
+    date: '2026-12-09',
+    amount_orig: '4,280.50',
+    currency: 'jpy',
+    category: '稅務',
+    payment_method: 'AEON Visa',
+    note: 'Dinner',
+    confidence: 1.4
+  }, active);
+  assertEqual(valid.merchant, 'Sushiro Shibuya');
+  assertEqual(valid.date, '2026-12-09');
+  assertEqual(valid.amount_orig, 4280.5);
+  assertEqual(valid.currency, 'JPY');
+  assertEqual(valid.category, '稅務');
+  assertEqual(valid.confidence, 1);
+
+  const invalid = normalizeOcrDraft({
+    merchant: 'Test',
+    date: '2026-02-30',
+    amount_orig: '-12',
+    currency: 'XYZ',
+    category: '不存在分類',
+    confidence: -0.5
+  }, active);
+  assertEqual(invalid.date, '');
+  assertEqual(invalid.amount_orig, 0);
+  assertEqual(invalid.currency, 'HKD');
+  assertEqual(invalid.category, '其他');
+  assertEqual(invalid.confidence, 0);
+});
+
+// 54. M4: computeResizeDimensions scales proportionally without upscaling small images
+test('computeResizeDimensions preserves aspect ratio and avoids upscaling', () => {
+  const land = computeResizeDimensions(2048, 1024, 1024);
+  assertEqual(land.width, 1024);
+  assertEqual(land.height, 512);
+
+  const port = computeResizeDimensions(1200, 2400, 1024);
+  assertEqual(port.width, 512);
+  assertEqual(port.height, 1024);
+
+  const small = computeResizeDimensions(640, 480, 1024);
+  assertEqual(small.width, 640);
+  assertEqual(small.height, 480);
+
+  const zero = computeResizeDimensions(0, 100, 1024);
+  assertEqual(zero.width, 0);
+  assertEqual(zero.height, 0);
+});
+
+// 55. M4: LedgerApi.parseReceiptImage blocks Demo mode cleanly
+await asyncTest('LedgerApi.parseReceiptImage rejects cleanly when app is in Demo mode', async () => {
+  let caught = null;
+  try {
+    await LedgerApi.parseReceiptImage({ imageBase64: 'ZmFrZQ==', mimeType: 'image/jpeg' });
+  } catch (err) {
+    caught = err;
+  }
+  assertTrue(Boolean(caught));
+  assertTrue(String(caught.message || '').includes('Live'));
 });
 
 export function runAllTests() {

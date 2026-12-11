@@ -58,6 +58,11 @@ export const state = {
     end: formatHktDate(new Date()),
     category: 'all',
     includeTransfers: false
+  },
+  analyticsPeriod: {
+    preset: 'month',
+    startDate: `${currentYearMonth()}-01`,
+    endDate: formatHktDate(new Date())
   }
 };
 

@@ -15,6 +15,7 @@ import {
   computeSplitSummary,
   convertToHkd,
   isGenericPlaceholderMerchant,
+  matchAccountForTx,
   normalizeTagsString,
   parseTagsList
 } from '../parser-core.js';
@@ -118,7 +119,14 @@ export function bindCurrencyPicker(prefix, initialCode, onChange) {
     });
   }
 
-  return () => activeCode;
+  const getCode = () => activeCode;
+  getCode.setCode = (nextCode) => {
+    const clean = String(nextCode || 'HKD').toUpperCase();
+    if (!CURRENCIES[clean]) return;
+    syncVisual(clean);
+    onChange(clean);
+  };
+  return getCode;
 }
 
 /* ==================== Modals ==================== */
@@ -580,12 +588,25 @@ export function openQuickAddModal() {
   const methodOptions = getAccountMethodOptions(state.accounts);
   const counterparties = getRecentCounterparties(state.transactions);
   const recentTags = getRecentTags(state.transactions, state.defaultTripTag);
+  const canUseOcr = state.mode === 'live' && Boolean(state.capabilities && state.capabilities.hasGemini);
 
   openModal(`
     <div class="modal-header">
       <h3 class="modal-title">3 秒快速補記</h3>
       <button id="modal-close" class="icon-btn" type="button">✕</button>
     </div>
+
+    ${
+      canUseOcr
+        ? `
+      <div class="ocr-banner" id="ocr-upload-box">
+        <input id="ocr-file-input" type="file" accept="image/*" style="display:none;" />
+        <button id="btn-ocr-receipt" class="btn btn-sm" type="button" style="width:100%;justify-content:center;">📷 掃描收據 / 截圖自動填寫</button>
+        <div id="ocr-status-box" class="ocr-status" style="display:none;"></div>
+      </div>
+    `
+        : ''
+    }
 
     <div class="seg-tabs" style="grid-template-columns: repeat(4, 1fr); margin-bottom:14px;">
       <button class="seg-tab active" data-add-type="expense" type="button">支出</button>
@@ -691,27 +712,115 @@ export function openQuickAddModal() {
     }
   };
 
-  bindCurrencyPicker('add', selectedCurrency, (nextCode) => {
+  const currencyCtrl = bindCurrencyPicker('add', selectedCurrency, (nextCode) => {
     selectedCurrency = nextCode;
     updateFxHint();
   });
 
+  const setAddType = (nextType) => {
+    txType = nextType;
+    document.querySelectorAll('[data-add-type]').forEach((b) => b.classList.toggle('active', b.dataset.addType === nextType));
+    document.getElementById('add-cat-section').style.display = txType === 'expense' ? 'block' : 'none';
+  };
+
+  const setAddCategory = (catId) => {
+    selectedCat = catId;
+    document.querySelectorAll('[data-add-cat]').forEach((b) => b.classList.toggle('active', b.dataset.addCat === catId));
+  };
+
   document.getElementById('add-amount').addEventListener('input', updateFxHint);
 
   document.querySelectorAll('[data-add-type]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      txType = btn.dataset.addType;
-      document.querySelectorAll('[data-add-type]').forEach((b) => b.classList.toggle('active', b === btn));
-      document.getElementById('add-cat-section').style.display = txType === 'expense' ? 'block' : 'none';
-    });
+    btn.addEventListener('click', () => setAddType(btn.dataset.addType));
   });
 
   document.querySelectorAll('[data-add-cat]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      selectedCat = btn.dataset.addCat;
-      document.querySelectorAll('[data-add-cat]').forEach((b) => b.classList.toggle('active', b === btn));
-    });
+    btn.addEventListener('click', () => setAddCategory(btn.dataset.addCat));
   });
+
+  if (canUseOcr) {
+    const ocrBtn = document.getElementById('btn-ocr-receipt');
+    const ocrFileInput = document.getElementById('ocr-file-input');
+    const ocrStatusEl = document.getElementById('ocr-status-box');
+
+    const showOcrStatus = (msg, kind = 'info') => {
+      if (!ocrStatusEl) return;
+      ocrStatusEl.style.display = 'block';
+      ocrStatusEl.className = `ocr-status ${kind}`;
+      ocrStatusEl.textContent = msg;
+    };
+
+    ocrBtn.addEventListener('click', () => {
+      ocrFileInput.value = '';
+      ocrFileInput.click();
+    });
+
+    ocrFileInput.addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      ocrBtn.disabled = true;
+      ocrBtn.textContent = '⏳ AI 辨識中...';
+      showOcrStatus('正在壓縮影像並以 Gemini Vision 擷取收據資料...', 'info');
+      try {
+        const { compressImageToBase64, normalizeOcrDraft } = await import('../ocr.js');
+        const compressed = await compressImageToBase64(file, { maxDim: 1024, quality: 0.72 });
+        const rawDraft = await LedgerApi.parseReceiptImage({
+          imageBase64: compressed.imageBase64,
+          mimeType: compressed.mimeType
+        });
+        const draft = normalizeOcrDraft(rawDraft, activeCats.map((c) => c.label));
+
+        if (draft.amount_orig > 0) {
+          document.getElementById('add-amount').value = draft.amount_orig;
+        }
+        if (draft.merchant) {
+          document.getElementById('add-merchant').value = draft.merchant;
+        }
+        if (draft.date) {
+          document.getElementById('add-date').value = draft.date;
+        }
+        currencyCtrl.setCode(draft.currency);
+        updateFxHint();
+
+        if (draft.category === '內部轉帳') {
+          setAddType('transfer');
+        } else if (draft.category === '投資儲蓄') {
+          setAddType('investment');
+        } else {
+          setAddType('expense');
+          const matchedCat = activeCats.find((c) => c.id === draft.category || c.label === draft.category);
+          if (matchedCat) setAddCategory(matchedCat.id);
+        }
+
+        if (draft.payment_method) {
+          const methodSel = document.getElementById('add-method');
+          const accMatch = matchAccountForTx({ payment_method: draft.payment_method }, state.accounts || []);
+          const targetMethod = (accMatch && accMatch.name) || draft.payment_method;
+          const matchingOpt = Array.from(methodSel.options).find(
+            (opt) => opt.value.toLowerCase() === targetMethod.toLowerCase()
+          );
+          if (matchingOpt) {
+            methodSel.value = matchingOpt.value;
+          }
+        }
+        if (draft.note) {
+          document.getElementById('add-note').value = draft.note;
+        }
+
+        const confPct = Math.round((Number(draft.confidence) || 0) * 100);
+        showOcrStatus(
+          `✅ 已辨識（${draft.merchant || '未命名商戶'}${confPct > 0 ? ` · 信心度 ${confPct}%` : ''}），請核對資料後按「寫入帳本」`,
+          'success'
+        );
+      } catch (err) {
+        showOcrStatus(`⚠️ ${err.message || '圖片辨識失敗，請改用手動輸入'}`, 'error');
+        showToast(err.message || '收據辨識失敗', 'error');
+      } finally {
+        ocrBtn.disabled = false;
+        ocrBtn.textContent = '📷 重新掃描收據 / 截圖';
+      }
+    });
+  }
 
   document.querySelectorAll('[data-add-person]').forEach((btn) => {
     btn.addEventListener('click', () => {

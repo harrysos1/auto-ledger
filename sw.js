@@ -1,4 +1,4 @@
-const CACHE_NAME = 'auto-ledger-v14';
+const CACHE_NAME = 'auto-ledger-v15';
 const STATIC_ASSETS = [
   './',
   './index.html',
@@ -8,6 +8,7 @@ const STATIC_ASSETS = [
   './assets/js/shared-core.js',
   './assets/js/config.js',
   './assets/js/parser-core.js',
+  './assets/js/ocr.js',
   './assets/js/demo-data.js',
   './assets/js/api.js',
   './assets/js/charts.js',

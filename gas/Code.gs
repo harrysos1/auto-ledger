@@ -628,6 +628,54 @@ function computePendingSplitHkd(tx) {
   return Math.round(Math.max(0, expected - recovered) * 100) / 100;
 }
 
+function normalizeOcrDraft(raw, activeCategories) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawAmt = src.amount_orig;
+  const isNeg = (typeof rawAmt === 'number' && rawAmt < 0) || /^\s*-/.test(String(rawAmt || ''));
+  const amountOrig = isNeg ? 0 : Math.round(Math.max(0, parseAmountValue(rawAmt)) * 100) / 100;
+
+  const rawCur = String(src.currency || 'HKD').trim().toUpperCase();
+  const currency = FALLBACK_FX_RATES[rawCur] ? rawCur : 'HKD';
+
+  const rawDate = String(src.date || '').trim();
+  let date = '';
+  const dateMatch = rawDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (dateMatch) {
+    const y = Number(dateMatch[1]);
+    const m = Number(dateMatch[2]);
+    const d = Number(dateMatch[3]);
+    if (y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= daysInMonthUtc_(y, m)) {
+      date = dateMatch[1] + '-' + dateMatch[2] + '-' + dateMatch[3];
+    }
+  }
+
+  const rawCat = String(src.category || '').trim();
+  let category = '其他';
+  if (Array.isArray(activeCategories) && activeCategories.length > 0) {
+    if (activeCategories.indexOf(rawCat) !== -1 || rawCat === '內部轉帳' || rawCat === '投資儲蓄') {
+      category = rawCat;
+    }
+  } else if (rawCat) {
+    category = rawCat;
+  }
+
+  const rawConf = Number(src.confidence);
+  const confidence = isFinite(rawConf)
+    ? Math.round(Math.min(1, Math.max(0, rawConf)) * 100) / 100
+    : 0;
+
+  return {
+    merchant: String(src.merchant || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+    date: date,
+    amount_orig: amountOrig,
+    currency: currency,
+    category: category,
+    payment_method: String(src.payment_method || '').replace(/\s+/g, ' ').trim().slice(0, 50),
+    note: String(src.note || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+    confidence: confidence
+  };
+}
+
   return {
     FALLBACK_FX_RATES: FALLBACK_FX_RATES,
     SUPPORTED_CURRENCY_CODES: SUPPORTED_CURRENCY_CODES,
@@ -652,7 +700,8 @@ function computePendingSplitHkd(tx) {
     normalizeTagsString: normalizeTagsString,
     getStatementCycleWindow: getStatementCycleWindow,
     matchAccountForTx: matchAccountForTx,
-    computePendingSplitHkd: computePendingSplitHkd
+    computePendingSplitHkd: computePendingSplitHkd,
+    normalizeOcrDraft: normalizeOcrDraft
   };
 })();
 /* ==== END SHARED CORE ==== */
@@ -899,11 +948,15 @@ function doPost(e) {
     const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
     const body = JSON.parse(raw);
     const safePayload = (body.payload && typeof body.payload === 'object')
-      ? Object.assign({}, body.payload, { botToken: body.payload.botToken ? '***' : '' })
+      ? Object.assign({}, body.payload, {
+          botToken: body.payload.botToken ? '***' : '',
+          imageBase64: body.payload.imageBase64 ? ('<base64:' + String(body.payload.imageBase64).length + '>') : ''
+        })
       : body.payload;
     const safeLog = Object.assign({}, body, {
       token: body.token ? '***' : '',
       botToken: body.botToken ? '***' : '',
+      imageBase64: body.imageBase64 ? ('<base64:' + String(body.imageBase64).length + '>') : '',
       payload: safePayload
     });
     console.log('doPost received:', JSON.stringify(safeLog));
@@ -1115,6 +1168,8 @@ function routeAction_(action, payload, tokenScope) {
       return syncHsbcPaymeEmails();
     case 'generateInsight':
       return generateMonthlyInsight_(payload.yearMonth);
+    case 'parseReceiptImage':
+      return parseReceiptImage_(payload || {});
     default:
       throw new Error('未知的操作類型: ' + action);
   }
@@ -1951,6 +2006,90 @@ function callGeminiText_(apiKey, prompt) {
   if (res.getResponseCode() !== 200) return null;
   const json = JSON.parse(res.getContentText());
   return json.candidates && json.candidates[0] && json.candidates[0].content && json.candidates[0].content.parts[0].text;
+}
+
+function callGeminiMultimodal_(apiKey, prompt, mimeType, base64Data) {
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' + encodeURIComponent(apiKey);
+  const res = UrlFetchApp.fetch(url, {
+    method: 'post',
+    contentType: 'application/json',
+    muteHttpExceptions: true,
+    payload: JSON.stringify({
+      contents: [{
+        parts: [
+          { text: prompt },
+          { inline_data: { mime_type: mimeType, data: base64Data } }
+        ]
+      }],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json'
+      }
+    })
+  });
+  if (res.getResponseCode() !== 200) {
+    throw new Error('Gemini 影像辨識失敗 (HTTP ' + res.getResponseCode() + ')');
+  }
+  const json = JSON.parse(res.getContentText());
+  const parts = json.candidates && json.candidates[0] && json.candidates[0].content && json.candidates[0].content.parts;
+  return parts && parts[0] ? parts[0].text : null;
+}
+
+function parseReceiptImage_(payload) {
+  const apiKey = String(PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY') || '').trim();
+  if (!apiKey) {
+    throw new Error('尚未於 Script Properties 設定 GEMINI_API_KEY，無法使用收據辨識');
+  }
+  const opts = payload || {};
+  let rawB64 = String(opts.imageBase64 || '').trim();
+  rawB64 = rawB64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/i, '').replace(/\s+/g, '');
+  if (!rawB64) {
+    throw new Error('請先選擇要辨識的收據或截圖圖片');
+  }
+  if (rawB64.length > 2500000) {
+    throw new Error('圖片檔案過大，請縮小後再試');
+  }
+
+  const rawMime = String(opts.mimeType || 'image/jpeg').trim().toLowerCase();
+  const allowedMimes = ['image/jpeg', 'image/png', 'image/webp'];
+  const mimeType = allowedMimes.indexOf(rawMime) !== -1 ? rawMime : 'image/jpeg';
+
+  const activeLabels = getActiveCategoryLabels_();
+  const activeAccountNames = getAccountsList_()
+    .filter(function (a) { return a && a.name && a.active !== false && String(a.active).toLowerCase() !== 'false'; })
+    .map(function (a) { return a.name; });
+  const todayHkt = Utilities.formatDate(new Date(), 'Asia/Hong_Kong', 'yyyy-MM-dd');
+
+  const prompt = '你是香港個人記帳收據及支付截圖解析助手（今天香港日期：' + todayHkt + '）。\n' +
+    '請從圖片（實體收據、PayMe／轉數快／八達通／Apple Pay／銀行手機截圖）擷取單筆帳目資料，並只回覆純 JSON：\n' +
+    '{"merchant":"簡潔商戶名稱","date":"YYYY-MM-DD或空字串","amount_orig":數字,"currency":"HKD或USD/JPY/GBP/EUR/TWD/CNY/KRW/THB/SGD/AUD","category":"以下其中一個分類","payment_method":"付款方式","note":"簡短品項或交易備註(可空)","confidence":0.0到1.0}\n' +
+    '可用分類：' + activeLabels.join('、') + '、內部轉帳、投資儲蓄。\n' +
+    (activeAccountNames.length ? ('常用帳戶／卡別：' + activeAccountNames.join('、') + '。\n') : '') +
+    '規則：若圖片沒有明確年份請補上合理年份；金額必須為正數純數字；無法判別分類時填入「其他」；不要編造圖片中不存在的資料。';
+
+  const rawText = callGeminiMultimodal_(apiKey, prompt, mimeType, rawB64);
+  if (!rawText) {
+    throw new Error('AI 未能辨識圖片中的帳目資料，請改用手動輸入');
+  }
+
+  let parsed = null;
+  try {
+    const cleaned = String(rawText).replace(/```json|```/gi, '').trim();
+    parsed = JSON.parse(cleaned);
+  } catch (e) {
+    const objMatch = String(rawText).match(/\{[\s\S]*\}/);
+    if (objMatch) {
+      try {
+        parsed = JSON.parse(objMatch[0]);
+      } catch (e2) {}
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('AI 回傳格式異常，未能辨識收據資料，請改用手動輸入');
+  }
+
+  const draft = SharedCore.normalizeOcrDraft(parsed, activeLabels);
+  return { ok: true, draft: draft };
 }
 
 /* ==================== FX, Dedup & Sheet Helpers ==================== */
