@@ -1,13 +1,19 @@
 import {
-  CATEGORIES,
   PAYMENT_SOURCES,
   formatHKD,
   formatHktTime,
+  getActiveCategories,
   getCategoryMeta,
   getSourceMeta,
   renderCategoryIcon
 } from '../config.js';
-import { calculateNetShare } from '../parser-core.js';
+import {
+  calculateNetShare,
+  computePendingSplitHkd,
+  computeSplitSummary,
+  normalizeTagsString,
+  parseTagsList
+} from '../parser-core.js';
 import { LedgerApi } from '../api.js';
 import {
   escapeHtml,
@@ -25,19 +31,36 @@ import {
   openModal
 } from '../components/modals.js';
 
+function getAllDistinctTags(transactions = []) {
+  const tagsSet = new Set();
+  for (const t of transactions) {
+    for (const tg of parseTagsList(t && t.tags)) {
+      tagsSet.add(tg);
+    }
+  }
+  return Array.from(tagsSet).sort((a, b) => a.localeCompare(b));
+}
+
 function getFilteredTransactions() {
   const f = state.filters;
-  const q = f.search.trim().toLowerCase();
+  const qRaw = f.search.trim().toLowerCase();
+  const q = qRaw.replace(/^#+/, '');
 
   return state.transactions.filter((t) => {
-    if (!(t.date || '').startsWith(state.yearMonth)) return false;
+    if ((!f.tag || f.tag === 'all') && !(t.date || '').startsWith(state.yearMonth)) return false;
     if (!f.showTransfers && t.type === 'transfer') return false;
     if (f.onlyReview && t.status !== 'needs_review') return false;
-    if (f.onlySplit && !(Number(t.recovered_hkd) > 0)) return false;
+    if (
+      f.onlySplit &&
+      !((Number(t.recovered_hkd) || 0) > 0 || (Number(t.split_expected_hkd) || 0) > 0 || String(t.split_with || '').trim() !== '')
+    ) {
+      return false;
+    }
     if (f.category !== 'all' && t.category !== f.category) return false;
     if (f.source !== 'all' && t.source !== f.source) return false;
+    if (f.tag && f.tag !== 'all' && !parseTagsList(t.tags).includes(f.tag)) return false;
     if (q) {
-      const hay = `${t.merchant || ''} ${t.merchant_raw || ''} ${t.note || ''} ${t.category || ''}`.toLowerCase();
+      const hay = `${t.merchant || ''} ${t.merchant_raw || ''} ${t.note || ''} ${t.category || ''} ${t.split_with || ''} ${t.tags || ''} ${t.payment_method || ''}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -46,8 +69,9 @@ function getFilteredTransactions() {
 
 function buildFilterSelectOptions() {
   const f = state.filters;
+  const activeCats = getActiveCategories();
   const catOptions = ['<option value="all">全部分類</option>']
-    .concat(CATEGORIES.map((c) => `<option value="${c.id}" ${f.category === c.id ? 'selected' : ''}>${c.label}</option>`))
+    .concat(activeCats.map((c) => `<option value="${escapeHtml(c.id)}" ${f.category === c.id ? 'selected' : ''}>${escapeHtml(c.label)}</option>`))
     .concat([`<option value="投資儲蓄" ${f.category === '投資儲蓄' ? 'selected' : ''}>投資儲蓄</option>`])
     .concat([`<option value="收入" ${f.category === '收入' ? 'selected' : ''}>收入</option>`])
     .concat([`<option value="內部轉帳" ${f.category === '內部轉帳' ? 'selected' : ''}>內部轉帳</option>`])
@@ -57,7 +81,12 @@ function buildFilterSelectOptions() {
     .concat(Object.values(PAYMENT_SOURCES).map((s) => `<option value="${s.id}" ${f.source === s.id ? 'selected' : ''}>${s.label}</option>`))
     .join('');
 
-  return { catOptions, srcOptions };
+  const tags = getAllDistinctTags(state.transactions);
+  const tagOptions = ['<option value="all">全部標籤</option>']
+    .concat(tags.map((tg) => `<option value="${escapeHtml(tg)}" ${f.tag === tg ? 'selected' : ''}>#${escapeHtml(tg)}</option>`))
+    .join('');
+
+  return { catOptions, srcOptions, tagOptions, hasTags: tags.length > 0 };
 }
 
 function syncFilterBarControls(root) {
@@ -66,10 +95,20 @@ function syncFilterBarControls(root) {
   if (searchEl && document.activeElement !== searchEl) {
     searchEl.value = f.search;
   }
+  const { catOptions, tagOptions, hasTags } = buildFilterSelectOptions();
   const catEl = root.querySelector('#ledger-cat-filter');
-  if (catEl) catEl.value = f.category;
+  if (catEl) {
+    catEl.innerHTML = catOptions;
+    catEl.value = f.category;
+  }
   const srcEl = root.querySelector('#ledger-src-filter');
   if (srcEl) srcEl.value = f.source;
+  const tagEl = root.querySelector('#ledger-tag-filter');
+  if (tagEl) {
+    tagEl.innerHTML = tagOptions;
+    tagEl.value = f.tag || 'all';
+    tagEl.style.display = hasTags || (f.tag && f.tag !== 'all') ? '' : 'none';
+  }
 
   const chipReview = root.querySelector('#chip-review');
   if (chipReview) chipReview.classList.toggle('active', Boolean(f.onlyReview));
@@ -82,14 +121,15 @@ function syncFilterBarControls(root) {
 }
 
 function mountLedgerShell(root) {
-  const { catOptions, srcOptions } = buildFilterSelectOptions();
+  const { catOptions, srcOptions, tagOptions, hasTags } = buildFilterSelectOptions();
   root.innerHTML = `
     <div id="ledger-shell">
       <div class="card filter-bar">
         <div class="search-row">
-          <input id="ledger-search" class="input search-input" type="search" placeholder="搜尋商戶、分類或備註..." value="${escapeHtml(state.filters.search)}" />
+          <input id="ledger-search" class="input search-input" type="search" placeholder="搜尋商戶、分類、對象、#標籤或備註..." value="${escapeHtml(state.filters.search)}" />
           <select id="ledger-cat-filter" class="input">${catOptions}</select>
           <select id="ledger-src-filter" class="input">${srcOptions}</select>
+          <select id="ledger-tag-filter" class="input" style="${hasTags || (state.filters.tag && state.filters.tag !== 'all') ? '' : 'display:none;'}">${tagOptions}</select>
         </div>
         <div class="chip-row">
           <button class="chip" id="chip-review" type="button">只看待核對</button>
@@ -136,6 +176,10 @@ function mountLedgerShell(root) {
     state.filters.source = e.target.value;
     renderLedgerListOnly(root);
   });
+  root.querySelector('#ledger-tag-filter').addEventListener('change', (e) => {
+    state.filters.tag = e.target.value;
+    renderLedgerListOnly(root);
+  });
   root.querySelector('#chip-review').addEventListener('click', () => {
     state.filters.onlyReview = !state.filters.onlyReview;
     syncFilterBarControls(root);
@@ -163,7 +207,7 @@ function mountLedgerShell(root) {
   });
   root.querySelector('#chip-reset-filters').addEventListener('click', () => {
     clearTimeout(searchDebounce);
-    state.filters = { search: '', category: 'all', source: 'all', onlyReview: false, onlySplit: false, showTransfers: true };
+    state.filters = { search: '', category: 'all', source: 'all', tag: 'all', onlyReview: false, onlySplit: false, showTransfers: true };
     exitBatchMode();
     searchEl.value = '';
     syncFilterBarControls(root);
@@ -229,6 +273,7 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
         `
         : '');
 
+  const hasPendingAa = computeSplitSummary(state.transactions).totalPending > 0;
   const listHtml = sortedDates.length
     ? sortedDates
         .map((dateStr) => {
@@ -255,10 +300,17 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
                   const srcMeta = getSourceMeta(t.source);
                   const net = t.my_share_hkd ?? calculateNetShare(t.amount_hkd, t.recovered_hkd);
                   const isSplit = Number(t.recovered_hkd) > 0;
+                  const pendingAa = computePendingSplitHkd(t);
+                  const rowTags = parseTagsList(t.tags);
                   const isFx = t.currency && t.currency !== 'HKD';
                   const timeStr = formatHktTime(t.timestamp);
                   const isSelected = state.batchMode && state.selectedTxIds.has(t.id);
                   const pendingOctopus = isPendingOctopusAmount(t);
+                  const canQuickSettle =
+                    hasPendingAa &&
+                    !state.batchMode &&
+                    t.type === 'income' &&
+                    (t.source === 'payme' || t.source === 'fps' || t.status === 'needs_review');
 
                   let amtStr = `-${formatHKD(net)}`;
                   let amtClass = '';
@@ -296,9 +348,11 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
                         <div class="tx-merchant">
                           <span>${escapeHtml(t.merchant)}</span>
                           ${pendingOctopus ? '<span class="tag pending-amount">待補金額</span>' : (t.status === 'needs_review' ? '<span class="tag review">待核對</span>' : '')}
+                          ${pendingAa > 0 ? `<span class="tag review">待收 ${formatHKD(pendingAa, { decimals: 0 })}${t.split_with ? ` · ${escapeHtml(t.split_with)}` : ''}</span>` : ''}
                           ${isSplit ? '<span class="tag aa">AA 拆帳</span>' : ''}
                           ${t.type === 'investment' ? '<span class="tag investment">投資儲蓄</span>' : ''}
                           ${t.type === 'transfer' ? '<span class="tag transfer">內部轉帳</span>' : ''}
+                          ${rowTags.map((tg) => `<button class="tag trip-tag-btn" data-filter-tag="${escapeHtml(tg)}" type="button">#${escapeHtml(tg)}</button>`).join('')}
                         </div>
                         <div class="tx-meta">
                           <span>${escapeHtml(t.category)}</span>
@@ -318,6 +372,11 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
                             : ''
                         }
                       </div>
+                      ${
+                        canQuickSettle
+                          ? `<button class="btn btn-sm" data-quick-settle="${escapeHtml(t.id)}" type="button" style="border-color:rgba(16,185,129,0.4);color:#34D399;padding:4px 8px;font-size:11px;">結算 AA</button>`
+                          : ''
+                      }
                       ${
                         !state.batchMode && t.status === 'needs_review' && !pendingOctopus
                           ? `<button class="tx-quick-approve" data-quick-approve="${escapeHtml(t.id)}" type="button" title="一鍵確認核對" aria-label="一鍵確認核對">
@@ -433,6 +492,26 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
 
 function bindTxRowClicks(root = document.getElementById('view-root')) {
   if (!root) return;
+  root.querySelectorAll('[data-filter-tag]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const clickedTag = btn.dataset.filterTag;
+      state.filters.tag = state.filters.tag === clickedTag ? 'all' : clickedTag;
+      syncFilterBarControls(root);
+      renderLedgerListOnly(root);
+    });
+  });
+
+  root.querySelectorAll('[data-quick-settle]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const tx = state.transactions.find((item) => item.id === btn.dataset.quickSettle);
+      if (!tx) return;
+      const { openSettleSplitModal } = await import('../components/m3-modals.js');
+      openSettleSplitModal(tx);
+    });
+  });
+
   root.querySelectorAll('[data-quick-approve]').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
@@ -532,12 +611,13 @@ function openBatchApproveModal(ids) {
 
 function openBatchCategorizeModal(ids) {
   if (!ids.length) return;
+  const activeCats = getActiveCategories();
   let pickedType = 'keep';
-  let pickedCat = '餐飲';
+  let pickedCat = (activeCats[0] && activeCats[0].id) || '餐飲';
 
   openModal(`
     <div class="modal-header">
-      <h3 class="modal-title">批量修改分類 / 類型 (${ids.length} 筆)</h3>
+      <h3 class="modal-title">批量修改分類 / 類型 / 標籤 (${ids.length} 筆)</h3>
       <button id="modal-close" class="icon-btn" type="button">✕</button>
     </div>
 
@@ -556,8 +636,13 @@ function openBatchCategorizeModal(ids) {
     <div id="batch-cat-section" style="margin-bottom:14px;">
       <div class="field-label" style="margin-bottom:8px;">目標分類</div>
       <div class="chip-row">
-        ${CATEGORIES.map((c) => `<button class="chip ${pickedCat === c.id ? 'active' : ''}" data-bcat="${c.id}" type="button">${c.label}</button>`).join('')}
+        ${activeCats.map((c) => `<button class="chip ${pickedCat === c.id ? 'active' : ''}" data-bcat="${escapeHtml(c.id)}" type="button">${escapeHtml(c.label)}</button>`).join('')}
       </div>
+    </div>
+
+    <div class="form-field full" style="margin-bottom:14px;">
+      <label class="field-label" for="batch-add-tag">附加行程／專案標籤（選填，保留原本標籤）</label>
+      <input id="batch-add-tag" class="input" placeholder="例如：東京2026（留空不改動標籤）" />
     </div>
 
     <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:18px;">
@@ -607,6 +692,9 @@ function openBatchCategorizeModal(ids) {
       else if (pickedType === 'income') updates.category = '收入';
       else if (pickedType === 'investment') updates.category = '投資儲蓄';
       else updates.category = pickedCat;
+
+      const addTagVal = normalizeTagsString(document.getElementById('batch-add-tag').value);
+      if (addTagVal) updates.addTag = addTagVal;
 
       if (document.getElementById('batch-cat-verify').checked) {
         updates.status = 'verified';

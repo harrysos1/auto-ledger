@@ -1,5 +1,5 @@
-import { CATEGORIES } from '../config.js';
-import { computeRangeStats } from '../parser-core.js';
+import { getActiveCategories, getAllCategories, renderIconByKey, setRuntimeCategories } from '../config.js';
+import { computeRangeStats, normalizeTagsString } from '../parser-core.js';
 import {
   LedgerApi,
   getDefaultNotificationSettings,
@@ -11,6 +11,7 @@ import {
 import { exportCsv, exportExcel, exportJson } from '../exporter.js';
 import { ensureHistoryLoaded, escapeHtml, loadInitialData, showToast, state, updateTopbarChrome } from '../state.js';
 import { openConfirmModal, openRuleModal } from '../components/modals.js';
+import { openAccountModal, openCategoryModal } from '../components/m3-modals.js';
 
 function getExportFilteredRows() {
   const { start, end, category, includeTransfers } = state.exportRange;
@@ -29,6 +30,11 @@ export function renderSettings(root) {
   const exportRows = getExportFilteredRows();
   const notif = state.notifications || getDefaultNotificationSettings();
   let tgScope = notif.scope === 'review_only' ? 'review_only' : 'all';
+  const activeCats = getActiveCategories();
+  const allCats = getAllCategories();
+  const accounts = state.accounts || [];
+  const hasTaxCat = allCats.some((c) => c.label === '稅務');
+  const accTypeLabels = { credit_card: '信用卡', wallet: '電子錢包', cash: '現金 / 銀行' };
 
   root.innerHTML = `
     <div class="grid-2">
@@ -51,7 +57,7 @@ export function renderSettings(root) {
             <label class="field-label" for="exp-cat">分類篩選</label>
             <select id="exp-cat" class="input">
               <option value="all">全部分類</option>
-              ${CATEGORIES.map((c) => `<option value="${c.id}" ${state.exportRange.category === c.id ? 'selected' : ''}>${c.label}</option>`).join('')}
+              ${activeCats.map((c) => `<option value="${escapeHtml(c.id)}" ${state.exportRange.category === c.id ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}
               <option value="投資儲蓄" ${state.exportRange.category === '投資儲蓄' ? 'selected' : ''}>投資儲蓄</option>
             </select>
           </div>
@@ -186,17 +192,17 @@ export function renderSettings(root) {
           <button id="btn-save-budgets" class="btn btn-sm btn-primary" type="button">儲存預算</button>
         </div>
         <div class="form-grid">
-          ${CATEGORIES.map((cat) => {
+          ${activeCats.map((cat) => {
             const b = state.budgets.find((x) => x.category === cat.id);
             const val = b ? b.monthly_limit_hkd : 0;
             const thresh = Math.min(100, Math.max(10, Number(b && b.alert_threshold_pct) || 80));
             return `
               <div class="form-field">
-                <label class="field-label">${cat.label}</label>
+                <label class="field-label">${escapeHtml(cat.label)}</label>
                 <div class="budget-edit-pair">
-                  <input class="input num budget-input" data-budget-cat="${cat.id}" type="number" min="0" step="100" value="${val}" aria-label="${cat.label} 月度上限" />
+                  <input class="input num budget-input" data-budget-cat="${escapeHtml(cat.id)}" type="number" min="0" step="100" value="${val}" aria-label="${escapeHtml(cat.label)} 月度上限" />
                   <div class="budget-thresh-wrap" title="預警線百分比 (10-100%)">
-                    <input class="input num budget-thresh-input" data-budget-thresh="${cat.id}" type="number" min="10" max="100" step="5" value="${thresh}" aria-label="${cat.label} 預警線百分比" />
+                    <input class="input num budget-thresh-input" data-budget-thresh="${escapeHtml(cat.id)}" type="number" min="10" max="100" step="5" value="${thresh}" aria-label="${escapeHtml(cat.label)} 預警線百分比" />
                     <span>%</span>
                   </div>
                 </div>
@@ -238,6 +244,122 @@ export function renderSettings(root) {
                   )
                   .join('')
               : '<div class="empty-state" style="padding:20px 0;">暫未有商戶規則，點擊右上角「+ 新增規則」或喺核對帳目時勾選記住分類。</div>'
+          }
+        </div>
+      </div>
+    </div>
+
+    <!-- Default Trip / Project Tag Bar -->
+    <div class="card" style="margin-top:18px;" id="settings-default-trip-card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">預設行程／專案標籤 (#Tag)</h3>
+          <span class="card-subtitle">設定後，Quick Add 及 iPhone Shortcuts 自動記帳之消費／投資會自動附帶此標籤（內部轉帳除外）</span>
+        </div>
+        <span class="tag ${state.defaultTripTag ? 'aa' : ''}">${state.defaultTripTag ? `啟用中：#${escapeHtml(state.defaultTripTag)}` : '未設定'}</span>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+        <input id="cfg-default-trip-tag" class="input" style="flex:1;min-width:200px;" placeholder="例如：大阪2026、東京2026（留空即停用）" value="${escapeHtml(state.defaultTripTag || '')}" />
+        <button id="btn-save-default-trip-tag" class="btn btn-primary" type="button">套用</button>
+        <button id="btn-clear-default-trip-tag" class="btn" type="button" ${!state.defaultTripTag ? 'disabled' : ''}>清除</button>
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-top:18px;">
+      <!-- Accounts & Statement Cycles -->
+      <div class="card" id="settings-accounts-card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">卡片與帳戶設定 (${accounts.length})</h3>
+            <span class="card-subtitle">管理月結單截數日、還款日及付款別名匹配</span>
+          </div>
+          <button id="btn-add-account" class="btn btn-sm btn-primary" type="button">+ 新增帳戶</button>
+        </div>
+        <div style="max-height:360px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;">
+          ${
+            accounts.length
+              ? accounts
+                  .map((acc) => {
+                    const isInactive = acc.active === false || String(acc.active).toLowerCase() === 'false';
+                    const typeText = accTypeLabels[acc.type] || '帳戶';
+                    const stmtText = Number(acc.statement_day) > 0 ? `截數日每月 ${Number(acc.statement_day)} 號` : '按自然月';
+                    const dueText = Number(acc.due_day) > 0 ? ` · 還款 ${Number(acc.due_day)} 號` : '';
+                    const targetText = Number(acc.monthly_target_hkd) > 0 ? ` · 上限 HK$${Number(acc.monthly_target_hkd).toLocaleString()}` : '';
+                    return `
+                    <div class="recurring-row ${isInactive ? 'paused' : ''}">
+                      <div style="min-width:0;">
+                        <div style="font-weight:600;font-size:13px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                          <span style="width:9px;height:9px;border-radius:50%;background:${escapeHtml(acc.color || '#6366F1')};display:inline-block;flex-shrink:0;"></span>
+                          <span>${escapeHtml(acc.name)}</span>
+                          <span class="tag">${escapeHtml(typeText)}</span>
+                          ${isInactive ? '<span class="tag paused">已停用</span>' : ''}
+                        </div>
+                        <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${stmtText}${dueText}${targetText}</div>
+                        ${
+                          acc.aliases
+                            ? `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">別名：${escapeHtml(acc.aliases)}</div>`
+                            : ''
+                        }
+                      </div>
+                      <div style="display:flex;gap:6px;flex-shrink:0;">
+                        <button class="btn btn-sm" data-edit-account="${escapeHtml(acc.id)}" type="button">編輯</button>
+                        <button class="btn btn-sm btn-danger" data-del-account="${escapeHtml(acc.id)}" type="button">刪除</button>
+                      </div>
+                    </div>
+                  `;
+                  })
+                  .join('')
+              : '<div class="empty-state" style="padding:20px 0;">尚未設定帳戶，點擊右上角「+ 新增帳戶」追蹤信用卡月結單週期。</div>'
+          }
+        </div>
+      </div>
+
+      <!-- Custom Categories & Icons -->
+      <div class="card" id="settings-categories-card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">自訂分類與圖示 (${allCats.length})</h3>
+            <span class="card-subtitle">即時同步至快速記帳、預算及 AI 分類引擎</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${!hasTaxCat ? '<button id="btn-quick-add-tax" class="btn btn-sm" type="button">+ 稅務</button>' : ''}
+            <button id="btn-add-category" class="btn btn-sm btn-primary" type="button">+ 新增分類</button>
+          </div>
+        </div>
+        <div style="max-height:360px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;">
+          ${
+            allCats
+              .map((cat) => {
+                const isInactive = cat.active === false || String(cat.active).toLowerCase() === 'false';
+                const isProtected = cat.label === '其他';
+                const color = cat.color || '#64748B';
+                return `
+                <div class="recurring-row ${isInactive ? 'paused' : ''}">
+                  <div style="min-width:0;display:flex;align-items:center;gap:10px;">
+                    <span class="cat-badge-icon" style="background:rgba(255,255,255,0.05);color:${escapeHtml(color)};border:1px solid ${escapeHtml(color)};">
+                      ${renderIconByKey(cat.icon_key, 15)}
+                    </span>
+                    <div style="min-width:0;">
+                      <div style="font-weight:600;font-size:13px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span>${escapeHtml(cat.label)}</span>
+                        ${isProtected ? '<span class="tag">預設兜底</span>' : ''}
+                        ${isInactive ? '<span class="tag paused">已停用</span>' : ''}
+                      </div>
+                      <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">圖示：${escapeHtml(cat.icon_key || 'other')} · 排序 #${Number(cat.sort_order) || 1}</div>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-shrink:0;">
+                    <button class="btn btn-sm" data-edit-cat="${escapeHtml(cat.id)}" type="button">編輯</button>
+                    ${
+                      isProtected
+                        ? ''
+                        : `<button class="btn btn-sm btn-danger" data-del-cat="${escapeHtml(cat.id)}" type="button">刪除</button>`
+                    }
+                  </div>
+                </div>
+              `;
+              })
+              .join('')
           }
         </div>
       </div>
@@ -492,6 +614,138 @@ export function renderSettings(root) {
         onConfirm: async () => {
           state.rules = await LedgerApi.deleteRule(key);
           showToast('已刪除商戶規則');
+          renderSettings(root);
+        }
+      });
+    });
+  });
+
+  // M3: Default trip tag bar
+  document.getElementById('btn-save-default-trip-tag').addEventListener('click', async () => {
+    const saveBtn = document.getElementById('btn-save-default-trip-tag');
+    const raw = document.getElementById('cfg-default-trip-tag').value;
+    const cleaned = normalizeTagsString(raw).split(',').filter(Boolean)[0] || '';
+    saveBtn.disabled = true;
+    saveBtn.textContent = '儲存中...';
+    try {
+      state.defaultTripTag = await LedgerApi.saveDefaultTripTag(cleaned);
+      updateTopbarChrome();
+      renderSettings(root);
+      showToast(state.defaultTripTag ? `已設定預設行程標籤 #${state.defaultTripTag}` : '已清空預設行程標籤');
+    } catch (err) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '套用';
+      showToast(err.message || '儲存預設標籤失敗', 'error');
+    }
+  });
+
+  document.getElementById('btn-clear-default-trip-tag').addEventListener('click', async () => {
+    const clearBtn = document.getElementById('btn-clear-default-trip-tag');
+    clearBtn.disabled = true;
+    try {
+      state.defaultTripTag = await LedgerApi.saveDefaultTripTag('');
+      updateTopbarChrome();
+      renderSettings(root);
+      showToast('已清除預設行程標籤');
+    } catch (err) {
+      clearBtn.disabled = false;
+      showToast(err.message || '清除預設標籤失敗', 'error');
+    }
+  });
+
+  // M3: Accounts CRUD
+  document.getElementById('btn-add-account').addEventListener('click', () => openAccountModal(null));
+
+  document.querySelectorAll('[data-edit-account]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const acc = (state.accounts || []).find((a) => a.id === btn.dataset.editAccount);
+      if (acc) openAccountModal(acc);
+    });
+  });
+
+  document.querySelectorAll('[data-del-account]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.delAccount;
+      const acc = (state.accounts || []).find((a) => a.id === id);
+      openConfirmModal({
+        title: '刪除帳戶／信用卡',
+        message: '刪除後歷史交易仍會保留原本的付款方式文字，但不會再按此帳戶截數日歸集週期。',
+        detailsHtml: acc
+          ? `<div class="confirm-summary-row"><span class="confirm-summary-label">帳戶名稱</span><span class="confirm-summary-val">${escapeHtml(acc.name)}</span></div>`
+          : '',
+        confirmLabel: '確認刪除',
+        onConfirm: async () => {
+          const nextList = (state.accounts || []).filter((a) => a.id !== id);
+          state.accounts = await LedgerApi.saveAccounts(nextList);
+          showToast('已刪除帳戶設定');
+          renderSettings(root);
+        }
+      });
+    });
+  });
+
+  // M3: Custom Categories CRUD & 1-click 稅務
+  const quickTaxBtn = document.getElementById('btn-quick-add-tax');
+  if (quickTaxBtn) {
+    quickTaxBtn.addEventListener('click', async () => {
+      const current = getAllCategories();
+      if (current.some((c) => c.label === '稅務')) return;
+      quickTaxBtn.disabled = true;
+      quickTaxBtn.textContent = '新增中...';
+      try {
+        const nextList = [
+          ...current,
+          {
+            id: '稅務',
+            label: '稅務',
+            color: '#64748B',
+            icon_key: 'receipt',
+            sort_order: current.length + 1,
+            active: true
+          }
+        ];
+        const saved = await LedgerApi.saveCategories(nextList);
+        state.categories = saved;
+        setRuntimeCategories(saved);
+        renderSettings(root);
+        showToast('已一鍵新增「稅務」分類');
+      } catch (err) {
+        quickTaxBtn.disabled = false;
+        quickTaxBtn.textContent = '+ 稅務';
+        showToast(err.message || '新增「稅務」分類失敗', 'error');
+      }
+    });
+  }
+
+  document.getElementById('btn-add-category').addEventListener('click', () => openCategoryModal(null));
+
+  document.querySelectorAll('[data-edit-cat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cat = getAllCategories().find((c) => c.id === btn.dataset.editCat);
+      if (cat) openCategoryModal(cat);
+    });
+  });
+
+  document.querySelectorAll('[data-del-cat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.delCat;
+      const current = getAllCategories();
+      const cat = current.find((c) => c.id === id);
+      if (!cat || cat.label === '其他') {
+        showToast('「其他」為預設兜底分類，不可刪除', 'error');
+        return;
+      }
+      openConfirmModal({
+        title: '刪除自訂分類',
+        message: '刪除後舊交易的分類文字不會消失，但新記帳與預算將不再顯示此分類。',
+        detailsHtml: `<div class="confirm-summary-row"><span class="confirm-summary-label">分類名稱</span><span class="confirm-summary-val">${escapeHtml(cat.label)}</span></div>`,
+        confirmLabel: '確認刪除',
+        onConfirm: async () => {
+          const nextList = current.filter((c) => c.id !== id);
+          const saved = await LedgerApi.saveCategories(nextList);
+          state.categories = saved;
+          setRuntimeCategories(saved);
+          showToast(`已刪除分類「${cat.label}」`);
           renderSettings(root);
         }
       });

@@ -1,6 +1,12 @@
-import { CURRENCIES, formatHktDate, normalizeTransactionDateTime } from './config.js';
-import { buildDemoLedger } from './demo-data.js';
+import { CURRENCIES, formatHktDate, normalizeTransactionDateTime, setRuntimeCategories } from './config.js';
+import { DEFAULT_ACCOUNTS, DEFAULT_CATEGORIES, buildDemoLedger } from './demo-data.js';
 import { calculateNetShare, convertToHkd, normalizeYearMonth } from './parser-core.js';
+import {
+  formatLinkedAllocations,
+  isGenericPlaceholderMerchant,
+  normalizeTagsString,
+  parseLinkedAllocations
+} from './shared-core.js';
 
 function normalizeRecurringItem(item) {
   if (!item || typeof item !== 'object') return item;
@@ -12,7 +18,7 @@ function normalizeRecurringItem(item) {
 
 const STORAGE_KEYS = {
   CONFIG: 'auto_ledger_config_v1',
-  DEMO_STATE: 'auto_ledger_demo_state_v2',
+  DEMO_STATE: 'auto_ledger_demo_state_v3',
   LIVE_CACHE: 'auto_ledger_live_cache_v1'
 };
 
@@ -78,6 +84,10 @@ function applyDemoTxUpdates(current, updates, fxRates = null, defaultStatus = 'v
   const nextRecovered = Math.min(nextAmountHkd, Math.max(0, Number(merged.recovered_hkd) || 0));
   merged.recovered_hkd = nextRecovered;
   merged.my_share_hkd = calculateNetShare(nextAmountHkd, nextRecovered);
+  merged.split_with = String(merged.split_with || '').trim();
+  merged.linked_tx_id = String(merged.linked_tx_id || '').trim();
+  merged.tags = normalizeTagsString(merged.tags || '');
+  merged.split_expected_hkd = Math.round(Math.max(0, Number(merged.split_expected_hkd) || 0) * 100) / 100;
 
   if (updates.date && updates.date !== current.date) {
     merged.date = String(updates.date).slice(0, 10);
@@ -135,6 +145,9 @@ function loadDemoState() {
       const parsed = JSON.parse(raw);
       return {
         ...parsed,
+        accounts: Array.isArray(parsed.accounts) && parsed.accounts.length ? parsed.accounts : structuredClone(DEFAULT_ACCOUNTS),
+        categories: Array.isArray(parsed.categories) && parsed.categories.length ? parsed.categories : structuredClone(DEFAULT_CATEGORIES),
+        defaultTripTag: String(parsed.defaultTripTag || ''),
         notifications: { ...getDefaultNotificationSettings(), ...(parsed.notifications || {}) }
       };
     }
@@ -251,6 +264,9 @@ export const LedgerApi = {
         rules: data.rules || [],
         budgets: data.budgets || [],
         recurring: (data.recurring || []).map(normalizeRecurringItem),
+        accounts: Array.isArray(data.accounts) && data.accounts.length ? data.accounts : structuredClone(DEFAULT_ACCOUNTS),
+        categories: Array.isArray(data.categories) && data.categories.length ? data.categories : structuredClone(DEFAULT_CATEGORIES),
+        defaultTripTag: String(data.defaultTripTag || ''),
         fxRates: { ...getDefaultFxRates(), ...(data.fxRates || {}) },
         notifications: { ...getDefaultNotificationSettings(), ...(data.notifications || {}) },
         capabilities: data.capabilities || { hasGemini: false },
@@ -270,6 +286,9 @@ export const LedgerApi = {
           ...parsed,
           transactions: (parsed.transactions || []).map(normalizeTransactionDateTime),
           recurring: (parsed.recurring || []).map(normalizeRecurringItem),
+          accounts: Array.isArray(parsed.accounts) && parsed.accounts.length ? parsed.accounts : structuredClone(DEFAULT_ACCOUNTS),
+          categories: Array.isArray(parsed.categories) && parsed.categories.length ? parsed.categories : structuredClone(DEFAULT_CATEGORIES),
+          defaultTripTag: String(parsed.defaultTripTag || ''),
           fxRates: { ...getDefaultFxRates(), ...(parsed.fxRates || {}) },
           notifications: { ...getDefaultNotificationSettings(), ...(parsed.notifications || {}) },
           capabilities: parsed.capabilities || { hasGemini: false },
@@ -309,7 +328,8 @@ export const LedgerApi = {
     if (cfg.mode !== 'live') {
       const state = loadDemoState();
       const { amount_hkd, fx_rate } = convertToHkd(txPayload.amount_orig, txPayload.currency || 'HKD', fxRates);
-      const recovered = Number(txPayload.recovered_hkd) || 0;
+      const recovered = Math.min(amount_hkd, Math.max(0, Number(txPayload.recovered_hkd) || 0));
+      const splitExpected = Math.round(Math.max(0, Number(txPayload.split_expected_hkd) || 0) * 100) / 100;
       const newTx = {
         id: `demo_${Date.now()}`,
         date: formatHktDate(txPayload.date || new Date()),
@@ -327,7 +347,11 @@ export const LedgerApi = {
         my_share_hkd: calculateNetShare(amount_hkd, recovered),
         payment_method: txPayload.payment_method || '手動補記',
         status: 'verified',
-        note: txPayload.note || ''
+        note: txPayload.note || '',
+        split_with: String(txPayload.split_with || '').trim(),
+        linked_tx_id: String(txPayload.linked_tx_id || '').trim(),
+        tags: normalizeTagsString(txPayload.tags || ''),
+        split_expected_hkd: splitExpected
       };
       state.transactions.unshift(newTx);
       saveDemoState(state);
@@ -360,6 +384,8 @@ export const LedgerApi = {
       const state = loadDemoState();
       const idSet = new Set(ids);
       const upd = updates || {};
+      const cleanUpd = { ...upd };
+      delete cleanUpd.addTag;
       const isStrictStatusVerifyOnly = Object.keys(upd).length === 1 && upd.status === 'verified';
       const updatedList = [];
       for (let i = 0; i < state.transactions.length; i++) {
@@ -368,7 +394,10 @@ export const LedgerApi = {
         const isZeroOctopus = current.source === 'octopus' && Number(current.amount_hkd) === 0;
         if (isZeroOctopus && isStrictStatusVerifyOnly) continue;
 
-        const rowUpdates = { ...upd };
+        const rowUpdates = { ...cleanUpd };
+        if (upd.addTag) {
+          rowUpdates.tags = normalizeTagsString([current.tags, upd.addTag]);
+        }
         if (isZeroOctopus && upd.amount_orig === undefined && upd.amount_hkd === undefined && upd.status === 'verified') {
           rowUpdates.status = 'needs_review';
         }
@@ -565,6 +594,166 @@ export const LedgerApi = {
       return null;
     }
     return await callGasApi('generateInsight', { yearMonth });
+  },
+
+  async saveAccounts(accounts) {
+    const clean = (Array.isArray(accounts) ? accounts : []).map((a, idx) => ({
+      id: String((a && a.id) || `acc_${Date.now()}_${idx}`).trim(),
+      name: String((a && a.name) || `帳戶 ${idx + 1}`).trim(),
+      type: String((a && a.type) || 'credit_card').trim(),
+      aliases: String((a && a.aliases) || '').trim(),
+      statement_day: Math.min(31, Math.max(0, Number(a && a.statement_day) || 0)),
+      due_day: Math.min(31, Math.max(0, Number(a && a.due_day) || 0)),
+      monthly_target_hkd: Math.max(0, Number(a && a.monthly_target_hkd) || 0),
+      color: String((a && a.color) || '#6366F1').trim(),
+      active: !a || (a.active !== false && String(a.active).toLowerCase() !== 'false')
+    }));
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      state.accounts = clean;
+      saveDemoState(state);
+      return clean;
+    }
+    const res = await callGasApi('saveAccounts', { accounts: clean });
+    return res.accounts || clean;
+  },
+
+  async saveCategories(categories) {
+    const incoming = Array.isArray(categories) ? categories : [];
+    const seen = new Set();
+    const normalized = [];
+    for (let i = 0; i < incoming.length; i++) {
+      const item = incoming[i];
+      if (!item) continue;
+      const lbl = String(item.label || item.id || '').trim();
+      if (!lbl || seen.has(lbl)) continue;
+      seen.add(lbl);
+      const isOther = lbl === '其他';
+      normalized.push({
+        id: String(item.id || lbl).trim() || lbl,
+        label: lbl,
+        color: String(item.color || '#94A3B8').trim(),
+        icon_key: String(item.icon_key || 'dots').trim(),
+        sort_order: Number(item.sort_order) || (normalized.length + 1),
+        active: isOther ? true : (item.active !== false && String(item.active).toLowerCase() !== 'false')
+      });
+    }
+    if (!seen.has('其他')) {
+      normalized.push({
+        id: '其他',
+        label: '其他',
+        color: '#94A3B8',
+        icon_key: 'dots',
+        sort_order: normalized.length + 1,
+        active: true
+      });
+    }
+    normalized.sort((a, b) => a.sort_order - b.sort_order);
+    const reindexed = normalized.map((c, idx) => ({ ...c, sort_order: idx + 1 }));
+
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      state.categories = reindexed;
+      saveDemoState(state);
+      setRuntimeCategories(reindexed);
+      return reindexed;
+    }
+    const res = await callGasApi('saveCategories', { categories: reindexed });
+    const out = res.categories || reindexed;
+    setRuntimeCategories(out);
+    return out;
+  },
+
+  async saveDefaultTripTag(tag = '') {
+    const cleanTag = normalizeTagsString(tag || '');
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      state.defaultTripTag = cleanTag;
+      saveDemoState(state);
+      return cleanTag;
+    }
+    const res = await callGasApi('saveDefaultTripTag', { tag: cleanTag });
+    return res.defaultTripTag !== undefined ? String(res.defaultTripTag) : cleanTag;
+  },
+
+  async settleSplit(payload = {}) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      const incomingTxId = String(payload.incomingTxId || '').trim();
+      const grouped = new Map();
+      for (const a of payload.allocations || []) {
+        if (!a) continue;
+        const txId = String(a.txId || '').trim();
+        const amt = Math.round((Number(a.amount) || 0) * 100) / 100;
+        if (!txId || !(amt > 0)) continue;
+        if (incomingTxId && txId === incomingTxId) {
+          throw new Error('入帳收款與待結算支出不可為同一筆帳目');
+        }
+        grouped.set(txId, Math.round(((grouped.get(txId) || 0) + amt) * 100) / 100);
+      }
+      const allocations = Array.from(grouped.entries()).map(([txId, amount]) => ({ txId, amount }));
+      if (!allocations.length) {
+        throw new Error('請至少選擇一筆大於 0 的待結算帳目');
+      }
+
+      const totalAllocated = Math.round(allocations.reduce((acc, a) => acc + a.amount, 0) * 100) / 100;
+      let incomingIdx = -1;
+      if (incomingTxId) {
+        incomingIdx = state.transactions.findIndex((t) => t.id === incomingTxId);
+        if (incomingIdx === -1) throw new Error('找不到收款入帳紀錄');
+        const maxInc = Number(state.transactions[incomingIdx].amount_hkd) || 0;
+        if (totalAllocated > maxInc + 0.01) {
+          throw new Error(`分配金額合計不可超過該筆收款金額 HK$${maxInc.toFixed(2)}`);
+        }
+      }
+
+      const updatedTransactions = [];
+      for (const alloc of allocations) {
+        const tIdx = state.transactions.findIndex((t) => t.id === alloc.txId);
+        if (tIdx === -1) throw new Error(`找不到待結算帳目: ${alloc.txId}`);
+        const target = { ...state.transactions[tIdx] };
+        const gross = Number(target.amount_hkd) || 0;
+        const nextRec = Math.min(gross, Math.round(((Math.max(0, Number(target.recovered_hkd) || 0)) + alloc.amount) * 100) / 100);
+        target.recovered_hkd = nextRec;
+        target.my_share_hkd = calculateNetShare(gross, nextRec);
+        if (incomingTxId) {
+          const prevLinks = parseLinkedAllocations(target.linked_tx_id);
+          target.linked_tx_id = formatLinkedAllocations([...prevLinks, { txId: incomingTxId, amount: alloc.amount }]);
+        }
+        state.transactions[tIdx] = target;
+        updatedTransactions.push(target);
+      }
+
+      let incomingTransaction = null;
+      if (incomingIdx !== -1) {
+        const inc = { ...state.transactions[incomingIdx] };
+        const prevIncLinks = parseLinkedAllocations(inc.linked_tx_id);
+        inc.type = 'transfer';
+        inc.category = '內部轉帳';
+        inc.status = 'verified';
+        inc.linked_tx_id = formatLinkedAllocations([...prevIncLinks, ...allocations]);
+        const baseNote = String(inc.note || '').trim();
+        inc.note = baseNote ? (baseNote.includes('已結算 AA 拆帳') ? baseNote : `${baseNote} · 已結算 AA 拆帳`) : '已結算 AA 拆帳';
+        state.transactions[incomingIdx] = inc;
+        incomingTransaction = inc;
+        updatedTransactions.push(inc);
+      }
+
+      // Note: Do NOT learn MerchantRules during AA settlement.
+      saveDemoState(state);
+      return { ok: true, updatedTransactions, incomingTransaction };
+    }
+
+    const res = await callGasApi('settleSplit', payload);
+    return {
+      ...res,
+      updatedTransactions: (res.updatedTransactions || []).map(normalizeTransactionDateTime),
+      incomingTransaction: res.incomingTransaction ? normalizeTransactionDateTime(res.incomingTransaction) : null
+    };
   }
 };
 

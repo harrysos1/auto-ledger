@@ -1,13 +1,20 @@
 import { CURRENCIES, getSourceMeta, normalizePaymentMethod } from './config.js';
 import {
+  computePendingSplitHkd,
   extractCurrencyAmount,
   findDuplicateTransaction,
   formatEmailMerchantRaw,
+  formatLinkedAllocations,
+  getStatementCycleWindow,
   isAmountOnlyText,
   isGenericOctopusMerchant,
   isGenericPlaceholderMerchant,
+  matchAccountForTx,
   matchMerchantRule,
+  normalizeTagsString,
   parseAmountValue,
+  parseLinkedAllocations,
+  parseTagsList,
   personalNetHkd,
   spendContributionHkd,
   stripEmailBoilerplate,
@@ -15,14 +22,21 @@ import {
 } from './shared-core.js';
 
 export {
+  computePendingSplitHkd,
   extractCurrencyAmount,
   findDuplicateTransaction,
   formatEmailMerchantRaw,
+  formatLinkedAllocations,
+  getStatementCycleWindow,
   isAmountOnlyText,
   isGenericOctopusMerchant,
   isGenericPlaceholderMerchant,
+  matchAccountForTx,
   matchMerchantRule,
+  normalizeTagsString,
   parseAmountValue,
+  parseLinkedAllocations,
+  parseTagsList,
   personalNetHkd,
   spendContributionHkd,
   stripEmailBoilerplate,
@@ -1015,4 +1029,206 @@ export function computeBudgetAlertCrossing(transactions = [], budgets = [], year
 
   return { category, yearMonth, spent, limit, pct, threshold: level, key };
 }
+
+/**
+ * Compute statement-cycle spend rollup per active account (credit cards & wallets).
+ * Each transaction is assigned to at most one account via matchAccountForTx.
+ */
+export function computeAccountCycles(transactions = [], accounts = [], referenceDateStr = '') {
+  const activeAccounts = (accounts || []).filter(
+    (a) => a && a.name && a.active !== false && String(a.active).toLowerCase() !== 'false'
+  );
+  if (!activeAccounts.length) return [];
+
+  const buckets = new Map();
+  for (const acc of activeAccounts) {
+    const cycle = getStatementCycleWindow(acc.statement_day, referenceDateStr);
+    buckets.set(acc.id || acc.name, {
+      account: acc,
+      cycle,
+      grossSpend: 0,
+      netSpend: 0,
+      txCount: 0
+    });
+  }
+
+  for (const t of transactions) {
+    if (!t || (t.type !== 'expense' && t.type !== 'refund')) continue;
+    const matched = matchAccountForTx(t, activeAccounts);
+    if (!matched) continue;
+    const key = matched.id || matched.name;
+    const entry = buckets.get(key);
+    if (!entry) continue;
+    const d = String(t.date || '').slice(0, 10);
+    if (!d || d < entry.cycle.startDate || d > entry.cycle.endDate) continue;
+
+    const sign = t.type === 'refund' ? -1 : 1;
+    entry.grossSpend += sign * (Number(t.amount_hkd) || 0);
+    entry.netSpend += sign * personalNetHkd(t);
+    entry.txCount += 1;
+  }
+
+  return Array.from(buckets.values()).map((entry) => {
+    const grossSpend = Math.round(Math.max(0, entry.grossSpend) * 100) / 100;
+    const netSpend = Math.round(Math.max(0, entry.netSpend) * 100) / 100;
+    const target = Math.max(0, Number(entry.account.monthly_target_hkd) || 0);
+    const targetPct = target > 0 ? Math.round((netSpend / target) * 100) : 0;
+    return {
+      account: entry.account,
+      cycle: entry.cycle,
+      grossSpend,
+      netSpend,
+      txCount: entry.txCount,
+      target,
+      targetPct
+    };
+  });
+}
+
+/**
+ * Summarize cash-basis AA split recovery and pending receivables per counterparty.
+ */
+export function computeSplitSummary(transactions = []) {
+  const peopleMap = new Map();
+  const pendingTransactions = [];
+  let totalPending = 0;
+  let totalRecovered = 0;
+
+  for (const t of transactions) {
+    if (!t || (t.type !== 'expense' && t.type !== 'refund')) continue;
+    const recovered = Math.max(0, Number(t.recovered_hkd) || 0);
+    const expected = Math.max(0, Number(t.split_expected_hkd) || 0);
+    const personRaw = String(t.split_with || '').trim();
+    if (!recovered && !expected && !personRaw) continue;
+
+    const personName = personRaw || '未指定對象';
+    const pending = computePendingSplitHkd(t);
+    const gross = Number(t.amount_hkd) || 0;
+
+    if (!peopleMap.has(personName)) {
+      peopleMap.set(personName, {
+        name: personName,
+        paidGross: 0,
+        expectedTotal: 0,
+        recoveredTotal: 0,
+        pendingTotal: 0,
+        txCount: 0,
+        pendingTransactions: []
+      });
+    }
+    const bucket = peopleMap.get(personName);
+    bucket.paidGross += gross;
+    bucket.expectedTotal += expected;
+    bucket.recoveredTotal += recovered;
+    bucket.pendingTotal += pending;
+    bucket.txCount += 1;
+
+    totalRecovered += recovered;
+    totalPending += pending;
+
+    if (pending > 0) {
+      bucket.pendingTransactions.push(t);
+      pendingTransactions.push(t);
+    }
+  }
+
+  const round2 = (n) => Math.round(n * 100) / 100;
+  const people = Array.from(peopleMap.values())
+    .map((p) => ({
+      ...p,
+      paidGross: round2(p.paidGross),
+      expectedTotal: round2(p.expectedTotal),
+      recoveredTotal: round2(p.recoveredTotal),
+      pendingTotal: round2(p.pendingTotal),
+      pendingTransactions: p.pendingTransactions.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))
+    }))
+    .sort((a, b) => b.pendingTotal - a.pendingTotal || b.recoveredTotal - a.recoveredTotal);
+
+  return {
+    totalPending: round2(totalPending),
+    totalRecovered: round2(totalRecovered),
+    people,
+    pendingTransactions: pendingTransactions.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))
+  };
+}
+
+/**
+ * Aggregate trip / project expenses grouped by #tags.
+ */
+export function computeTripRollups(transactions = []) {
+  const tagMap = new Map();
+
+  for (const t of transactions) {
+    if (!t) continue;
+    const tags = parseTagsList(t.tags);
+    if (!tags.length) continue;
+
+    const d = String(t.date || '').slice(0, 10);
+    const spendDelta = spendContributionHkd(t);
+    const grossDelta = t.type === 'expense'
+      ? (Number(t.amount_hkd) || 0)
+      : (t.type === 'refund' ? -(Number(t.amount_hkd) || 0) : 0);
+    const cat = t.category || '其他';
+    const cur = String(t.currency || 'HKD').toUpperCase();
+    const origDelta = (t.type === 'expense' || t.type === 'refund')
+      ? ((t.type === 'refund' ? -1 : 1) * (Number(t.amount_orig ?? t.amount_hkd) || 0))
+      : 0;
+
+    for (const tag of tags) {
+      if (!tagMap.has(tag)) {
+        tagMap.set(tag, {
+          tag,
+          txCount: 0,
+          startDate: d || '',
+          endDate: d || '',
+          totalExpenseHkd: 0,
+          totalGrossHkd: 0,
+          curMap: new Map(),
+          catMap: new Map(),
+          transactions: []
+        });
+      }
+      const bucket = tagMap.get(tag);
+      bucket.txCount += 1;
+      bucket.transactions.push(t);
+      if (d) {
+        if (!bucket.startDate || d < bucket.startDate) bucket.startDate = d;
+        if (!bucket.endDate || d > bucket.endDate) bucket.endDate = d;
+      }
+      bucket.totalExpenseHkd += spendDelta;
+      bucket.totalGrossHkd += grossDelta;
+      if (origDelta !== 0) {
+        bucket.curMap.set(cur, (bucket.curMap.get(cur) || 0) + origDelta);
+      }
+      if (spendDelta !== 0) {
+        bucket.catMap.set(cat, (bucket.catMap.get(cat) || 0) + spendDelta);
+      }
+    }
+  }
+
+  const round2 = (n) => Math.round(n * 100) / 100;
+  return Array.from(tagMap.values())
+    .map((b) => {
+      const currencyTotals = Array.from(b.curMap.entries())
+        .map(([currency, amount]) => ({ currency, amount: round2(Math.max(0, amount)) }))
+        .filter((x) => x.amount > 0);
+      const categoryBreakdown = Array.from(b.catMap.entries())
+        .map(([category, amount]) => ({ category, amount: round2(Math.max(0, amount)) }))
+        .filter((x) => x.amount > 0)
+        .sort((a, c) => c.amount - a.amount);
+      return {
+        tag: b.tag,
+        txCount: b.txCount,
+        startDate: b.startDate,
+        endDate: b.endDate,
+        totalExpenseHkd: round2(Math.max(0, b.totalExpenseHkd)),
+        totalGrossHkd: round2(Math.max(0, b.totalGrossHkd)),
+        currencyTotals,
+        categoryBreakdown,
+        transactions: b.transactions
+      };
+    })
+    .sort((a, b) => String(b.endDate || '').localeCompare(String(a.endDate || '')) || b.totalExpenseHkd - a.totalExpenseHkd);
+}
+
 

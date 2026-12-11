@@ -1,5 +1,5 @@
-import { CATEGORIES, formatHKD, getCategoryMeta, renderCategoryIcon } from '../config.js';
-import { computeMonthlyStats, generateLocalInsights } from '../parser-core.js';
+import { formatHKD, getActiveCategories, getCategoryMeta, renderCategoryIcon } from '../config.js';
+import { computeMonthlyStats, computeSplitSummary, generateLocalInsights } from '../parser-core.js';
 import { LedgerApi } from '../api.js';
 import { renderCategoryDonut, renderDailyTrendChart } from '../charts.js';
 import { escapeHtml, renderCurrentView, setView, shiftMonth, showToast, state } from '../state.js';
@@ -31,6 +31,7 @@ export function renderOverview(root) {
   const prevYm = shiftMonth(state.yearMonth, -1);
   const stats = computeMonthlyStats(state.transactions, state.budgets, state.yearMonth);
   const prevStats = computeMonthlyStats(state.transactions, state.budgets, prevYm);
+  const splitSummary = computeSplitSummary(state.transactions);
 
   let momHtml = `<span class="mom-badge neutral">暫無上月對比</span>`;
   if (prevStats.totalExpense > 0) {
@@ -83,7 +84,7 @@ export function renderOverview(root) {
     : `<div class="empty-state" style="padding:18px 0;">本月暫無支出紀錄</div>`;
 
   // Budget items sorted by usage % desc
-  const budgetRows = CATEGORIES.map((cat) => {
+  const budgetRows = getActiveCategories().map((cat) => {
     const b = state.budgets.find((item) => item.category === cat.id);
     const limit = b ? Number(b.monthly_limit_hkd) : 0;
     const found = stats.categoryBreakdown.find((c) => c.category === cat.id);
@@ -111,8 +112,18 @@ export function renderOverview(root) {
                   : ''
               }
               ${
+                splitSummary.totalPending > 0
+                  ? `<button id="btn-hero-pending-aa" class="tag review" type="button" style="border:none;cursor:pointer;">待收 AA ${formatHKD(splitSummary.totalPending, { decimals: 0 })}</button>`
+                  : ''
+              }
+              ${
                 stats.totalRecovered > 0
                   ? `<span class="tag aa">已扣減 AA 代付 ${formatHKD(stats.totalRecovered, { decimals: 0 })}</span>`
+                  : ''
+              }
+              ${
+                state.defaultTripTag
+                  ? `<span class="tag fx">預設行程 #${escapeHtml(state.defaultTripTag)}</span>`
                   : ''
               }
             </div>
@@ -225,6 +236,13 @@ export function renderOverview(root) {
     reviewBtn.addEventListener('click', () => {
       state.filters.onlyReview = true;
       setView('ledger');
+    });
+  }
+
+  const pendingAaBtn = document.getElementById('btn-hero-pending-aa');
+  if (pendingAaBtn) {
+    pendingAaBtn.addEventListener('click', () => {
+      setView('analytics');
     });
   }
 

@@ -356,3 +356,204 @@ export function summarizeNetSpend(transactions, yearMonth, category) {
   });
   return { total: Math.round(Math.max(0, total) * 100) / 100, byCategory: byCategory };
 }
+
+/* ==================== Milestone 3: Splits, Tags & Accounts ==================== */
+
+export function parseLinkedAllocations(linkedStr) {
+  const raw = String(linkedStr || '').trim();
+  if (!raw) return [];
+  const parts = raw.split(',');
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const item = parts[i].trim();
+    if (!item) continue;
+    const colonIdx = item.lastIndexOf(':');
+    if (colonIdx <= 0) continue;
+    const txId = item.slice(0, colonIdx).trim();
+    const amt = Math.round((Number(item.slice(colonIdx + 1).trim()) || 0) * 100) / 100;
+    if (!txId || !(amt > 0)) continue;
+    out.push({ txId: txId, amount: amt });
+  }
+  return out;
+}
+
+export function formatLinkedAllocations(allocations) {
+  const list = Array.isArray(allocations) ? allocations : [];
+  const order = [];
+  const byId = {};
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (!entry) continue;
+    const txId = String(entry.txId || '').trim();
+    const amt = Math.round((Number(entry.amount) || 0) * 100) / 100;
+    if (!txId || !(amt > 0)) continue;
+    if (byId[txId] === undefined) {
+      byId[txId] = amt;
+      order.push(txId);
+    } else {
+      byId[txId] = Math.round((byId[txId] + amt) * 100) / 100;
+    }
+  }
+  return order.map(function (id) {
+    return id + ':' + byId[id].toFixed(2);
+  }).join(',');
+}
+
+export function parseTagsList(tagsInput) {
+  if (!tagsInput) return [];
+  let rawTokens = [];
+  if (Array.isArray(tagsInput)) {
+    for (let i = 0; i < tagsInput.length; i++) {
+      const part = String(tagsInput[i] || '').split(/[,，\s]+/);
+      for (let j = 0; j < part.length; j++) rawTokens.push(part[j]);
+    }
+  } else {
+    rawTokens = String(tagsInput).split(/[,，\s]+/);
+  }
+  const seen = {};
+  const out = [];
+  for (let i = 0; i < rawTokens.length; i++) {
+    const clean = String(rawTokens[i] || '').replace(/^#+/, '').replace(/,/g, '').trim();
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (seen[lower]) continue;
+    seen[lower] = true;
+    out.push(clean);
+  }
+  return out;
+}
+
+export function normalizeTagsString(tagsInput) {
+  return parseTagsList(tagsInput).join(',');
+}
+
+function daysInMonthUtc_(year, month1To12) {
+  return new Date(Date.UTC(year, month1To12, 0)).getUTCDate();
+}
+
+function formatYmdUtc_(utcMs) {
+  return new Date(utcMs).toISOString().slice(0, 10);
+}
+
+function makeUtcDateMs_(year, month1To12, day) {
+  return Date.UTC(year, month1To12 - 1, day);
+}
+
+function shiftYearMonthTuple_(year, month1To12, deltaMonths) {
+  const total = year * 12 + (month1To12 - 1) + deltaMonths;
+  const nextY = Math.floor(total / 12);
+  const nextM = (total % 12 + 12) % 12 + 1;
+  return { year: nextY, month: nextM };
+}
+
+export function getStatementCycleWindow(statementDay, referenceDateStr) {
+  const rawDay = parseInt(statementDay, 10);
+  const stmtDay = (!isNaN(rawDay) && rawDay > 0) ? Math.min(31, rawDay) : 0;
+
+  let refStr = String(referenceDateStr || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(refStr)) {
+    refStr = formatYmdUtc_(Date.now() + 8 * 3600 * 1000);
+  }
+  const parts = refStr.split('-');
+  const y = Number(parts[0]);
+  const m = Number(parts[1]);
+  const d = Number(parts[2]);
+  const refMs = makeUtcDateMs_(y, m, d);
+
+  if (stmtDay === 0) {
+    const lastDay = daysInMonthUtc_(y, m);
+    const startMs = makeUtcDateMs_(y, m, 1);
+    const endMs = makeUtcDateMs_(y, m, lastDay);
+    return {
+      startDate: formatYmdUtc_(startMs),
+      endDate: formatYmdUtc_(endMs),
+      statementDay: 0,
+      daysRemaining: Math.max(0, Math.round((endMs - refMs) / 86400000))
+    };
+  }
+
+  const curCloseDay = Math.min(stmtDay, daysInMonthUtc_(y, m));
+  let startMs;
+  let endMs;
+
+  if (d <= curCloseDay) {
+    endMs = makeUtcDateMs_(y, m, curCloseDay);
+    const prev = shiftYearMonthTuple_(y, m, -1);
+    const prevCloseDay = Math.min(stmtDay, daysInMonthUtc_(prev.year, prev.month));
+    startMs = makeUtcDateMs_(prev.year, prev.month, prevCloseDay) + 86400000;
+  } else {
+    const curCloseMs = makeUtcDateMs_(y, m, curCloseDay);
+    startMs = curCloseMs + 86400000;
+    const next = shiftYearMonthTuple_(y, m, 1);
+    const nextCloseDay = Math.min(stmtDay, daysInMonthUtc_(next.year, next.month));
+    endMs = makeUtcDateMs_(next.year, next.month, nextCloseDay);
+  }
+
+  return {
+    startDate: formatYmdUtc_(startMs),
+    endDate: formatYmdUtc_(endMs),
+    statementDay: stmtDay,
+    daysRemaining: Math.max(0, Math.round((endMs - refMs) / 86400000))
+  };
+}
+
+export function matchAccountForTx(tx, accounts) {
+  const list = Array.isArray(accounts) ? accounts : [];
+  const activeAccounts = [];
+  for (let i = 0; i < list.length; i++) {
+    const acc = list[i];
+    if (!acc || !acc.name) continue;
+    if (acc.active === false || String(acc.active).toLowerCase() === 'false') continue;
+    activeAccounts.push(acc);
+  }
+  if (!tx || !activeAccounts.length) return null;
+
+  const pm = String(tx.payment_method || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const srcMap = {
+    apple_pay: 'apple pay',
+    octopus: '八達通',
+    payme: 'payme',
+    fps: 'hsbc fps',
+    email: 'hsbc 信用卡',
+    sms: 'hsbc 信用卡',
+    manual: '現金'
+  };
+  const srcFallback = srcMap[String(tx.source || '').trim().toLowerCase()] || '';
+
+  const findBestForString = function (needle) {
+    if (!needle) return null;
+    let best = null;
+    let bestScore = -1;
+    for (let i = 0; i < activeAccounts.length; i++) {
+      const acc = activeAccounts[i];
+      const tokens = [String(acc.name || '')].concat(String(acc.aliases || '').split(/[,，|\n]/));
+      for (let j = 0; j < tokens.length; j++) {
+        const tok = tokens[j].replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!tok) continue;
+        let score = -1;
+        if (needle === tok) {
+          score = 10000 + tok.length;
+        } else if (needle.indexOf(tok) !== -1) {
+          score = 1000 + tok.length;
+        } else if (needle.length >= 3 && tok.indexOf(needle) !== -1) {
+          score = 500 + needle.length;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          best = acc;
+        }
+      }
+    }
+    return best;
+  };
+
+  return findBestForString(pm) || findBestForString(srcFallback);
+}
+
+export function computePendingSplitHkd(tx) {
+  if (!tx) return 0;
+  const expected = Math.max(0, Number(tx.split_expected_hkd) || 0);
+  const recovered = Math.max(0, Number(tx.recovered_hkd) || 0);
+  return Math.round(Math.max(0, expected - recovered) * 100) / 100;
+}
+

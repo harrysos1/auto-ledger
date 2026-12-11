@@ -31,6 +31,9 @@ export const state = {
   rules: [],
   budgets: [],
   recurring: [],
+  accounts: [],
+  categories: [],
+  defaultTripTag: '',
   fxRates: getDefaultFxRates(),
   notifications: getDefaultNotificationSettings(),
   capabilities: { hasGemini: false },
@@ -45,6 +48,7 @@ export const state = {
     search: '',
     category: 'all',
     source: 'all',
+    tag: 'all',
     onlyReview: false,
     onlySplit: false,
     showTransfers: true

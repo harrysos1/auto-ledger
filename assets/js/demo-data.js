@@ -1,3 +1,5 @@
+import { DEFAULT_CATEGORIES } from './config.js';
+
 function pad2(n) {
   return String(n).padStart(2, '0');
 }
@@ -12,6 +14,15 @@ function clampDay(yearMonth, desiredDay) {
   const maxDay = new Date(y, m, 0).getDate();
   return `${yearMonth}-${pad2(Math.min(desiredDay, maxDay))}`;
 }
+
+export const DEFAULT_ACCOUNTS = [
+  { id: 'acc_hsbc', name: 'HSBC 信用卡', type: 'credit_card', aliases: 'HSBC 信用卡,HSBC Red,HSBC Visa,Apple Pay (HSBC Red),Apple Pay (HSBC Visa),Apple Pay (HSBC),HSBC Credit Card,hsbc_card', statement_day: 15, due_day: 5, monthly_target_hkd: 8000, color: '#EF4444', active: true },
+  { id: 'acc_aeon', name: 'AEON Visa Credit Card', type: 'credit_card', aliases: 'AEON,AEON Visa,AEON Visa Credit Card', statement_day: 20, due_day: 10, monthly_target_hkd: 3000, color: '#A855F7', active: true },
+  { id: 'acc_dbs', name: 'DBS 信用卡', type: 'credit_card', aliases: 'DBS,DBS 信用卡,DBS Live Fresh,Apple Pay (DBS)', statement_day: 25, due_day: 15, monthly_target_hkd: 3000, color: '#F59E0B', active: true },
+  { id: 'acc_octopus', name: '八達通', type: 'wallet', aliases: '八達通,Octopus,Apple Wallet 八達通,Mobile Octopus', statement_day: 0, due_day: 0, monthly_target_hkd: 1500, color: '#F97316', active: true },
+  { id: 'acc_payme', name: 'PayMe', type: 'wallet', aliases: 'PayMe,payme', statement_day: 0, due_day: 0, monthly_target_hkd: 2000, color: '#E11D48', active: true },
+  { id: 'acc_cash', name: '現金', type: 'cash', aliases: '現金,Cash', statement_day: 0, due_day: 0, monthly_target_hkd: 1000, color: '#10B981', active: true }
+];
 
 export const DEFAULT_MERCHANT_RULES = [
   { id: 'rule_1', pattern: 'MTR', match_type: 'contains', category: '交通', type: 'expense', normalized_name: '港鐵 MTR', hit_count: 28 },
@@ -93,6 +104,10 @@ export function buildDemoLedger(referenceDate = new Date()) {
       payment_method: partial.payment_method || 'Apple Pay',
       status: partial.status || 'auto',
       note: partial.note || '',
+      split_with: partial.split_with || '',
+      linked_tx_id: partial.linked_tx_id || '',
+      tags: partial.tags || '',
+      split_expected_hkd: partial.split_expected_hkd || 0,
       ...partial
     });
   };
@@ -102,18 +117,23 @@ export function buildDemoLedger(referenceDate = new Date()) {
   pushTx(ym0, 1, '09:15', { source: 'octopus', merchant: '港鐵 MTR', merchant_raw: 'MTR CORPORATION', category: '交通', amount_orig: 14.8, payment_method: 'Apple Wallet 八達通' });
   pushTx(ym0, 1, '13:05', { source: 'apple_pay', merchant: '大家樂', merchant_raw: 'CAFE DE CORAL', category: '餐飲', amount_orig: 58, payment_method: 'Apple Pay (HSBC Red)' });
   pushTx(ym0, 2, '08:42', { source: 'apple_pay', merchant: 'Pacific Coffee', merchant_raw: 'PACIFIC COFFEE CENTRAL', category: '餐飲', amount_orig: 42, payment_method: 'Apple Pay (HSBC Red)' });
-  pushTx(ym0, 2, '19:45', { source: 'apple_pay', merchant: '壽司郎 Sushiro', merchant_raw: 'SUSHIRO HK', category: '餐飲', amount_orig: 960, recovered_hkd: 640, payment_method: 'Apple Pay (HSBC Visa)', note: '3人晚餐 AA，PayMe 已收返 2 位朋友' });
+  pushTx(ym0, 2, '19:45', { source: 'apple_pay', merchant: '壽司郎 Sushiro', merchant_raw: 'SUSHIRO HK', category: '餐飲', amount_orig: 960, recovered_hkd: 640, split_with: 'Abbie', split_expected_hkd: 640, payment_method: 'Apple Pay (HSBC Visa)', note: '3人晚餐 AA，PayMe 已收返 2 位朋友' });
   pushTx(ym0, 3, '10:10', { source: 'octopus', merchant: '八達通增值', merchant_raw: 'OCTOPUS ADD VALUE', type: 'transfer', category: '內部轉帳', amount_orig: 500, payment_method: 'Apple Pay (HSBC Red)', note: '自動識別為內部轉帳，不計入消費' });
   pushTx(ym0, 3, '18:20', { source: 'octopus', merchant: '7-Eleven', merchant_raw: '7-ELEVEN #0412', category: '日用品', amount_orig: 34.5, payment_method: 'Apple Wallet 八達通' });
   pushTx(ym0, 4, '11:30', { source: 'email', merchant: 'OpenAI ChatGPT Plus', merchant_raw: 'OPENAI *CHATGPT SUBSCR', category: '訂閱服務', amount_orig: 20, currency: 'USD', fx_rate: 7.78, amount_hkd: 155.6, payment_method: 'HSBC 信用卡', note: '已合併銀行 Email 帳單' });
+  pushTx(ym0, Math.min(curDay, 4), '20:10', { source: 'apple_pay', merchant: '一蘭拉麵', merchant_raw: 'ICHIRAN RAMEN HK', category: '餐飲', amount_orig: 320, split_with: 'Abbie', split_expected_hkd: 160, recovered_hkd: 0, payment_method: 'Apple Pay (HSBC Red)', note: '2人晚餐（待 Abbie AA）' });
   pushTx(ym0, 5, '08:00', { source: 'recurring', merchant: '網上行光纖寬頻', category: '居住水電', amount_orig: 198, payment_method: 'HSBC 信用卡', status: 'verified' });
   pushTx(ym0, 5, '08:00', { source: 'recurring', type: 'investment', merchant: '月供投資 ETF', category: '投資儲蓄', amount_orig: 3000, payment_method: 'HSBC FPS', status: 'verified', note: '每月固定投資撥備（不計入消費支出）' });
   pushTx(ym0, 5, '12:40', { source: 'octopus', merchant: '譚仔三哥', merchant_raw: 'TAMJAI SAMGOR', category: '餐飲', amount_orig: 54, payment_method: 'Apple Wallet 八達通' });
+  pushTx(ym0, Math.min(curDay, 5), '19:15', { source: 'apple_pay', merchant: '一蘭拉麵 澀谷店', merchant_raw: 'ICHIRAN SHIBUYA', category: '餐飲', amount_orig: 3200, currency: 'JPY', fx_rate: 0.052, amount_hkd: 166.4, tags: '東京2026', payment_method: 'AEON Visa Credit Card' });
   pushTx(ym0, 5, '20:15', { source: 'email', merchant: 'HKTVmall', merchant_raw: 'HKTVMALL ONLINE', category: '購物', amount_orig: 648, payment_method: 'HSBC 信用卡', note: '已合併 HSBC 網購通知' });
   pushTx(ym0, Math.min(curDay, 6), '09:00', { source: 'fps', type: 'income', merchant: '公司出糧', merchant_raw: 'SALARY AUTOPAY', category: '收入', amount_orig: 36500, payment_method: 'HSBC FPS', status: 'verified', note: '月薪入帳' });
+  pushTx(ym0, Math.min(curDay, 6), '10:30', { source: 'apple_pay', merchant: '成田機場 Express', merchant_raw: 'JR EAST NARITA EXPRESS', category: '交通', amount_orig: 4070, currency: 'JPY', fx_rate: 0.052, amount_hkd: 211.64, tags: '東京2026', payment_method: 'Apple Wallet 八達通' });
   pushTx(ym0, Math.min(curDay, 6), '15:20', { source: 'apple_pay', merchant: 'DON DON DONKI', merchant_raw: 'DONKI CAUSEWAY BAY', category: '日用品', amount_orig: 312.5, payment_method: 'Apple Pay (HSBC Red)' });
+  pushTx(ym0, Math.min(curDay, 6), '16:40', { source: 'apple_pay', merchant: '惠康超級市場', merchant_raw: 'WELLCOME HOUSEHOLD', category: '日用品', amount_orig: 240, split_with: 'Abbie', split_expected_hkd: 120, recovered_hkd: 0, tags: '家居日用', payment_method: 'Apple Pay (HSBC Red)', note: '家用補給平分（待收 HK$120）' });
   pushTx(ym0, Math.min(curDay, 7), '13:15', { source: 'payme', merchant: 'PM*KFC KOWLOON', merchant_raw: 'PM*KFC KOWLOON BAY', category: '餐飲', amount_orig: 76, payment_method: 'PayMe', status: 'needs_review', note: 'AI 建議：餐飲 (信心度 68%)' });
   pushTx(ym0, Math.min(curDay, 7), '17:50', { source: 'sms', merchant: 'UNIQ*CENTRAL STORE', merchant_raw: 'HSBC SMS: HKD 598.00 at UNIQ*CENTRAL', category: '購物', amount_orig: 598, payment_method: 'HSBC 信用卡', status: 'needs_review', note: '待確認商戶分類' });
+  pushTx(ym0, Math.min(curDay, 7), '19:20', { source: 'payme', type: 'income', merchant: 'PayMe 收款 - Abbie', merchant_raw: 'PayMe from Abbie Chan HKD 280.00', category: '收入', amount_orig: 280, payment_method: 'PayMe', status: 'needs_review', note: '待確認是否 AA 找數' });
 
   // Additional mid-month realistic items if curDay >= 10
   if (curDay >= 10) {
@@ -139,6 +159,7 @@ export function buildDemoLedger(referenceDate = new Date()) {
   pushTx(ym1, 14, '12:30', { source: 'apple_pay', merchant: 'Starbucks', category: '餐飲', amount_orig: 185, payment_method: 'Apple Pay' });
   pushTx(ym1, 16, '20:00', { source: 'email', merchant: 'HKTVmall', category: '日用品', amount_orig: 720, payment_method: 'HSBC 信用卡' });
   pushTx(ym1, 21, '15:00', { source: 'apple_pay', merchant: '百老匯戲院 & 晚餐', category: '娛樂社交', amount_orig: 680, payment_method: 'Apple Pay' });
+  pushTx(ym1, 22, '15:00', { source: 'email', merchant: '東京新宿酒店', merchant_raw: 'HOTEL GRACERY SHINJUKU', category: '旅行', amount_orig: 1800, tags: '東京2026', payment_method: 'HSBC 信用卡' });
   pushTx(ym1, 24, '11:00', { source: 'recurring', merchant: '訂閱組合 (Netflix/iCloud/寬頻/Gym)', category: '訂閱服務', amount_orig: 829, payment_method: 'HSBC 信用卡' });
   pushTx(ym1, 27, '18:30', { source: 'octopus', merchant: '惠康 Wellcome', category: '日用品', amount_orig: 460, payment_method: 'Apple Wallet 八達通' });
 
@@ -164,6 +185,11 @@ export function buildDemoLedger(referenceDate = new Date()) {
     transactions: tx.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)),
     rules: structuredClone(DEFAULT_MERCHANT_RULES),
     budgets: structuredClone(DEFAULT_BUDGETS),
-    recurring: structuredClone(DEFAULT_RECURRING)
+    recurring: structuredClone(DEFAULT_RECURRING),
+    accounts: structuredClone(DEFAULT_ACCOUNTS),
+    categories: structuredClone(DEFAULT_CATEGORIES),
+    defaultTripTag: ''
   };
 }
+
+export { DEFAULT_CATEGORIES };

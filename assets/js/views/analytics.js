@@ -1,9 +1,18 @@
-import { formatCurrencyAmount, formatHKD, getCategoryMeta } from '../config.js';
-import { computeMonthlyStats, convertToHkd } from '../parser-core.js';
+import { formatCurrencyAmount, formatHKD, formatHktDate, getCategoryMeta, getCurrentHktYearMonth } from '../config.js';
+import {
+  computeAccountCycles,
+  computeMonthlyStats,
+  computeRangeStats,
+  computeSplitSummary,
+  computeTripRollups,
+  convertToHkd
+} from '../parser-core.js';
+import { exportCsv, exportExcel } from '../exporter.js';
 import { LedgerApi } from '../api.js';
 import { renderPaymentMethodChart, renderSixMonthChart } from '../charts.js';
-import { escapeHtml, shiftMonth, showToast, state } from '../state.js';
+import { escapeHtml, setView, shiftMonth, showToast, state } from '../state.js';
 import { openConfirmModal, openRecurringModal } from '../components/modals.js';
+import { openAccountModal, openSettleSplitModal } from '../components/m3-modals.js';
 
 export function renderAnalytics(root) {
   const stats = computeMonthlyStats(state.transactions, state.budgets, state.yearMonth);
@@ -28,6 +37,15 @@ export function renderAnalytics(root) {
     .reduce((acc, r) => acc + convertToHkd(r.amount, r.currency || 'HKD', state.fxRates).amount_hkd, 0);
   const payMode = state.paymentChartMode === 'source' ? 'source' : 'method';
   const activePayBreakdown = payMode === 'source' ? stats.sourceBreakdown : stats.paymentMethodBreakdown;
+  const accounts = state.accounts || [];
+  const cycleRefDate =
+    !state.yearMonth || state.yearMonth === getCurrentHktYearMonth()
+      ? formatHktDate()
+      : `${state.yearMonth}-15`;
+  const accountCycles = computeAccountCycles(state.transactions, accounts, cycleRefDate);
+  const splitSummary = computeSplitSummary(state.transactions);
+  const trips = computeTripRollups(state.transactions);
+  const accTypeLabels = { credit_card: '信用卡', wallet: '電子錢包', cash: '現金 / 銀行' };
 
   root.innerHTML = `
     <div class="grid-2">
@@ -132,6 +150,177 @@ export function renderAnalytics(root) {
         </div>
       </div>
     </div>
+
+    <div class="grid-2" style="margin-top:16px;">
+      <div class="card" id="analytics-account-cycles">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">卡片與帳戶週期</h3>
+            <span class="card-subtitle">依各卡截數日及付款別名自動歸集淨實付</span>
+          </div>
+          <button id="btn-analytics-add-acc" class="btn btn-sm" type="button">+ 新增帳戶</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          ${
+            accountCycles.length
+              ? accountCycles
+                  .map((item) => {
+                    const acc = item.account;
+                    const cyc = item.cycle;
+                    const typeText = accTypeLabels[acc.type] || '帳戶';
+                    const fillColor =
+                      item.targetPct >= 100
+                        ? 'var(--accent-rose)'
+                        : item.targetPct >= 80
+                          ? 'var(--accent-amber)'
+                          : acc.color || 'var(--accent-emerald)';
+                    return `
+                    <div class="account-cycle-row">
+                      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
+                        <div style="min-width:0;">
+                          <div style="font-weight:700;font-size:13.5px;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                            <span style="width:9px;height:9px;border-radius:50%;background:${escapeHtml(acc.color || '#6366F1')};display:inline-block;flex-shrink:0;"></span>
+                            <span>${escapeHtml(acc.name)}</span>
+                            <span class="tag">${escapeHtml(typeText)}</span>
+                          </div>
+                          <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px;">
+                            ${escapeHtml(cyc.startDate)} ~ ${escapeHtml(cyc.endDate)} · ${cyc.statementDay > 0 ? `截數日 ${cyc.statementDay} 號 · 剩 ${cyc.daysRemaining} 日` : '按自然月'}${Number(acc.due_day) > 0 ? ` · 還款日 ${Number(acc.due_day)} 號` : ''} · ${item.txCount} 筆
+                          </div>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                          <div style="text-align:right;">
+                            <div class="num" style="font-weight:700;font-size:14px;">${formatHKD(item.netSpend)}</div>
+                            ${
+                              item.grossSpend - item.netSpend > 0.01
+                                ? `<div class="num" style="font-size:11px;color:var(--text-muted);">代付 ${formatHKD(item.grossSpend, { decimals: 0 })}</div>`
+                                : ''
+                            }
+                          </div>
+                          <button class="btn btn-sm" data-edit-acc="${escapeHtml(acc.id)}" type="button">編輯</button>
+                        </div>
+                      </div>
+                      ${
+                        item.target > 0
+                          ? `
+                        <div style="margin-top:8px;">
+                          <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted);margin-bottom:4px;">
+                            <span>週期預算進度</span>
+                            <span class="num">${item.targetPct}% · 上限 ${formatHKD(item.target, { decimals: 0 })}</span>
+                          </div>
+                          <div class="progress-track" style="height:6px;">
+                            <div class="progress-fill" style="width:${Math.min(100, item.targetPct)}%;background:${escapeHtml(fillColor)};"></div>
+                          </div>
+                        </div>
+                      `
+                          : ''
+                      }
+                    </div>
+                  `;
+                  })
+                  .join('')
+              : '<div class="empty-state" style="padding:20px 0;">未有已啟用帳戶，點擊右上角「+ 新增帳戶」設定月結單截數日。</div>'
+          }
+        </div>
+      </div>
+
+      <div class="card" id="analytics-split-summary">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">AA 拆帳與待收結算</h3>
+            <span class="card-subtitle">待收 <strong class="num" style="color:${splitSummary.totalPending > 0 ? '#FBBF24' : 'var(--accent-emerald)'};">${formatHKD(splitSummary.totalPending)}</strong> · 累計已收回 <span class="num">${formatHKD(splitSummary.totalRecovered)}</span></span>
+          </div>
+          <button id="btn-open-settle-all" class="btn btn-sm ${splitSummary.totalPending > 0 ? 'btn-primary' : ''}" type="button">結算 AA 帳目</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          ${
+            splitSummary.people.length
+              ? splitSummary.people
+                  .map((p) => {
+                    const hasPending = p.pendingTotal > 0;
+                    return `
+                    <div class="split-person-row">
+                      <div style="min-width:0;">
+                        <div style="font-weight:700;font-size:13.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                          <span>${escapeHtml(p.name)}</span>
+                          <span class="tag">${p.txCount} 筆</span>
+                          ${hasPending ? `<span class="tag review num">待收 ${formatHKD(p.pendingTotal)}</span>` : '<span class="tag">已清帳</span>'}
+                        </div>
+                        <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px;">
+                          代付 ${formatHKD(p.paidGross)} · 對方應付 ${formatHKD(p.expectedTotal)} · 已收回 ${formatHKD(p.recoveredTotal)}
+                        </div>
+                      </div>
+                      <div style="flex-shrink:0;">
+                        ${
+                          hasPending
+                            ? `<button class="btn btn-sm btn-primary" data-settle-person="${escapeHtml(p.name)}" type="button">為 ${escapeHtml(p.name)} 結算</button>`
+                            : `<span class="num" style="font-size:12px;color:var(--accent-emerald);font-weight:600;">${formatHKD(0)}</span>`
+                        }
+                      </div>
+                    </div>
+                  `;
+                  })
+                  .join('')
+              : '<div class="empty-state" style="padding:20px 0;">暫無 AA 拆帳紀錄，於記帳或編輯交易填寫「拆帳對象」與「對方應付 AA 金額」即可追蹤。</div>'
+          }
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="analytics-trips-card" style="margin-top:16px;">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">行程／專案帳本 (#Tags)</h3>
+          <span class="card-subtitle">跨月份整合多幣別淨實付總覽${state.defaultTripTag ? ` · 預設記帳標籤 #${escapeHtml(state.defaultTripTag)}` : ''}</span>
+        </div>
+      </div>
+      ${
+        trips.length
+          ? `
+        <div class="grid-2">
+          ${trips
+            .map((trip) => `
+              <div class="trip-card">
+                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:8px;">
+                  <div style="min-width:0;">
+                    <button class="trip-tag-btn" data-jump-tag="${escapeHtml(trip.tag)}" type="button">#${escapeHtml(trip.tag)}</button>
+                    <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">
+                      ${escapeHtml(trip.startDate || '')} ~ ${escapeHtml(trip.endDate || '')} · ${trip.txCount} 筆交易
+                    </div>
+                  </div>
+                  <div style="text-align:right;flex-shrink:0;">
+                    <div class="num" style="font-size:17px;font-weight:800;color:var(--text-primary);">${formatHKD(trip.totalExpenseHkd)}</div>
+                    <div style="font-size:11px;color:var(--text-muted);">個人淨實付</div>
+                  </div>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+                  ${(trip.currencyTotals || [])
+                    .map((ct) => {
+                      const cur = String(ct.currency || 'HKD').toUpperCase();
+                      const formatted = formatCurrencyAmount(ct.amount, cur);
+                      const label = cur === 'HKD' ? formatted : `${cur} ${formatted}`;
+                      return `<span class="tag fx num">${escapeHtml(label)}</span>`;
+                    })
+                    .join('')}
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+                  ${(trip.categoryBreakdown || [])
+                    .slice(0, 4)
+                    .map((cb) => `<span class="pill" style="font-size:11px;padding:3px 9px;">${escapeHtml(cb.category)} ${formatHKD(cb.amount, { decimals: 0 })}</span>`)
+                    .join('')}
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--border-subtle);">
+                  <button class="btn btn-sm" data-jump-tag="${escapeHtml(trip.tag)}" type="button">查看帳本</button>
+                  <button class="btn btn-sm" data-export-trip-csv="${escapeHtml(trip.tag)}" type="button">匯出 CSV</button>
+                  <button class="btn btn-sm" data-export-trip-xlsx="${escapeHtml(trip.tag)}" type="button">匯出 Excel</button>
+                </div>
+              </div>
+            `)
+            .join('')}
+        </div>
+      `
+          : '<div class="empty-state" style="padding:20px 0;">未有 #標籤或行程項目，於快速記帳或批量編輯加入 #標籤即可自動彙總。</div>'
+      }
+    </div>
   `;
 
   renderSixMonthChart(document.getElementById('chart-six-month'), sixMonths);
@@ -195,6 +384,77 @@ export function renderAnalytics(root) {
           renderAnalytics(root);
         }
       });
+    });
+  });
+
+  document.getElementById('btn-analytics-add-acc')?.addEventListener('click', () => {
+    openAccountModal(null);
+  });
+
+  document.querySelectorAll('[data-edit-acc]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const acc = (state.accounts || []).find((a) => a.id === btn.dataset.editAcc);
+      if (acc) openAccountModal(acc);
+    });
+  });
+
+  document.getElementById('btn-open-settle-all')?.addEventListener('click', () => {
+    openSettleSplitModal(null, '');
+  });
+
+  document.querySelectorAll('[data-settle-person]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      openSettleSplitModal(null, btn.dataset.settlePerson || '');
+    });
+  });
+
+  document.querySelectorAll('[data-jump-tag]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tag = btn.dataset.jumpTag || '';
+      const trip = trips.find((t) => t.tag === tag);
+      state.filters.search = '';
+      state.filters.category = 'all';
+      state.filters.source = 'all';
+      state.filters.onlyReview = false;
+      state.filters.onlySplit = false;
+      state.filters.tag = tag || 'all';
+      if (trip && trip.endDate && !trip.transactions.some((t) => String(t.year_month || (t.date || '').slice(0, 7)) === state.yearMonth)) {
+        state.yearMonth = trip.endDate.slice(0, 7);
+      }
+      setView('ledger');
+    });
+  });
+
+  document.querySelectorAll('[data-export-trip-csv]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tag = btn.dataset.exportTripCsv || '';
+      const trip = trips.find((t) => t.tag === tag);
+      if (!trip || !trip.transactions.length) return;
+      const slug = tag.replace(/[^\w\u4e00-\u9fff-]+/g, '_') || 'trip';
+      exportCsv(trip.transactions, `trip-${slug}-${formatHktDate()}.csv`);
+      showToast(`已匯出 #${tag} CSV（${trip.transactions.length} 筆）`);
+    });
+  });
+
+  document.querySelectorAll('[data-export-trip-xlsx]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const tag = btn.dataset.exportTripXlsx || '';
+      const trip = trips.find((t) => t.tag === tag);
+      if (!trip || !trip.transactions.length) return;
+      const slug = tag.replace(/[^\w\u4e00-\u9fff-]+/g, '_') || 'trip';
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '匯出中...';
+      try {
+        const rangeStats = computeRangeStats(trip.transactions, state.budgets, `#${tag}`);
+        await exportExcel(trip.transactions, rangeStats, `trip-${slug}-${formatHktDate()}.xlsx`);
+        showToast(`已匯出 #${tag} Excel（${trip.transactions.length} 筆）`);
+      } catch (err) {
+        showToast(err.message || 'Excel 匯出失敗', 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
     });
   });
 }

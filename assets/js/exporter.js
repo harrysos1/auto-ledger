@@ -1,4 +1,5 @@
 import { formatHktDate, formatHktTime } from './config.js';
+import { computePendingSplitHkd } from './shared-core.js';
 
 function csvEscape(val) {
   const s = val === null || val === undefined ? '' : String(val);
@@ -23,7 +24,11 @@ const CSV_HEADERS = [
   '付款方式',
   '來源',
   '狀態',
-  '備註'
+  '備註',
+  '拆帳對象',
+  '待收AA(HKD)',
+  '標籤',
+  '關聯帳目'
 ];
 
 function mapTxToRow(t) {
@@ -52,7 +57,11 @@ function mapTxToRow(t) {
     t.payment_method || '',
     t.source || '',
     t.status || '',
-    t.note || ''
+    t.note || '',
+    t.split_with || '',
+    computePendingSplitHkd(t),
+    t.tags || '',
+    t.linked_tx_id || ''
   ];
 }
 

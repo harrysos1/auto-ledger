@@ -1,0 +1,550 @@
+import {
+  CATEGORY_ICONS,
+  formatHKD,
+  getAllCategories,
+  renderIconByKey,
+  setRuntimeCategories
+} from '../config.js';
+import {
+  computePendingSplitHkd,
+  computeSplitSummary
+} from '../parser-core.js';
+import { LedgerApi } from '../api.js';
+import {
+  escapeHtml,
+  renderCurrentView,
+  showToast,
+  state,
+  updateTopbarChrome
+} from '../state.js';
+import { closeModal, openModal } from './modals.js';
+
+const SWATCH_COLORS = [
+  '#EF4444', '#F97316', '#F59E0B', '#10B981', '#14B8A6',
+  '#06B6D4', '#38BDF8', '#6366F1', '#A855F7', '#EC4899', '#64748B'
+];
+
+const CATEGORY_PRESETS = [
+  { label: '稅務', color: '#64748B', icon_key: 'receipt' },
+  { label: '寵物', color: '#F59E0B', icon_key: 'paw' },
+  { label: '進修', color: '#38BDF8', icon_key: 'book' },
+  { label: '保險', color: '#6366F1', icon_key: 'shield' }
+];
+
+export function openAccountModal(existingAccount = null) {
+  const isEdit = Boolean(existingAccount);
+  let pickedColor = (existingAccount && existingAccount.color) || '#6366F1';
+  const accType = (existingAccount && existingAccount.type) || 'credit_card';
+  const initialActive = existingAccount
+    ? (existingAccount.active !== false && String(existingAccount.active).toLowerCase() !== 'false')
+    : true;
+
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">${isEdit ? '編輯信用卡／帳戶' : '新增信用卡／帳戶'}</h3>
+      <button id="modal-close" class="icon-btn" type="button">✕</button>
+    </div>
+
+    <div class="form-grid" style="margin-bottom:14px;">
+      <div class="form-field">
+        <label class="field-label" for="acc-name">帳戶名稱</label>
+        <input id="acc-name" class="input" placeholder="例如：HSBC Red Card、AEON Visa" value="${escapeHtml(existingAccount ? existingAccount.name : '')}" autofocus />
+      </div>
+      <div class="form-field">
+        <label class="field-label" for="acc-type">帳戶類型</label>
+        <select id="acc-type" class="input">
+          <option value="credit_card" ${accType === 'credit_card' ? 'selected' : ''}>信用卡</option>
+          <option value="wallet" ${accType === 'wallet' ? 'selected' : ''}>電子錢包</option>
+          <option value="cash" ${accType === 'cash' ? 'selected' : ''}>現金 / 銀行戶口</option>
+        </select>
+      </div>
+      <div class="form-field full">
+        <label class="field-label" for="acc-aliases">付款方式別名（逗號分隔，自動匹配帳單）</label>
+        <input id="acc-aliases" class="input" placeholder="例如：Apple Pay (HSBC Red), HSBC Red, HSBC 信用卡" value="${escapeHtml(existingAccount ? (existingAccount.aliases || '') : '')}" />
+      </div>
+      <div class="form-field">
+        <label class="field-label" for="acc-stmt-day">月結單截數日 (0 = 按自然月)</label>
+        <input id="acc-stmt-day" class="input num" type="number" min="0" max="31" value="${existingAccount ? (Number(existingAccount.statement_day) || 0) : 15}" />
+      </div>
+      <div class="form-field">
+        <label class="field-label" for="acc-due-day">還款到期日 (選填)</label>
+        <input id="acc-due-day" class="input num" type="number" min="0" max="31" value="${existingAccount ? (Number(existingAccount.due_day) || 0) : 5}" />
+      </div>
+      <div class="form-field full">
+        <label class="field-label" for="acc-target">週期簽帳目標上限 (HKD，0 = 不限)</label>
+        <input id="acc-target" class="input num" type="number" min="0" step="100" value="${existingAccount ? (Number(existingAccount.monthly_target_hkd) || 0) : 5000}" />
+      </div>
+      <div class="form-field full">
+        <label class="field-label">帳戶標籤顏色</label>
+        <div class="color-swatch-row">
+          ${SWATCH_COLORS.map((hex) => `
+            <button class="color-swatch ${pickedColor.toUpperCase() === hex ? 'active' : ''}" data-acc-color="${hex}" type="button" style="background:${hex};" aria-label="${hex}"></button>
+          `).join('')}
+        </div>
+      </div>
+    </div>
+
+    <div class="toggle-row" style="margin-bottom:16px;">
+      <div>
+        <div class="toggle-title">於分析週期顯示此帳戶</div>
+        <div class="toggle-desc">停用後仍會保留歷史交易記錄，但不會計入週期統計</div>
+      </div>
+      <label class="switch" aria-label="啟用帳戶">
+        <input id="acc-active" type="checkbox" ${initialActive ? 'checked' : ''} />
+        <span class="switch-slider"></span>
+      </label>
+    </div>
+
+    <div style="display:flex;gap:10px;">
+      <button id="btn-acc-cancel" class="btn" style="flex:1;" type="button">取消</button>
+      <button id="btn-acc-save" class="btn btn-primary" style="flex:1;" type="button">${isEdit ? '儲存帳戶' : '新增帳戶'}</button>
+    </div>
+  `);
+
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+  document.getElementById('btn-acc-cancel').addEventListener('click', closeModal);
+
+  document.querySelectorAll('[data-acc-color]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      pickedColor = btn.dataset.accColor;
+      document.querySelectorAll('[data-acc-color]').forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  document.getElementById('btn-acc-save').addEventListener('click', async () => {
+    const name = document.getElementById('acc-name').value.trim();
+    if (!name) {
+      showToast('請輸入帳戶名稱', 'error');
+      document.getElementById('acc-name').focus();
+      return;
+    }
+    const saveBtn = document.getElementById('btn-acc-save');
+    saveBtn.disabled = true;
+    saveBtn.textContent = '儲存中...';
+
+    const nextItem = {
+      id: isEdit ? existingAccount.id : `acc_${Date.now()}`,
+      name,
+      type: document.getElementById('acc-type').value,
+      aliases: document.getElementById('acc-aliases').value.trim(),
+      statement_day: Math.min(31, Math.max(0, Number(document.getElementById('acc-stmt-day').value) || 0)),
+      due_day: Math.min(31, Math.max(0, Number(document.getElementById('acc-due-day').value) || 0)),
+      monthly_target_hkd: Math.max(0, Number(document.getElementById('acc-target').value) || 0),
+      color: pickedColor,
+      active: document.getElementById('acc-active').checked
+    };
+
+    const currentList = state.accounts || [];
+    const nextList = isEdit
+      ? currentList.map((a) => (a.id === existingAccount.id ? nextItem : a))
+      : [...currentList, nextItem];
+
+    try {
+      state.accounts = await LedgerApi.saveAccounts(nextList);
+      closeModal();
+      renderCurrentView();
+      showToast(isEdit ? '已更新帳戶週期設定' : `已新增帳戶「${name}」`);
+    } catch (err) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = isEdit ? '儲存帳戶' : '新增帳戶';
+      showToast(err.message || '儲存帳戶失敗', 'error');
+    }
+  });
+}
+
+export function openCategoryModal(existingCategory = null, presetData = null) {
+  const isEdit = Boolean(existingCategory);
+  const seed = existingCategory || presetData || {};
+  const isProtectedOther = isEdit && existingCategory.label === '其他';
+  let pickedColor = seed.color || '#6366F1';
+  let pickedIcon = seed.icon_key && CATEGORY_ICONS[seed.icon_key] ? seed.icon_key : 'receipt';
+  const initialActive = existingCategory
+    ? (existingCategory.active !== false && String(existingCategory.active).toLowerCase() !== 'false')
+    : true;
+
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">${isEdit ? '編輯自訂分類' : '新增消費分類'}</h3>
+      <button id="modal-close" class="icon-btn" type="button">✕</button>
+    </div>
+
+    ${
+      !isEdit
+        ? `
+      <div style="margin-bottom:14px;">
+        <div class="field-label" style="margin-bottom:8px;">快速範本一鍵套用</div>
+        <div class="chip-row">
+          ${CATEGORY_PRESETS.map((p) => `
+            <button class="chip" data-cat-preset="${p.label}" type="button">+ ${p.label}</button>
+          `).join('')}
+        </div>
+      </div>
+    `
+        : ''
+    }
+
+    <div class="form-grid" style="margin-bottom:14px;">
+      <div class="form-field full">
+        <label class="field-label" for="cat-label">分類名稱</label>
+        <input id="cat-label" class="input" placeholder="例如：稅務、寵物、健身進修" value="${escapeHtml(seed.label || '')}" ${isProtectedOther ? 'readonly' : 'autofocus'} />
+      </div>
+      <div class="form-field full">
+        <label class="field-label">分類主題色</label>
+        <div class="color-swatch-row">
+          ${SWATCH_COLORS.map((hex) => `
+            <button class="color-swatch ${pickedColor.toUpperCase() === hex ? 'active' : ''}" data-cat-color="${hex}" type="button" style="background:${hex};" aria-label="${hex}"></button>
+          `).join('')}
+        </div>
+      </div>
+      <div class="form-field full">
+        <label class="field-label">選擇圖示</label>
+        <div class="icon-picker-grid">
+          ${Object.keys(CATEGORY_ICONS).map((key) => `
+            <button class="icon-pick-btn ${pickedIcon === key ? 'active' : ''}" data-cat-icon="${key}" type="button" title="${key}">
+              ${renderIconByKey(key, 18)}
+            </button>
+          `).join('')}
+        </div>
+      </div>
+    </div>
+
+    ${
+      !isProtectedOther
+        ? `
+      <div class="toggle-row" style="margin-bottom:16px;">
+        <div>
+          <div class="toggle-title">啟用此分類</div>
+          <div class="toggle-desc">停用後不會出現在快速記帳及 AI 自動分類提示中</div>
+        </div>
+        <label class="switch" aria-label="啟用此分類">
+          <input id="cat-active" type="checkbox" ${initialActive ? 'checked' : ''} />
+          <span class="switch-slider"></span>
+        </label>
+      </div>
+    `
+        : '<input id="cat-active" type="checkbox" checked style="display:none;" />'
+    }
+
+    <div style="display:flex;gap:10px;">
+      <button id="btn-cat-cancel" class="btn" style="flex:1;" type="button">取消</button>
+      <button id="btn-cat-save" class="btn btn-primary" style="flex:1;" type="button">${isEdit ? '儲存分類' : '新增分類'}</button>
+    </div>
+  `);
+
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+  document.getElementById('btn-cat-cancel').addEventListener('click', closeModal);
+
+  const syncColorUI = () => {
+    document.querySelectorAll('[data-cat-color]').forEach((b) =>
+      b.classList.toggle('active', b.dataset.catColor.toUpperCase() === pickedColor.toUpperCase())
+    );
+  };
+  const syncIconUI = () => {
+    document.querySelectorAll('[data-cat-icon]').forEach((b) =>
+      b.classList.toggle('active', b.dataset.catIcon === pickedIcon)
+    );
+  };
+
+  document.querySelectorAll('[data-cat-color]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      pickedColor = btn.dataset.catColor;
+      syncColorUI();
+    });
+  });
+
+  document.querySelectorAll('[data-cat-icon]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      pickedIcon = btn.dataset.catIcon;
+      syncIconUI();
+    });
+  });
+
+  document.querySelectorAll('[data-cat-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = CATEGORY_PRESETS.find((x) => x.label === btn.dataset.catPreset);
+      if (!p) return;
+      document.getElementById('cat-label').value = p.label;
+      pickedColor = p.color;
+      pickedIcon = p.icon_key;
+      syncColorUI();
+      syncIconUI();
+    });
+  });
+
+  document.getElementById('btn-cat-save').addEventListener('click', async () => {
+    const label = document.getElementById('cat-label').value.trim();
+    if (!label) {
+      showToast('請輸入分類名稱', 'error');
+      document.getElementById('cat-label').focus();
+      return;
+    }
+    const baseList = getAllCategories();
+    const conflict = baseList.find(
+      (c) => c.label === label && (!isEdit || c.id !== existingCategory.id)
+    );
+    if (conflict) {
+      showToast(`分類「${label}」已存在`, 'error');
+      return;
+    }
+
+    const saveBtn = document.getElementById('btn-cat-save');
+    saveBtn.disabled = true;
+    saveBtn.textContent = '儲存中...';
+
+    const active = isProtectedOther ? true : document.getElementById('cat-active').checked;
+    const nextItem = {
+      id: isEdit ? existingCategory.id : label,
+      label,
+      color: pickedColor,
+      icon_key: pickedIcon,
+      sort_order: isEdit ? existingCategory.sort_order : baseList.length + 1,
+      active
+    };
+
+    const nextList = isEdit
+      ? baseList.map((c) => (c.id === existingCategory.id ? nextItem : c))
+      : [...baseList, nextItem];
+
+    try {
+      const saved = await LedgerApi.saveCategories(nextList);
+      state.categories = saved;
+      setRuntimeCategories(saved);
+      closeModal();
+      renderCurrentView();
+      showToast(isEdit ? `已更新分類「${label}」` : `已新增分類「${label}」`);
+    } catch (err) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = isEdit ? '儲存分類' : '新增分類';
+      showToast(err.message || '儲存分類失敗', 'error');
+    }
+  });
+}
+
+export function openSettleSplitModal(incomingTx = null, prefilterPerson = '') {
+  const splitSummary = computeSplitSummary(state.transactions);
+  const allPending = splitSummary.pendingTransactions;
+  if (!allPending.length) {
+    showToast('目前沒有待收 AA 拆帳帳目');
+    return;
+  }
+
+  // Incoming income/payme/fps candidates eligible to mark as AA settlement transfer
+  const candidates = state.transactions.filter(
+    (t) =>
+      t.type === 'income' &&
+      (Number(t.amount_hkd) || 0) > 0 &&
+      (t.source === 'payme' || t.source === 'fps' || t.status === 'needs_review' || String(t.merchant || '').toLowerCase().includes('payme'))
+  );
+
+  let selectedIncomingId = incomingTx ? incomingTx.id : '';
+  if (!selectedIncomingId && candidates.length) {
+    const personLower = String(prefilterPerson || '').trim().toLowerCase();
+    const matched = candidates.find((c) => {
+      if (personLower && `${c.merchant} ${c.merchant_raw} ${c.note}`.toLowerCase().includes(personLower)) return true;
+      return c.status === 'needs_review';
+    });
+    if (matched) selectedIncomingId = matched.id;
+  }
+
+  let activePerson = prefilterPerson || 'all';
+  const peopleNames = Array.from(new Set(allPending.map((t) => String(t.split_with || '').trim() || '未指定對象')));
+  const allocations = new Map();
+
+  const recomputeAutoAllocations = () => {
+    allocations.clear();
+    const incObj = candidates.find((c) => c.id === selectedIncomingId) || incomingTx;
+    let budgetLeft = incObj ? (Number(incObj.amount_hkd) || 0) : Infinity;
+
+    const visiblePending = activePerson === 'all'
+      ? allPending
+      : allPending.filter((t) => (String(t.split_with || '').trim() || '未指定對象') === activePerson);
+
+    for (const tx of visiblePending) {
+      const need = computePendingSplitHkd(tx);
+      if (need <= 0) continue;
+      const alloc = Math.min(need, budgetLeft);
+      if (alloc > 0) {
+        allocations.set(tx.id, Math.round(alloc * 100) / 100);
+        budgetLeft = Math.max(0, Math.round((budgetLeft - alloc) * 100) / 100);
+      } else {
+        allocations.set(tx.id, 0);
+      }
+    }
+  };
+  recomputeAutoAllocations();
+
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">🤝 AA 拆帳 1 對多結算</h3>
+      <button id="modal-close" class="icon-btn" type="button">✕</button>
+    </div>
+
+    <div class="form-field full" style="margin-bottom:12px;">
+      <label class="field-label" for="settle-incoming-select">綁定收款入帳（將自動轉為「內部轉帳 · 已核對」，不入消費/規則）</label>
+      <select id="settle-incoming-select" class="input">
+        <option value="">不綁定收款紀錄（只扣減下方帳目待收餘額）</option>
+        ${(incomingTx && !candidates.some((c) => c.id === incomingTx.id) ? [incomingTx, ...candidates] : candidates).map((c) => `
+          <option value="${escapeHtml(c.id)}" ${selectedIncomingId === c.id ? 'selected' : ''}>
+            ${escapeHtml(c.date || '')} · ${escapeHtml(c.merchant)} (${formatHKD(c.amount_hkd)})
+          </option>
+        `).join('')}
+      </select>
+    </div>
+
+    ${
+      peopleNames.length > 1 || activePerson !== 'all'
+        ? `
+      <div class="chip-row" style="margin-bottom:12px;">
+        <button class="chip ${activePerson === 'all' ? 'active' : ''}" data-settle-person="all" type="button">全部對象</button>
+        ${peopleNames.map((p) => `
+          <button class="chip ${activePerson === p ? 'active' : ''}" data-settle-person="${escapeHtml(p)}" type="button">${escapeHtml(p)}</button>
+        `).join('')}
+      </div>
+    `
+        : ''
+    }
+
+    <div id="settle-rows-box" class="settle-list"></div>
+
+    <div id="settle-summary-bar" class="settle-summary-bar"></div>
+
+    <div style="display:flex;gap:10px;margin-top:14px;">
+      <button id="btn-settle-cancel" class="btn" style="flex:1;" type="button">取消</button>
+      <button id="btn-settle-confirm" class="btn btn-primary" style="flex:1;" type="button">確認結算並扣減待收</button>
+    </div>
+  `);
+
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+  document.getElementById('btn-settle-cancel').addEventListener('click', closeModal);
+
+  const getSelectedIncoming = () => {
+    if (!selectedIncomingId) return null;
+    if (incomingTx && incomingTx.id === selectedIncomingId) return incomingTx;
+    return candidates.find((c) => c.id === selectedIncomingId) || null;
+  };
+
+  const syncSummary = () => {
+    const inc = getSelectedIncoming();
+    const total = Math.round(
+      Array.from(allocations.values()).reduce((acc, v) => acc + (Number(v) || 0), 0) * 100
+    ) / 100;
+    const maxAllowed = inc ? (Number(inc.amount_hkd) || 0) : Infinity;
+    const overLimit = inc && total > maxAllowed + 0.01;
+    const summaryBar = document.getElementById('settle-summary-bar');
+    const confirmBtn = document.getElementById('btn-settle-confirm');
+
+    summaryBar.innerHTML = `
+      <span>本次分配合計：<strong class="num ${overLimit ? 'text-danger' : ''}">${formatHKD(total)}</strong></span>
+      ${
+        inc
+          ? `<span class="num" style="color:${overLimit ? '#FDA4AF' : 'var(--text-secondary)'};">收款金額：${formatHKD(maxAllowed)}${overLimit ? '（已超出上限）' : ''}</span>`
+          : '<span style="color:var(--text-muted);">直接核銷模式</span>'
+      }
+    `;
+    confirmBtn.disabled = !(total > 0) || overLimit;
+  };
+
+  const renderRows = () => {
+    const visiblePending = activePerson === 'all'
+      ? allPending
+      : allPending.filter((t) => (String(t.split_with || '').trim() || '未指定對象') === activePerson);
+
+    const box = document.getElementById('settle-rows-box');
+    box.innerHTML = visiblePending.length
+      ? visiblePending.map((t) => {
+          const pending = computePendingSplitHkd(t);
+          const curAlloc = allocations.get(t.id) ?? 0;
+          const checked = curAlloc > 0;
+          return `
+            <div class="settle-row" data-settle-tx="${escapeHtml(t.id)}">
+              <label class="settle-row-left">
+                <input type="checkbox" class="settle-check" data-settle-check="${escapeHtml(t.id)}" ${checked ? 'checked' : ''} />
+                <div style="min-width:0;">
+                  <div style="font-weight:600;font-size:13px;">${escapeHtml(t.merchant)}</div>
+                  <div style="font-size:11.5px;color:var(--text-muted);">
+                    ${escapeHtml(t.date || '')} · ${escapeHtml(t.split_with || '未指定')} · 尚欠 <strong class="num">${formatHKD(pending)}</strong>
+                  </div>
+                </div>
+              </label>
+              <input class="input num settle-amt-input" data-settle-amt="${escapeHtml(t.id)}" type="number" min="0" max="${pending}" step="0.01" value="${curAlloc}" />
+            </div>
+          `;
+        }).join('')
+      : '<div class="empty-state" style="padding:18px 0;">此對象目前沒有待收拆帳紀錄</div>';
+
+    box.querySelectorAll('[data-settle-check]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const id = cb.dataset.settleCheck;
+        const tx = allPending.find((x) => x.id === id);
+        const inp = box.querySelector(`[data-settle-amt="${id}"]`);
+        const val = cb.checked && tx ? computePendingSplitHkd(tx) : 0;
+        allocations.set(id, val);
+        if (inp) inp.value = val;
+        syncSummary();
+      });
+    });
+
+    box.querySelectorAll('[data-settle-amt]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const id = inp.dataset.settleAmt;
+        const val = Math.max(0, Number(inp.value) || 0);
+        allocations.set(id, Math.round(val * 100) / 100);
+        const cb = box.querySelector(`[data-settle-check="${id}"]`);
+        if (cb) cb.checked = val > 0;
+        syncSummary();
+      });
+    });
+
+    syncSummary();
+  };
+
+  renderRows();
+
+  document.getElementById('settle-incoming-select').addEventListener('change', (e) => {
+    selectedIncomingId = e.target.value;
+    recomputeAutoAllocations();
+    renderRows();
+  });
+
+  document.querySelectorAll('[data-settle-person]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activePerson = btn.dataset.settlePerson;
+      document.querySelectorAll('[data-settle-person]').forEach((b) => b.classList.toggle('active', b === btn));
+      recomputeAutoAllocations();
+      renderRows();
+    });
+  });
+
+  document.getElementById('btn-settle-confirm').addEventListener('click', async () => {
+    const allocList = Array.from(allocations.entries())
+      .map(([txId, amount]) => ({ txId, amount: Math.round((Number(amount) || 0) * 100) / 100 }))
+      .filter((a) => a.amount > 0);
+    if (!allocList.length) {
+      showToast('請至少勾選或輸入一筆大於 0 的金額', 'error');
+      return;
+    }
+
+    const btn = document.getElementById('btn-settle-confirm');
+    btn.disabled = true;
+    btn.textContent = '結算中...';
+
+    try {
+      const res = await LedgerApi.settleSplit({
+        incomingTxId: selectedIncomingId || '',
+        allocations: allocList
+      });
+      if (res && Array.isArray(res.updatedTransactions)) {
+        const byId = new Map(res.updatedTransactions.map((u) => [u.id, u]));
+        state.transactions = state.transactions.map((t) => byId.get(t.id) || t);
+      }
+      closeModal();
+      updateTopbarChrome();
+      renderCurrentView();
+      showToast(`已完成 ${allocList.length} 筆 AA 拆帳結算！`);
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = '確認結算並扣減待收';
+      showToast(err.message || '結算失敗', 'error');
+    }
+  });
+}

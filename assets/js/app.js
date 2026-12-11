@@ -1,3 +1,4 @@
+import { setRuntimeCategories } from './config.js';
 import {
   LedgerApi,
   getDefaultFxRates,
@@ -36,6 +37,10 @@ async function loadInitialData() {
     state.rules = data.rules || [];
     state.budgets = data.budgets || [];
     state.recurring = data.recurring || [];
+    state.accounts = data.accounts || [];
+    state.categories = data.categories || [];
+    state.defaultTripTag = data.defaultTripTag || '';
+    setRuntimeCategories(state.categories);
     state.fxRates = data.fxRates || getDefaultFxRates();
     state.notifications = data.notifications || getDefaultNotificationSettings();
     state.capabilities = data.capabilities || { hasGemini: false };

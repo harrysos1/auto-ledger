@@ -1,5 +1,4 @@
 import {
-  CATEGORIES,
   CURRENCIES,
   QUICK_CURRENCIES,
   formatCurrencyAmount,
@@ -7,12 +6,17 @@ import {
   formatHktDate,
   formatHktTime,
   formatHktTimeWithSeconds,
+  getActiveCategories,
   getSourceMeta
 } from '../config.js';
 import {
   calculateNetShare,
+  computePendingSplitHkd,
+  computeSplitSummary,
   convertToHkd,
-  isGenericPlaceholderMerchant
+  isGenericPlaceholderMerchant,
+  normalizeTagsString,
+  parseTagsList
 } from '../parser-core.js';
 import { LedgerApi } from '../api.js';
 import {
@@ -23,6 +27,43 @@ import {
   state,
   updateTopbarChrome
 } from '../state.js';
+
+function getRecentCounterparties(transactions = []) {
+  const counts = new Map();
+  for (const t of transactions) {
+    const p = String((t && t.split_with) || '').trim();
+    if (!p) continue;
+    counts.set(p, (counts.get(p) || 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([name]) => name);
+}
+
+function getRecentTags(transactions = [], defaultTag = '') {
+  const counts = new Map();
+  if (defaultTag) {
+    parseTagsList(defaultTag).forEach((tag) => counts.set(tag, 100));
+  }
+  for (const t of transactions) {
+    for (const tag of parseTagsList(t && t.tags)) {
+      counts.set(tag, (counts.get(tag) || 0) + 1);
+    }
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([tag]) => tag);
+}
+
+function getAccountMethodOptions(accounts = []) {
+  const active = (accounts || []).filter(
+    (a) => a && a.name && a.active !== false && String(a.active).toLowerCase() !== 'false'
+  );
+  if (active.length) return active.map((a) => a.name);
+  return ['現金', 'PayMe', 'HSBC FPS', 'Apple Pay', '八達通', 'HSBC 信用卡'];
+}
 
 export function renderCurrencyPicker(prefix, currentCode = 'HKD') {
   const cur = String(currentCode || 'HKD').toUpperCase();
@@ -154,6 +195,7 @@ export function openConfirmModal({
 }
 
 export function openEditModal(tx) {
+  const activeCats = getActiveCategories();
   let selectedCat = tx.category || '其他';
   let selectedType = tx.type || 'expense';
   let selectedCurrency = String(tx.currency || 'HKD').toUpperCase();
@@ -166,17 +208,32 @@ export function openEditModal(tx) {
   const initialOrig = tx.amount_orig !== undefined && tx.amount_orig !== '' ? Number(tx.amount_orig) : (Number(tx.amount_hkd) || 0);
   const initialHkd = Number(tx.amount_hkd) || 0;
   let recovered = Number(tx.recovered_hkd) || 0;
+  const initialExpected = Math.max(0, Number(tx.split_expected_hkd) || 0);
+  const initialMarkPending = initialExpected > recovered;
   const dateVal = formatHktDate(tx.date || tx.timestamp || new Date());
+  const counterparties = getRecentCounterparties(state.transactions);
+  const recentTags = getRecentTags(state.transactions, state.defaultTripTag);
+  const methodOptions = getAccountMethodOptions(state.accounts);
+  const hasPendingAa = computeSplitSummary(state.transactions).totalPending > 0;
+  const isIncomeSettleCandidate =
+    hasPendingAa &&
+    (tx.type === 'income' || tx.source === 'payme' || tx.source === 'fps');
 
   openModal(`
     <div class="modal-header">
-      <h3 class="modal-title">編輯帳目 · 外幣 / AA 拆帳</h3>
+      <h3 class="modal-title">編輯帳目 · 外幣 / AA 拆帳 / 標籤</h3>
       <button id="modal-close" class="icon-btn" type="button">✕</button>
     </div>
 
     ${
       pendingOctopus
         ? `<div class="pending-amount-banner">🚇 八達通拍卡待補金額 — 請輸入實際銀碼（可順手填寫商戶或分類）</div>`
+        : ''
+    }
+
+    ${
+      isIncomeSettleCandidate
+        ? `<button id="btn-settle-from-edit" class="btn btn-sm" style="width:100%;margin-bottom:14px;border-color:rgba(16,185,129,0.45);color:#34D399;background:rgba(16,185,129,0.1);" type="button">🤝 將此入帳結算為 AA 找數 (1對多)</button>`
         : ''
     }
 
@@ -198,6 +255,13 @@ export function openEditModal(tx) {
         <input id="edit-date" class="input" type="date" value="${escapeHtml(dateVal)}" />
       </div>
       <div class="form-field full">
+        <label class="field-label" for="edit-method">付款工具 / 帳戶</label>
+        <input id="edit-method" class="input" list="edit-method-list" value="${escapeHtml(tx.payment_method || '')}" placeholder="例如：HSBC 信用卡、PayMe、八達通" />
+        <datalist id="edit-method-list">
+          ${methodOptions.map((m) => `<option value="${escapeHtml(m)}"></option>`).join('')}
+        </datalist>
+      </div>
+      <div class="form-field full">
         <label class="field-label">幣別快捷切換</label>
         ${renderCurrencyPicker('edit', selectedCurrency)}
       </div>
@@ -217,7 +281,7 @@ export function openEditModal(tx) {
       <div id="edit-cat-chips-wrap" style="${selectedType === 'transfer' || selectedType === 'income' || selectedType === 'investment' ? 'display:none;' : ''}">
         <div class="field-label" style="margin-bottom:8px;">快速選擇分類</div>
         <div class="chip-row" id="edit-cat-chips">
-          ${CATEGORIES.map((c) => `<button class="chip ${selectedCat === c.id ? 'active' : ''}" data-pick-cat="${c.id}" type="button">${c.label}</button>`).join('')}
+          ${activeCats.map((c) => `<button class="chip ${selectedCat === c.id ? 'active' : ''}" data-pick-cat="${escapeHtml(c.id)}" type="button">${escapeHtml(c.label)}</button>`).join('')}
         </div>
       </div>
       <label id="edit-learn-wrap" style="display:${selectedType === 'income' ? 'none' : 'flex'};align-items:center;gap:8px;font-size:12.5px;color:var(--text-secondary);margin-top:10px;cursor:pointer;">
@@ -227,35 +291,73 @@ export function openEditModal(tx) {
     </div>
 
     <div class="aa-box" style="margin-bottom:14px;">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <span style="font-size:12.5px;font-weight:700;color:#C7D2FE;">AA 夾錢 / 代付拆帳</span>
-        <span id="aa-net-preview" class="num" style="font-size:13px;font-weight:700;color:#34D399;">個人實付：${formatHKD(calculateNetShare(initialHkd, recovered))}</span>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap;">
+        <span style="font-size:12.5px;font-weight:700;color:#C7D2FE;">AA 夾錢 / 待收拆帳</span>
+        <div style="display:flex;gap:10px;align-items:center;">
+          <span id="aa-pending-preview" class="num" style="font-size:12px;font-weight:700;color:#FBBF24;">${initialExpected > recovered ? `待收：${formatHKD(Math.max(0, initialExpected - recovered))}` : ''}</span>
+          <span id="aa-net-preview" class="num" style="font-size:13px;font-weight:700;color:#34D399;">個人實付：${formatHKD(calculateNetShare(initialHkd, recovered))}</span>
+        </div>
       </div>
-      <div class="chip-row" style="margin-bottom:10px;">
+      <div class="chip-row" style="margin-bottom:8px;">
         <button class="chip" data-split-div="1" type="button">全額自付</button>
         <button class="chip" data-split-div="2" type="button">2 人平分</button>
         <button class="chip" data-split-div="3" type="button">3 人平分</button>
         <button class="chip" data-split-div="4" type="button">4 人平分</button>
       </div>
-      <div class="form-field">
-        <label class="field-label">已收返朋友款項 (HKD)</label>
-        <input id="edit-recovered" class="input num" type="number" min="0" step="0.01" value="${recovered}" />
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);margin-bottom:10px;cursor:pointer;">
+        <input id="edit-mark-pending" type="checkbox" ${initialMarkPending ? 'checked' : ''} />
+        未收款（點擊平分掣時標記為「待對方找數」，不計為已收）
+      </label>
+      <div class="form-grid">
+        <div class="form-field">
+          <label class="field-label" for="edit-split-with">拆帳對象</label>
+          <input id="edit-split-with" class="input" value="${escapeHtml(tx.split_with || '')}" placeholder="例如：Abbie" />
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="edit-split-expected">應收對方金額 (HKD)</label>
+          <input id="edit-split-expected" class="input num" type="number" min="0" step="0.01" value="${initialExpected}" />
+        </div>
+        <div class="form-field full">
+          <label class="field-label" for="edit-recovered">已收返朋友款項 (HKD · 現金收付制)</label>
+          <input id="edit-recovered" class="input num" type="number" min="0" step="0.01" value="${recovered}" />
+        </div>
+      </div>
+      ${
+        counterparties.length
+          ? `<div class="chip-row" style="margin-top:8px;">
+              ${counterparties.map((p) => `<button class="chip ${(tx.split_with || '').trim() === p ? 'active' : ''}" data-pick-person="${escapeHtml(p)}" type="button">${escapeHtml(p)}</button>`).join('')}
+            </div>`
+          : ''
+      }
+    </div>
+
+    <div class="form-grid" style="margin-bottom:14px;">
+      <div class="form-field full">
+        <label class="field-label" for="edit-tags">行程／專案標籤（逗號或空格分隔，不用打 #）</label>
+        <input id="edit-tags" class="input" value="${escapeHtml(tx.tags || '')}" placeholder="例如：東京2026, 家居日用" />
+        ${
+          recentTags.length
+            ? `<div class="chip-row" style="margin-top:6px;">
+                ${recentTags.map((tg) => `<button class="chip" data-pick-edit-tag="${escapeHtml(tg)}" type="button">#${escapeHtml(tg)}</button>`).join('')}
+              </div>`
+            : ''
+        }
+      </div>
+      <div class="form-field full">
+        <label class="field-label" for="edit-note">備註</label>
+        <input id="edit-note" class="input" value="${escapeHtml(tx.note || '')}" placeholder="例如：3人晚餐、已收 PayMe" />
       </div>
     </div>
 
-    <div class="form-field full" style="margin-bottom:14px;">
-      <label class="field-label">備註</label>
-      <input id="edit-note" class="input" value="${escapeHtml(tx.note || '')}" placeholder="例如：3人晚餐、已收 PayMe" />
-    </div>
-
     ${
-      tx.source || tx.payment_method || tx.merchant_raw
+      tx.source || tx.payment_method || tx.merchant_raw || tx.linked_tx_id
         ? `
       <div class="raw-preview-box">
         <div class="raw-preview-meta">
           <span class="tag">${escapeHtml(getSourceMeta(tx.source).label)}</span>
           ${tx.payment_method ? `<span>${escapeHtml(tx.payment_method)}</span>` : ''}
           ${dateVal ? `<span>· ${escapeHtml(dateVal)}${formatHktTime(tx.timestamp) ? ` ${escapeHtml(formatHktTime(tx.timestamp))}` : ''}</span>` : ''}
+          ${tx.linked_tx_id ? `<span class="tag aa">關聯：${escapeHtml(tx.linked_tx_id)}</span>` : ''}
         </div>
         ${tx.merchant_raw ? `<div class="raw-preview-text">${escapeHtml(tx.merchant_raw)}</div>` : ''}
       </div>
@@ -271,6 +373,14 @@ export function openEditModal(tx) {
 
   document.getElementById('modal-close').addEventListener('click', closeModal);
 
+  const settleFromEditBtn = document.getElementById('btn-settle-from-edit');
+  if (settleFromEditBtn) {
+    settleFromEditBtn.addEventListener('click', async () => {
+      const { openSettleSplitModal } = await import('./m3-modals.js');
+      openSettleSplitModal(tx);
+    });
+  }
+
   const origInput = document.getElementById('edit-amount-orig');
   const hkdInput = document.getElementById('edit-amount-hkd');
   const hkdWrap = document.getElementById('edit-hkd-wrap');
@@ -285,7 +395,10 @@ export function openEditModal(tx) {
   const updatePreview = () => {
     const g = getCurrentHkdGross();
     const r = Number(document.getElementById('edit-recovered').value) || 0;
+    const exp = Number(document.getElementById('edit-split-expected').value) || 0;
+    const pend = computePendingSplitHkd({ split_expected_hkd: exp, recovered_hkd: r });
     document.getElementById('aa-net-preview').textContent = `個人實付：${formatHKD(calculateNetShare(g, r))}`;
+    document.getElementById('aa-pending-preview').textContent = pend > 0 ? `待收：${formatHKD(pend)}` : '';
   };
 
   const syncFxHint = (recalcHkd = false) => {
@@ -320,6 +433,7 @@ export function openEditModal(tx) {
   origInput.addEventListener('input', () => syncFxHint(true));
   hkdInput.addEventListener('input', () => syncFxHint(false));
   document.getElementById('edit-recovered').addEventListener('input', updatePreview);
+  document.getElementById('edit-split-expected').addEventListener('input', updatePreview);
   syncFxHint(false);
   if (pendingOctopus) {
     setTimeout(() => origInput.focus(), 50);
@@ -350,13 +464,41 @@ export function openEditModal(tx) {
     });
   });
 
+  document.querySelectorAll('[data-pick-person]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.getElementById('edit-split-with').value = btn.dataset.pickPerson;
+      document.querySelectorAll('[data-pick-person]').forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  document.querySelectorAll('[data-pick-edit-tag]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const inp = document.getElementById('edit-tags');
+      const curList = parseTagsList(inp.value);
+      const targetTag = btn.dataset.pickEditTag;
+      if (curList.includes(targetTag)) {
+        inp.value = curList.filter((t) => t !== targetTag).join(',');
+      } else {
+        inp.value = normalizeTagsString([...curList, targetTag]);
+      }
+    });
+  });
+
   document.querySelectorAll('[data-split-div]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const div = Number(btn.dataset.splitDiv);
       const g = getCurrentHkdGross();
       const myPart = Math.round((g / div) * 100) / 100;
-      const rec = Math.round((g - myPart) * 100) / 100;
-      document.getElementById('edit-recovered').value = rec;
+      const shareToCollect = Math.round((g - myPart) * 100) / 100;
+      if (div === 1) {
+        document.getElementById('edit-recovered').value = 0;
+        document.getElementById('edit-split-expected').value = 0;
+      } else if (document.getElementById('edit-mark-pending').checked) {
+        document.getElementById('edit-split-expected').value = shareToCollect;
+      } else {
+        document.getElementById('edit-recovered').value = shareToCollect;
+        document.getElementById('edit-split-expected').value = shareToCollect;
+      }
       updatePreview();
     });
   });
@@ -380,10 +522,14 @@ export function openEditModal(tx) {
         type: selectedType,
         date: nextDate,
         merchant: document.getElementById('edit-merchant').value.trim() || initialMerchantVal || tx.merchant,
+        payment_method: document.getElementById('edit-method').value.trim() || tx.payment_method || '',
         currency: selectedCurrency,
         amount_orig: nextOrig,
         amount_hkd: nextHkd,
         recovered_hkd: Number(document.getElementById('edit-recovered').value) || 0,
+        split_with: document.getElementById('edit-split-with').value.trim(),
+        split_expected_hkd: Math.max(0, Number(document.getElementById('edit-split-expected').value) || 0),
+        tags: normalizeTagsString(document.getElementById('edit-tags').value),
         category: selectedType === 'transfer' ? '內部轉帳' : selectedType === 'income' ? '收入' : selectedType === 'investment' ? '投資儲蓄' : selectedCat,
         note: cleanedNote
       };
@@ -426,10 +572,14 @@ export function openEditModal(tx) {
 }
 
 export function openQuickAddModal() {
+  const activeCats = getActiveCategories();
   let txType = 'expense';
-  let selectedCat = '餐飲';
+  let selectedCat = (activeCats[0] && activeCats[0].id) || '餐飲';
   let selectedCurrency = 'HKD';
   const today = formatHktDate(new Date());
+  const methodOptions = getAccountMethodOptions(state.accounts);
+  const counterparties = getRecentCounterparties(state.transactions);
+  const recentTags = getRecentTags(state.transactions, state.defaultTripTag);
 
   openModal(`
     <div class="modal-header">
@@ -458,24 +608,36 @@ export function openQuickAddModal() {
         <input id="add-merchant" class="input" placeholder="例如：現金茶餐廳、月供 ETF" />
       </div>
       <div class="form-field">
-        <label class="field-label" for="add-method">付款方式</label>
+        <label class="field-label" for="add-method">付款工具 / 帳戶</label>
         <select id="add-method" class="input">
-          <option value="現金">現金</option>
-          <option value="PayMe">PayMe</option>
-          <option value="HSBC FPS">轉數快 FPS</option>
-          <option value="Apple Pay">Apple Pay</option>
-          <option value="八達通">八達通</option>
-          <option value="HSBC 信用卡">HSBC 信用卡</option>
+          ${methodOptions.map((m) => `<option value="${escapeHtml(m)}" ${m === '現金' ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
         </select>
       </div>
       <div class="form-field">
         <label class="field-label" for="add-date">日期</label>
         <input id="add-date" class="input" type="date" value="${today}" />
       </div>
+      <div class="form-field">
+        <label class="field-label" for="add-split-with">拆帳對象（選填）</label>
+        <input id="add-split-with" class="input" placeholder="例如：Abbie" />
+      </div>
+      <div class="form-field">
+        <label class="field-label" for="add-split-expected">待對方找數 (HKD，選填)</label>
+        <input id="add-split-expected" class="input num" type="number" min="0" step="0.01" value="0" />
+      </div>
       <div class="form-field full">
         <label class="field-label" for="add-recovered">已收 AA 款項 (HKD，選填)</label>
         <input id="add-recovered" class="input num" type="number" min="0" step="0.01" value="0" />
       </div>
+      ${
+        counterparties.length
+          ? `<div class="form-field full">
+              <div class="chip-row">
+                ${counterparties.map((p) => `<button class="chip" data-add-person="${escapeHtml(p)}" type="button">${escapeHtml(p)}</button>`).join('')}
+              </div>
+            </div>`
+          : ''
+      }
     </div>
 
     <div id="add-fx-preview" class="fx-hint-box" style="display:none;"></div>
@@ -483,13 +645,26 @@ export function openQuickAddModal() {
     <div id="add-cat-section" style="margin-bottom:14px;">
       <div class="field-label" style="margin-bottom:8px;">分類</div>
       <div class="chip-row">
-        ${CATEGORIES.map((c) => `<button class="chip ${selectedCat === c.id ? 'active' : ''}" data-add-cat="${c.id}" type="button">${c.label}</button>`).join('')}
+        ${activeCats.map((c) => `<button class="chip ${selectedCat === c.id ? 'active' : ''}" data-add-cat="${escapeHtml(c.id)}" type="button">${escapeHtml(c.label)}</button>`).join('')}
       </div>
     </div>
 
-    <div class="form-field full" style="margin-bottom:16px;">
-      <label class="field-label" for="add-note">備註（選填）</label>
-      <input id="add-note" class="input" placeholder="備註..." />
+    <div class="form-grid" style="margin-bottom:16px;">
+      <div class="form-field full">
+        <label class="field-label" for="add-tags">行程／專案標籤（選填，預設套用目前行程）</label>
+        <input id="add-tags" class="input" value="${escapeHtml(state.defaultTripTag || '')}" placeholder="例如：東京2026" />
+        ${
+          recentTags.length
+            ? `<div class="chip-row" style="margin-top:6px;">
+                ${recentTags.map((tg) => `<button class="chip" data-pick-add-tag="${escapeHtml(tg)}" type="button">#${escapeHtml(tg)}</button>`).join('')}
+              </div>`
+            : ''
+        }
+      </div>
+      <div class="form-field full">
+        <label class="field-label" for="add-note">備註（選填）</label>
+        <input id="add-note" class="input" placeholder="備註..." />
+      </div>
     </div>
 
     <button id="btn-submit-add" class="btn btn-primary" style="width:100%;" type="button">寫入帳本</button>
@@ -538,6 +713,24 @@ export function openQuickAddModal() {
     });
   });
 
+  document.querySelectorAll('[data-add-person]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.getElementById('add-split-with').value = btn.dataset.addPerson;
+      document.querySelectorAll('[data-add-person]').forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  document.querySelectorAll('[data-pick-add-tag]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const inp = document.getElementById('add-tags');
+      const curList = parseTagsList(inp.value);
+      const tg = btn.dataset.pickAddTag;
+      inp.value = curList.includes(tg)
+        ? curList.filter((x) => x !== tg).join(',')
+        : normalizeTagsString([...curList, tg]);
+    });
+  });
+
   document.getElementById('btn-submit-add').addEventListener('click', async () => {
     const amountOrig = Number(document.getElementById('add-amount').value);
     if (!amountOrig || amountOrig <= 0) {
@@ -563,6 +756,9 @@ export function openQuickAddModal() {
         category: txType === 'income' ? '收入' : txType === 'transfer' ? '內部轉帳' : txType === 'investment' ? '投資儲蓄' : selectedCat,
         payment_method: document.getElementById('add-method').value,
         recovered_hkd: Number(document.getElementById('add-recovered').value) || 0,
+        split_with: document.getElementById('add-split-with').value.trim(),
+        split_expected_hkd: Math.max(0, Number(document.getElementById('add-split-expected').value) || 0),
+        tags: normalizeTagsString(document.getElementById('add-tags').value),
         date: dateVal,
         timestamp: `${dateVal}T${nowTime}+08:00`,
         source: 'manual',
@@ -581,6 +777,7 @@ export function openQuickAddModal() {
 }
 
 export function openRecurringModal(existingRec = null) {
+  const activeCats = getActiveCategories();
   const isEdit = Boolean(existingRec);
   let recType = (existingRec && existingRec.type === 'investment') ? 'investment' : 'expense';
   let selectedCurrency = String((existingRec && existingRec.currency) || 'HKD').toUpperCase();
@@ -622,7 +819,7 @@ export function openRecurringModal(existingRec = null) {
       <div class="form-field" id="rec-cat-wrap" style="${recType === 'investment' ? 'display:none;' : ''}">
         <label class="field-label" for="rec-cat">分類</label>
         <select id="rec-cat" class="input">
-          ${CATEGORIES.map((c) => `<option value="${c.id}" ${c.id === initialCat ? 'selected' : ''}>${c.label}</option>`).join('')}
+          ${activeCats.map((c) => `<option value="${escapeHtml(c.id)}" ${c.id === initialCat ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}
         </select>
       </div>
       <div class="form-field">
@@ -721,12 +918,13 @@ export function openRecurringModal(existingRec = null) {
 }
 
 export function openRuleModal(existingRule = null) {
+  const activeCats = getActiveCategories();
   const isEdit = Boolean(existingRule);
   let ruleType = (existingRule && existingRule.type) || 'expense';
   const initialMatchType = (existingRule && existingRule.match_type) || 'contains';
   const initialCat = (existingRule && existingRule.category && !['收入', '內部轉帳', '投資儲蓄'].includes(existingRule.category))
     ? existingRule.category
-    : '餐飲';
+    : ((activeCats[0] && activeCats[0].id) || '餐飲');
 
   openModal(`
     <div class="modal-header">
@@ -757,7 +955,7 @@ export function openRuleModal(existingRule = null) {
       <div class="form-field" id="rule-cat-wrap" style="${ruleType === 'expense' ? '' : 'display:none;'}">
         <label class="field-label" for="rule-cat">套用分類</label>
         <select id="rule-cat" class="input">
-          ${CATEGORIES.map((c) => `<option value="${c.id}" ${c.id === initialCat ? 'selected' : ''}>${c.label}</option>`).join('')}
+          ${activeCats.map((c) => `<option value="${escapeHtml(c.id)}" ${c.id === initialCat ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}
         </select>
       </div>
       <div class="form-field full">

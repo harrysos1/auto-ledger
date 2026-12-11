@@ -1,30 +1,44 @@
 import {
   parseWalletNotification,
   calculateNetShare,
+  computeAccountCycles,
   computeBudgetAlertCrossing,
   computeMonthlyStats,
+  computePendingSplitHkd,
   computeRangeStats,
+  computeSplitSummary,
+  computeTripRollups,
   convertToHkd,
   detectTransferType,
   extractCurrencyAmount,
   findDuplicateTransaction,
   formatEmailMerchantRaw,
+  formatLinkedAllocations,
   generateLocalInsights,
+  getStatementCycleWindow,
   isAmountOnlyText,
+  matchAccountForTx,
   matchMerchantRule,
   mergeTransactions,
   normalizeMerchant,
+  normalizeTagsString,
   parseHsbcOrPaymeText,
+  parseLinkedAllocations,
+  parseTagsList,
   stripEmailBoilerplate,
   summarizeNetSpend
 } from '../assets/js/parser-core.js';
-import { normalizePaymentMethod } from '../assets/js/config.js';
-import { buildCsvContent } from '../assets/js/exporter.js';
 import {
+  DEFAULT_CATEGORIES,
   formatHktDate,
   formatHktTime,
-  normalizeTransactionDateTime
+  getCategoryMeta,
+  normalizePaymentMethod,
+  normalizeTransactionDateTime,
+  setRuntimeCategories
 } from '../assets/js/config.js';
+import { LedgerApi, resetDemoState } from '../assets/js/api.js';
+import { buildCsvContent } from '../assets/js/exporter.js';
 
 const results = [];
 
@@ -730,6 +744,208 @@ test('findDuplicateTransaction merges recurring + bank/wallet pair within ±3 da
   assertEqual(findDuplicateTransaction({ ...emailWithinWindow, date: '2026-11-30', timestamp: '2026-11-30T10:15:00+08:00' }, [recurringExisting]), null);
   // Generic merchant should NOT dedup against recurring
   assertEqual(findDuplicateTransaction({ ...emailWithinWindow, merchant: '八達通消費' }, [recurringExisting]), null);
+});
+
+async function asyncTest(name, fn) {
+  try {
+    await fn();
+    results.push({ name, passed: true });
+  } catch (err) {
+    results.push({ name, passed: false, error: err.message });
+  }
+}
+
+// 43. M3: getStatementCycleWindow leap-year, 30/31-day clamp, mid-month & calendar-month cases
+test('getStatementCycleWindow handles Feb leap/non-leap, 30-day months, cutoff boundaries, and statement_day=0', () => {
+  const febNonLeap = getStatementCycleWindow(31, '2025-02-15');
+  assertEqual(febNonLeap.startDate, '2025-02-01');
+  assertEqual(febNonLeap.endDate, '2025-02-28');
+  assertEqual(febNonLeap.daysRemaining, 13);
+
+  const febLeap = getStatementCycleWindow(31, '2024-02-15');
+  assertEqual(febLeap.startDate, '2024-02-01');
+  assertEqual(febLeap.endDate, '2024-02-29');
+  assertEqual(febLeap.daysRemaining, 14);
+
+  const apr = getStatementCycleWindow(31, '2026-04-10');
+  assertEqual(apr.startDate, '2026-04-01');
+  assertEqual(apr.endDate, '2026-04-30');
+  assertEqual(apr.daysRemaining, 20);
+
+  const beforeCut = getStatementCycleWindow(15, '2026-12-10');
+  assertEqual(beforeCut.startDate, '2026-11-16');
+  assertEqual(beforeCut.endDate, '2026-12-15');
+  assertEqual(beforeCut.daysRemaining, 5);
+
+  const afterCut = getStatementCycleWindow(15, '2026-12-16');
+  assertEqual(afterCut.startDate, '2026-12-16');
+  assertEqual(afterCut.endDate, '2027-01-15');
+  assertEqual(afterCut.daysRemaining, 30);
+
+  const calMonth = getStatementCycleWindow(0, '2026-02-10');
+  assertEqual(calMonth.startDate, '2026-02-01');
+  assertEqual(calMonth.endDate, '2026-02-28');
+  assertEqual(calMonth.statementDay, 0);
+});
+
+// 44. M3: matchAccountForTx & computeAccountCycles longest-alias matching and refund/AA net math
+test('matchAccountForTx and computeAccountCycles compute cycle net spend without acc_cash over-matching', () => {
+  const accounts = [
+    { id: 'acc_hsbc', name: 'HSBC 信用卡', aliases: 'HSBC 信用卡,Apple Pay (HSBC Red)', statement_day: 15, monthly_target_hkd: 1000, active: true },
+    { id: 'acc_cash', name: '現金', aliases: '現金,Cash', statement_day: 0, monthly_target_hkd: 0, active: true }
+  ];
+  assertEqual(matchAccountForTx({ payment_method: 'Bank Transfer' }, accounts), null);
+  assertEqual(matchAccountForTx({ payment_method: 'Apple Pay (HSBC Red)' }, accounts).id, 'acc_hsbc');
+
+  const txs = [
+    { date: '2026-11-20', type: 'expense', payment_method: 'Apple Pay (HSBC Red)', amount_hkd: 600, recovered_hkd: 100, my_share_hkd: 500 },
+    { date: '2026-12-05', type: 'refund', payment_method: 'HSBC 信用卡', amount_hkd: 100, my_share_hkd: 100 },
+    { date: '2026-12-06', type: 'expense', payment_method: 'Bank Transfer', amount_hkd: 999, my_share_hkd: 999 },
+    { date: '2026-12-07', type: 'expense', payment_method: 'Cash', amount_hkd: 50, my_share_hkd: 50 }
+  ];
+  const cycles = computeAccountCycles(txs, accounts, '2026-12-10');
+  const hsbc = cycles.find((c) => c.account.id === 'acc_hsbc');
+  const cash = cycles.find((c) => c.account.id === 'acc_cash');
+  assertEqual(hsbc.grossSpend, 500);
+  assertEqual(hsbc.netSpend, 400);
+  assertEqual(hsbc.targetPct, 40);
+  assertEqual(hsbc.txCount, 2);
+  assertEqual(cash.netSpend, 50);
+  assertEqual(cash.txCount, 1);
+});
+
+// 45. M3: linked_tx_id round-trip and computePendingSplitHkd cash-basis invariant
+test('parseLinkedAllocations/formatLinkedAllocations and computePendingSplitHkd work for partial, full, and zero expected', () => {
+  const encoded = formatLinkedAllocations([
+    { txId: 'tx_a', amount: 160 },
+    { txId: 'tx_b', amount: 120 }
+  ]);
+  assertEqual(encoded, 'tx_a:160.00,tx_b:120.00');
+  const decoded = parseLinkedAllocations(encoded);
+  assertEqual(decoded.length, 2);
+  assertEqual(decoded[0].txId, 'tx_a');
+  assertEqual(decoded[0].amount, 160);
+  assertEqual(decoded[1].txId, 'tx_b');
+  assertEqual(decoded[1].amount, 120);
+
+  assertEqual(computePendingSplitHkd({ type: 'expense', amount_hkd: 320, recovered_hkd: 60, split_expected_hkd: 160 }), 100);
+  assertEqual(computePendingSplitHkd({ type: 'expense', amount_hkd: 320, recovered_hkd: 200, split_expected_hkd: 160 }), 0);
+  assertEqual(computePendingSplitHkd({ type: 'expense', amount_hkd: 320, recovered_hkd: 0, split_expected_hkd: 0 }), 0);
+});
+
+// 46. M3: computeSplitSummary per-person receivables aggregation
+test('computeSplitSummary aggregates per-person paidGross, expectedTotal, recoveredTotal, and pendingTotal', () => {
+  const txs = [
+    { id: 't1', type: 'expense', split_with: 'Abbie', amount_hkd: 320, recovered_hkd: 0, split_expected_hkd: 160 },
+    { id: 't2', type: 'expense', split_with: 'Abbie', amount_hkd: 240, recovered_hkd: 60, split_expected_hkd: 120 },
+    { id: 't3', type: 'expense', split_with: 'Ben', amount_hkd: 200, recovered_hkd: 100, split_expected_hkd: 100 }
+  ];
+  const summary = computeSplitSummary(txs);
+  assertEqual(summary.totalPending, 220);
+  assertEqual(summary.totalRecovered, 160);
+  assertEqual(summary.pendingTransactions.length, 2);
+  const abbie = summary.people.find((p) => p.name === 'Abbie');
+  assertEqual(abbie.paidGross, 560);
+  assertEqual(abbie.expectedTotal, 280);
+  assertEqual(abbie.recoveredTotal, 60);
+  assertEqual(abbie.pendingTotal, 220);
+});
+
+// 47. M3: normalizeTagsString/parseTagsList and computeTripRollups cross-month multi-currency
+test('normalizeTagsString, parseTagsList, and computeTripRollups roll up cross-month multi-currency trips', () => {
+  assertEqual(normalizeTagsString('#東京2026, 美食, #東京2026 ,  大阪 '), '東京2026,美食,大阪');
+  const parsed = parseTagsList('#東京2026,美食');
+  assertEqual(parsed.length, 2);
+  assertEqual(parsed[0], '東京2026');
+
+  const txs = [
+    { id: 'x1', date: '2026-11-28', type: 'expense', category: '交通', currency: 'JPY', amount_orig: 5000, amount_hkd: 260, my_share_hkd: 260, tags: '東京2026' },
+    { id: 'x2', date: '2026-12-02', type: 'expense', category: '住宿', currency: 'HKD', amount_orig: 1000, amount_hkd: 1000, my_share_hkd: 700, tags: '東京2026,住宿' }
+  ];
+  const trips = computeTripRollups(txs);
+  const tokyo = trips.find((tr) => tr.tag === '東京2026');
+  assertEqual(tokyo.txCount, 2);
+  assertEqual(tokyo.startDate, '2026-11-28');
+  assertEqual(tokyo.endDate, '2026-12-02');
+  assertEqual(tokyo.totalExpenseHkd, 960);
+  assertEqual(tokyo.totalGrossHkd, 1260);
+  assertEqual(tokyo.currencyTotals.find((c) => c.currency === 'JPY').amount, 5000);
+  assertEqual(tokyo.currencyTotals.find((c) => c.currency === 'HKD').amount, 1000);
+});
+
+// 48. M3: Dynamic setRuntimeCategories & getCategoryMeta with SVG icon fallback reset
+test('setRuntimeCategories dynamically registers custom category metadata and SVG icon without breaking defaults', () => {
+  try {
+    setRuntimeCategories([
+      ...DEFAULT_CATEGORIES,
+      { id: '稅務', label: '稅務', color: '#64748B', icon_key: 'receipt', sort_order: 11, active: true }
+    ]);
+    const meta = getCategoryMeta('稅務');
+    assertEqual(meta.label, '稅務');
+    assertEqual(meta.color, '#64748B');
+    assertEqual(meta.bg, 'rgba(100, 116, 139, 0.14)');
+    assertTrue(meta.icon.includes('<path'));
+  } finally {
+    setRuntimeCategories(DEFAULT_CATEGORIES);
+  }
+});
+
+// 49. M3: Demo LedgerApi.settleSplit 1-to-many atomically settles pending AA and creates 0 MerchantRules
+await asyncTest('Demo LedgerApi.settleSplit settles Abbie 1-to-many without creating MerchantRules', async () => {
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const mem = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+      removeItem: (k) => mem.delete(k)
+    }
+  });
+  try {
+    resetDemoState();
+    const initial = await LedgerApi.bootstrap();
+    const initialRuleCount = initial.rules.length;
+    const summaryBefore = computeSplitSummary(initial.transactions);
+    const abbieBefore = summaryBefore.people.find((p) => p.name === 'Abbie');
+    assertEqual(abbieBefore.pendingTotal, 280);
+    assertEqual(abbieBefore.pendingTransactions.length, 2);
+
+    const incoming = initial.transactions.find(
+      (t) => t.type === 'income' && String(t.merchant || '').includes('Abbie') && Number(t.amount_hkd) === 280
+    );
+    assertTrue(Boolean(incoming));
+
+    const allocations = abbieBefore.pendingTransactions.map((tx) => ({
+      txId: tx.id,
+      amount: computePendingSplitHkd(tx)
+    }));
+    await LedgerApi.settleSplit({ incomingTxId: incoming.id, allocations });
+
+    const after = await LedgerApi.bootstrap();
+    assertEqual(after.rules.length, initialRuleCount);
+    const summaryAfter = computeSplitSummary(after.transactions);
+    assertEqual(summaryAfter.totalPending, 0);
+
+    const settledIncoming = after.transactions.find((t) => t.id === incoming.id);
+    assertEqual(settledIncoming.type, 'transfer');
+    assertEqual(settledIncoming.category, '內部轉帳');
+    assertEqual(settledIncoming.status, 'verified');
+    assertTrue(String(settledIncoming.linked_tx_id || '').includes(allocations[0].txId));
+    assertTrue(String(settledIncoming.linked_tx_id || '').includes(allocations[1].txId));
+
+    for (const alloc of allocations) {
+      const exp = after.transactions.find((t) => t.id === alloc.txId);
+      assertEqual(computePendingSplitHkd(exp), 0);
+      assertTrue(String(exp.linked_tx_id || '').includes(incoming.id));
+    }
+  } finally {
+    if (prevDescriptor) {
+      Object.defineProperty(globalThis, 'localStorage', prevDescriptor);
+    } else {
+      delete globalThis.localStorage;
+    }
+  }
 });
 
 export function runAllTests() {
