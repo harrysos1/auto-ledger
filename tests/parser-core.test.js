@@ -1,4 +1,5 @@
 import {
+  parseWalletNotification,
   calculateNetShare,
   computeBudgetAlertCrossing,
   computeMonthlyStats,
@@ -553,6 +554,20 @@ test('refunds deduct cleanly across totals, breakdowns, daily series, and budget
   // SharedCore summarizeNetSpend & computeBudgetAlertCrossing stay aligned (300 / 400 = 75% < 80%)
   assertEqual(summarizeNetSpend(txs, '2026-12', '購物').total, 300);
   assertEqual(computeBudgetAlertCrossing(txs, [{ category: '購物', monthly_limit_hkd: 400, alert_threshold_pct: 80 }], '2026-12', '購物', {}), null);
+});
+
+test('parseWalletNotification Octopus purchase uses purchase amount, not "new balance"', () => {
+  const cases = [
+    ['Octopus', 'HK$25.00 Purchase', 'Your new balance is HK$154.30.'],
+    ['', '', 'Octopus\nHK$25.00 Purchase\nYour new balance is HK$154.30.'],
+    ['Octopus', '', 'HK$25.00 Purchase\nYour new balance is HK$154.30.']
+  ];
+  for (const [t, s, b] of cases) {
+    const res = parseWalletNotification(t, s, b);
+    assertEqual(res.amount_orig, 25);
+    assertEqual(res.merchant, '八達通消費');
+    assertEqual(res.status_hint, 'needs_review');
+  }
 });
 
 export function runAllTests() {

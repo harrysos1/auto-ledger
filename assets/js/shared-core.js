@@ -71,7 +71,9 @@ export function isAmountOnlyText(text) {
 export function isGenericOctopusMerchant(merchant) {
   const s = String(merchant || '').trim();
   if (!s) return true;
-  return /^(purchase|payment|消費|付款|octopus|八達通|paid\s+with\s+octopus|apple\s+wallet\s*八達通|八達通消費(?:（待補金額）|\(待補金額\))?)$/i.test(s);
+  // Tolerate an amount prefix/suffix, e.g. Octopus notification line "HK$25.00 Purchase".
+  const amt = '(?:(?:HK\\$|HKD|\\$)\\s*[\\d,]+(?:\\.\\d{1,2})?)';
+  return new RegExp('^(?:' + amt + '\\s*)?(?:purchase|payment|消費|付款|octopus|八達通|paid\\s+with\\s+octopus|apple\\s+wallet\\s*八達通|八達通消費(?:（待補金額）|\\(待補金額\\))?)(?:\\s*' + amt + ')?$', 'i').test(s);
 }
 
 export function isGenericPlaceholderMerchant(merchant) {

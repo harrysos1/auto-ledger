@@ -528,7 +528,7 @@ export function isRecurringAlreadyLogged(rec, yearMonth, existingTxList = []) {
 
 export function stripBalanceSuffix(text) {
   return String(text || '').replace(
-    /(?:remaining(?:\s+balance)?|new\s+balance|current\s+balance|balance|剩餘餘額|餘額)\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*[\d,.]+[\s\S]*/i,
+    /(?:your\s+)?(?:(?:remaining|new|current|available)(?:\s+(?:balance|value))?|balance|剩餘餘額|餘額|餘值)(?:\s+is)?\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*[\d,.]+[\s\S]*/i,
     ''
   ).trim();
 }
