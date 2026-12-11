@@ -838,6 +838,11 @@ button, input, select, textarea {
 }
 
 .tag.review { background: var(--accent-amber-soft); color: #FCD34D; }
+.tag.pending-amount {
+  background: rgba(245, 158, 11, 0.2);
+  color: #FBBF24;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+}
 .tag.aa { background: var(--accent-indigo-soft); color: #A5B4FC; }
 .tag.fx { background: rgba(6, 182, 212, 0.15); color: #67E8F9; }
 .tag.transfer { background: rgba(100, 116, 139, 0.2); color: #94A3B8; }
@@ -854,6 +859,21 @@ button, input, select, textarea {
 
 .tx-amount.income { color: #34D399; }
 .tx-amount.transfer { color: var(--text-muted); }
+.tx-amount.pending-amount {
+  color: #FBBF24;
+  font-size: 13.5px;
+}
+
+.pending-amount-banner {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  color: #FDE68A;
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  margin-bottom: 12px;
+}
 
 .tx-sub-amount {
   font-size: 11px;

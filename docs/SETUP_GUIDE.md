@@ -28,7 +28,7 @@
 
 ## 第二步：設定 iPhone 捷徑 (Shortcuts) 全自動記帳
 
-### 自動化 A：Apple Pay & 八達通拍卡即記
+### 自動化 A1（基本必備）：Apple Pay & 八達通交易觸發
 1. 打開 iPhone 內建 **「捷徑 (Shortcuts)」App** → 底部切到 **「自動化 (Automation)」** → 右上角 **「+」**。
 2. 搜尋並選擇 **「交易 (Transaction)」**。
 3. **卡片 (Cards)**：全選你常用的 Apple Pay 信用卡及 Apple Wallet 八達通。
@@ -44,7 +44,26 @@
    - 展開「顯示更多」→ 方法 (Method) 選 **POST**
    - 要求內文 (Request Body) 選 **JSON** → 整個欄位設為上一步的 **「辭典 (Dictionary)」**（或改用 File/Text 傳送 JSON 字串）。
 
-> 完成！下次用 iPhone 八達通搭港鐵或 Apple Pay 買咖啡，無須開任何 App 就會自動入帳。
+> 註：由於 iOS FeliCa 交通卡限制，八達通透過「交易」觸發時系統只會回傳卡片名稱、金額與商戶為空白。新版後端會先建立一筆 `$0` **「八達通消費（待補金額）」** 草稿並發 Telegram 提醒你，不會再靜默略過。若你已升級 **iOS 27**，強烈建議同時設定下方 **自動化 A2** 捉取實數！
+
+### 自動化 A2（iOS 27 強烈推薦）：Apple Wallet 通知全自動入帳（捉實八達通銀碼 + App 內 Apple Pay）
+> iOS 27 新增的「通知」自動化可攔截銀包 (Wallet) 交易通知（包含八達通實際金額如 `HK$17.00`，以及 Uber / foodpanda 等 App 內 Apple Pay），並會自動將數秒前 A1 建立的 `$0` 八達通草稿原地升級成實數（不會重複記帳）。
+
+1. 先確認 iPhone 已開啟通知：**設定 → 銀包與 Apple Pay → 八達通 → 開啟「交易通知」**（亦可在 **設定 → 通知 → 銀包** 確認允許通知）。
+2. 打開 **「捷徑 (Shortcuts)」→「自動化 (Automation)」→「+」**，搜尋並選擇 **「通知 (Notification)」**。
+3. **App** 選擇 **「銀包 (Wallet)」**（其餘條件可留空），選擇 **「立即執行 (Run Immediately)」** → **「新增空白自動化操作」**。
+4. 加入動作 **「辭典 (Dictionary)」**，填入以下欄位：
+   - `token` (文字)：你的 `API_TOKEN`
+   - `action` (文字)：`ingest`
+   - `source` (文字)：`wallet_notification`
+   - `title` (文字)：點選 **「捷徑輸入 (Shortcut Input)」** → 再點一下變數選取 **「標題 (Title)」**
+   - `subtitle` (文字)：點選 **「捷徑輸入 (Shortcut Input)」** → 選取 **「副標題 (Subtitle)」**
+   - `body` (文字)：點選 **「捷徑輸入 (Shortcut Input)」** → 選取 **「內文 (Body)」**
+5. 加入動作 **「取得 URL 內容 (Get Contents of URL)」**：
+   - URL：貼上第一步的 Apps Script Web App URL
+   - 方法 (Method) 選 **POST** → 要求內文選 **JSON** → 設為上一步的 **「辭典」**。
+
+> 完成！下次用 iPhone 拍八達通或 Apple Pay（實體拍卡及 App 內付款）均會自動寫入實數；若偶爾無彈通知，A1 仍會保留待補草稿確保零遺漏。
 
 ### 自動化 B：HSBC 銀行 SMS 即時解析（選填）
 1. **捷徑 → 自動化 → + →「訊息 (Message)」**。
