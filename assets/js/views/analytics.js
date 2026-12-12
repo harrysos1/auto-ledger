@@ -17,6 +17,7 @@ import { renderCategoryTrendChart, renderPaymentMethodChart, renderSixMonthChart
 import { ensureHistoryLoaded, escapeHtml, renderCurrentView, setView, showToast, state } from '../state.js';
 import { openConfirmModal, openRecurringModal } from '../components/modals.js';
 import { openAccountModal, openSettleSplitModal } from '../components/m3-modals.js';
+import { bindCollapsibles, collapsibleBodyId, collapsibleSection, collapsibleToggleHtml, enhanceCollapsibleCards, isCollapsibleOpen, openCollapsible } from '../collapsible.js';
 
 export function renderAnalytics(root) {
   const todayStr = formatHktDate();
@@ -71,6 +72,18 @@ export function renderAnalytics(root) {
       : stats.savingsRate >= 0
         ? '#FBBF24'
         : '#FB7185';
+
+  const statementIsUrgent = (st) => {
+    if (!st || st.status === 'paid' || st.status === 'ignored') return false;
+    if (st.status === 'overdue' || st.status === 'ready_to_reconcile') return true;
+    if (!st.due_date) return false;
+    const days = Math.ceil((new Date(`${st.due_date}T00:00:00+08:00`) - new Date(`${todayStr}T00:00:00+08:00`)) / 86400000);
+    return days <= 3;
+  };
+  const urgentStatementCount = statementCycles.filter(statementIsUrgent).length;
+  const statementRecordedTotal = statementCycles.reduce((sum, st) => sum + (Number(st.recorded_total_hkd) || 0), 0);
+  const statementDifferenceCount = statementCycles.filter((st) => st.difference_hkd !== null && st.difference_hkd !== undefined && Math.abs(st.difference_hkd) > 0.01).length;
+  const monthCloseRemaining = monthClose.items.filter((item) => !item.done);
 
   root.innerHTML = `
     <div class="card analytics-period-bar" id="analytics-period-bar">
@@ -134,7 +147,7 @@ export function renderAnalytics(root) {
     </div>
 
     <div class="grid-2">
-      <div class="card">
+      <div class="card" id="analytics-trend-card">
         <div class="card-header">
           <div>
             <h3 class="card-title">${escapeHtml(trendTitle)}</h3>
@@ -144,7 +157,7 @@ export function renderAnalytics(root) {
         <div class="chart-box"><canvas id="chart-six-month"></canvas></div>
       </div>
 
-      <div class="card">
+      <div class="card" id="analytics-payment-card">
         <div class="card-header">
           <div>
             <h3 class="card-title">付款方式佔比</h3>
@@ -192,7 +205,7 @@ export function renderAnalytics(root) {
         }
       </div>
 
-      <div class="card">
+      <div class="card" id="analytics-top-merchants-card">
         <div class="card-header">
           <h3 class="card-title">高頻商戶消費 Top 10</h3>
           <span class="card-subtitle">${escapeHtml(period.label)} · 按個人淨支出排序</span>
@@ -223,104 +236,99 @@ export function renderAnalytics(root) {
       </div>
     </div>
 
-    <div class="card" style="margin-top:16px;">
-      <div class="card-header">
-        <div>
-          <h3 class="card-title">固定收入、支出與訂閱追蹤</h3>
-          <span class="card-subtitle">固定收入每月約 ${formatHKD(recSchedule.monthlyIncomeHkd || 0, { decimals: 0 })}（只作預測，唔會自動入帳）· 每月支出約 ${formatHKD(recSchedule.monthlyExpenseHkd, { decimals: 0 })} · 年度約 ${formatHKD(recSchedule.annualExpenseHkd, { decimals: 0 })}${recSchedule.monthlyInvestmentHkd > 0 ? ` · 月供投資 ${formatHKD(recSchedule.monthlyInvestmentHkd, { decimals: 0 })} (年 ${formatHKD(recSchedule.annualInvestmentHkd, { decimals: 0 })})` : ''}</span>
+    ${collapsibleSection({
+      id: 'analytics.recurring',
+      title: '固定收入、支出與訂閱追蹤',
+      subtitle: `固定收入每月約 ${formatHKD(recSchedule.monthlyIncomeHkd || 0, { decimals: 0 })}（只作預測）· 每月支出約 ${formatHKD(recSchedule.monthlyExpenseHkd, { decimals: 0 })} · 年度約 ${formatHKD(recSchedule.annualExpenseHkd, { decimals: 0 })}${recSchedule.monthlyInvestmentHkd > 0 ? ` · 月供投資 ${formatHKD(recSchedule.monthlyInvestmentHkd, { decimals: 0 })}` : ''}`,
+      defaultOpen: false,
+      className: 'analytics-recurring-card',
+      headerActions: '<button id="btn-add-recurring" class="btn btn-sm btn-primary" type="button">+ 新增固定項目</button>',
+      summary: `${state.recurring.length} 項固定項目 · 未來 14 日 ${recSchedule.upcoming.length} 項${recSchedule.upcoming.length ? ` · 下一項：${escapeHtml(recSchedule.upcoming[0].name)}（${recSchedule.upcoming[0].daysUntil === 0 ? '今天' : `${recSchedule.upcoming[0].daysUntil} 日後`}）` : ''}`,
+      content: `
+        <div class="upcoming-rec-box" id="analytics-upcoming-recurring">
+          <div style="font-size:12px;font-weight:700;color:var(--text-secondary);margin-bottom:8px;">未來 14 日即將收入／扣款（${recSchedule.upcoming.length} 項）</div>
+          ${recSchedule.upcoming.length ? `<div class="upcoming-rec-list">${recSchedule.upcoming.map((u) => `
+            <div class="upcoming-rec-item">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
+                <span class="tag ${u.daysUntil <= 2 ? 'review' : 'fx'} num">${u.daysUntil === 0 ? '今天' : `${u.daysUntil} 日後 (${u.nextDate.slice(5)})`}</span>
+                <strong style="font-size:12.5px;">${escapeHtml(u.name)}</strong>
+                ${u.type === 'investment' ? '<span class="tag investment">投資</span>' : u.type === 'income' ? '<span class="tag aa">預計收入</span>' : ''}
+              </div>
+              <span class="num" style="font-weight:700;font-size:12.5px;">${formatHKD(u.amountHkd, { decimals: 0 })}</span>
+            </div>`).join('')}</div>` : '<div style="font-size:12px;color:var(--text-muted);">未來 14 日內沒有排程自動扣款項目</div>'}
         </div>
-        <button id="btn-add-recurring" class="btn btn-sm btn-primary" type="button">+ 新增固定項目</button>
-      </div>
-
-      <div class="upcoming-rec-box" id="analytics-upcoming-recurring">
-        <div style="font-size:12px;font-weight:700;color:var(--text-secondary);margin-bottom:8px;">未來 14 日即將收入／扣款（${recSchedule.upcoming.length} 項）</div>
-        ${
-          recSchedule.upcoming.length
-            ? `
-          <div class="upcoming-rec-list">
-            ${recSchedule.upcoming
-              .map((u) => `
-                <div class="upcoming-rec-item">
-                  <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
-                    <span class="tag ${u.daysUntil <= 2 ? 'review' : 'fx'} num">${u.daysUntil === 0 ? '今天' : `${u.daysUntil} 日後 (${u.nextDate.slice(5)})`}</span>
-                    <strong style="font-size:12.5px;">${escapeHtml(u.name)}</strong>
-                    ${u.type === 'investment' ? '<span class="tag investment">投資</span>' : u.type === 'income' ? '<span class="tag aa">預計收入</span>' : ''}
-                  </div>
-                  <span class="num" style="font-weight:700;font-size:12.5px;">${formatHKD(u.amountHkd, { decimals: 0 })}</span>
+        <div class="recurring-list-compact">
+          ${state.recurring.length ? state.recurring.map((r) => {
+            const isPaused = r.active === false || String(r.active).toLowerCase() === 'false';
+            const isInv = r.type === 'investment'; const isIncome = r.type === 'income';
+            const cur = String(r.currency || 'HKD').toUpperCase(); const isFx = cur !== 'HKD';
+            const hkdEst = convertToHkd(r.amount, cur, state.fxRates).amount_hkd;
+            const itemId = `analytics.recurring-item.${r.id}`;
+            const itemOpen = isCollapsibleOpen(itemId, false);
+            return `<article class="recurring-item collapsible-item ${isPaused ? 'paused' : ''} ${itemOpen ? 'is-open' : 'is-closed'}" data-collapsible-id="${escapeHtml(itemId)}">
+              <div class="recurring-summary-row">
+                <div class="recurring-summary-main">
+                  <div class="recurring-summary-title"><span>${escapeHtml(r.name)}</span>${isInv ? '<span class="tag investment">投資儲蓄</span>' : isIncome ? '<span class="tag aa">固定收入 · 只作預測</span>' : ''}${isPaused ? '<span class="tag paused">已暫停</span>' : ''}${isFx ? `<span class="tag fx">${escapeHtml(cur)}</span>` : ''}</div>
+                  <div class="recurring-summary-meta">每月 ${escapeHtml(r.day_of_month)} 號 · ${escapeHtml(r.category)} · ${escapeHtml(r.payment_method)}${isFx ? ` · ≈ ${formatHKD(hkdEst, { decimals: 0 })}` : ''}</div>
                 </div>
-              `)
-              .join('')}
-          </div>
-        `
-            : '<div style="font-size:12px;color:var(--text-muted);">未來 14 日內沒有排程自動扣款項目</div>'
-        }
-      </div>
-
-      <div style="display:flex;flex-direction:column;gap:10px;margin-top:12px;">
-        ${
-          state.recurring.length
-            ? state.recurring
-                .map((r) => {
-                  const isPaused = r.active === false || String(r.active).toLowerCase() === 'false';
-                  const isInv = r.type === 'investment'; const isIncome = r.type === 'income';
-                  const cur = String(r.currency || 'HKD').toUpperCase();
-                  const isFx = cur !== 'HKD';
-                  const hkdEst = convertToHkd(r.amount, cur, state.fxRates).amount_hkd;
-                  return `
-                  <div class="recurring-row ${isPaused ? 'paused' : ''}">
-                    <div style="min-width:0;">
-                      <div style="font-weight:600;font-size:13.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                        <span>${escapeHtml(r.name)}</span>
-                        ${isInv ? '<span class="tag investment">投資儲蓄</span>' : isIncome ? '<span class="tag aa">固定收入 · 只作預測</span>' : ''}
-                        ${isPaused ? '<span class="tag paused">已暫停</span>' : ''}
-                        ${isFx ? `<span class="tag fx">${escapeHtml(cur)}</span>` : ''}
-                      </div>
-                      <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px;">
-                        每月 ${escapeHtml(r.day_of_month)} 號 · ${escapeHtml(r.category)} · ${escapeHtml(r.payment_method)}
-                        ${isFx ? ` · ≈ ${formatHKD(hkdEst, { decimals: 0 })}` : ''}
-                      </div>
-                    </div>
-                    <div class="recurring-actions">
-                      <span class="num" style="font-weight:700;margin-right:4px;">${formatCurrencyAmount(r.amount, cur)}</span>
-                      <button class="btn btn-sm" data-toggle-rec="${escapeHtml(r.id)}" type="button">${isPaused ? '恢復' : '暫停'}</button>
-                      <button class="btn btn-sm" data-edit-rec="${escapeHtml(r.id)}" type="button">編輯</button>
-                      <button class="btn btn-sm btn-danger" data-del-rec="${escapeHtml(r.id)}" type="button">移除</button>
-                    </div>
-                  </div>
-                `;
-                })
-                .join('')
-            : '<div class="empty-state" style="padding:20px 0;">未有固定支出項目，點擊右上角「+ 新增固定項目」建立每月自動入帳。</div>'
-        }
-      </div>
-    </div>
-
+                <span class="recurring-summary-amount num">${formatCurrencyAmount(r.amount, cur)}</span>
+                ${collapsibleToggleHtml(itemId, itemOpen, { title: r.name })}
+              </div>
+              <div class="collapsible-body recurring-item-body" id="${collapsibleBodyId(itemId)}" ${itemOpen ? '' : 'hidden'}>
+                <div class="recurring-item-actions">
+                  <button class="btn btn-sm" data-toggle-rec="${escapeHtml(r.id)}" type="button">${isPaused ? '恢復' : '暫停'}</button>
+                  <button class="btn btn-sm" data-edit-rec="${escapeHtml(r.id)}" type="button">編輯</button>
+                  <button class="btn btn-sm btn-danger" data-del-rec="${escapeHtml(r.id)}" type="button">移除</button>
+                </div>
+              </div>
+            </article>`;
+          }).join('') : '<div class="empty-state" style="padding:20px 0;">未有固定支出項目，點擊「+ 新增固定項目」建立每月自動入帳。</div>'}
+        </div>`
+    })}
     <div class="card" id="analytics-statements" style="margin-top:16px;">
-      <div class="card-header"><div><h3 class="card-title">信用卡月結單對帳</h3><span class="card-subtitle">以卡面總額對帳：總消費 − 退款 + 對帳調整；AA 個人淨額唔會影響月結單總額。還款只連結轉帳，唔會重複計消費。</span></div></div>
+      <div class="card-header"><div><h3 class="card-title">信用卡月結單對帳</h3><span class="card-subtitle">以卡面總額對帳：總消費 − 退款 + 對帳調整；AA 個人淨額唔會影響月結單總額。還款只連結轉帳，唔會重複計消費。</span></div>${urgentStatementCount ? `<span class="tag review">${urgentStatementCount} 項需處理</span>` : ''}</div>
       <div class="statement-grid">
       ${statementCycles.length ? statementCycles.map((st) => {
         const acc = accounts.find((a) => a.id === st.account_id) || {};
         const diff = st.difference_hkd;
-        return `<article class="statement-card status-${escapeHtml(st.status)}" data-statement-card="${escapeHtml(st.id)}">
-          <div class="statement-head"><div><strong>${escapeHtml(acc.name || st.account_id)}</strong><div class="statement-meta">${escapeHtml(st.cycle_start_date)} 至 ${escapeHtml(st.cycle_end_date)} · 截數 ${escapeHtml(st.statement_date)} · 到期 ${escapeHtml(st.due_date || '未設定')}</div></div><span class="tag ${st.status === 'overdue' ? 'review' : st.status === 'paid' || st.status === 'reconciled' ? 'aa' : 'fx'}">${escapeHtml(statementStatusLabels[st.status] || st.status)}</span></div>
-          <div class="statement-figures num">
-            <span>總消費 ${formatHKD(st.gross_spend_hkd || 0, { decimals: 0 })}</span>
-            <span>退款 −${formatHKD(st.refund_hkd || 0, { decimals: 0 })}</span>
-            <span>調整 ${formatHKD(st.adjustment_hkd || 0, { signed: true, decimals: 0 })}</span>
-            <strong>已記錄 ${formatHKD(st.recorded_total_hkd || 0, { decimals: 0 })}</strong>
-            <span>個人淨額 ${formatHKD(st.personal_net_hkd || 0, { decimals: 0 })}</span>
+        const itemId = `analytics.statement-item.${st.id}`;
+        const itemOpen = isCollapsibleOpen(itemId, statementIsUrgent(st));
+        return `<article class="statement-card collapsible-item status-${escapeHtml(st.status)} ${itemOpen ? 'is-open' : 'is-closed'}" data-statement-card="${escapeHtml(st.id)}" data-collapsible-id="${escapeHtml(itemId)}">
+          <div class="statement-head">
+            <div>
+              <strong>${escapeHtml(acc.name || st.account_id)}</strong>
+              <div class="statement-meta">${escapeHtml(st.cycle_start_date)} 至 ${escapeHtml(st.cycle_end_date)} · 截數 ${escapeHtml(st.statement_date)} · 到期 ${escapeHtml(st.due_date || '未設定')}</div>
+              <div class="statement-figures statement-summary-figures num">
+                <strong>已記錄 ${formatHKD(st.recorded_total_hkd || 0, { decimals: 0 })}</strong>
+                <span>個人淨額 ${formatHKD(st.personal_net_hkd || 0, { decimals: 0 })}</span>
+                ${diff !== null && diff !== undefined ? Math.abs(diff) > 0.01 ? `<span class="statement-diff-summary">差額 ${formatHKD(diff, { signed: true, decimals: 0 })}</span>` : '<span class="statement-ok">總額一致</span>' : '<span>未輸入月結單總額</span>'}
+              </div>
+            </div>
+            <div class="collapsible-header-actions">
+              <span class="tag ${st.status === 'overdue' ? 'review' : st.status === 'paid' || st.status === 'reconciled' ? 'aa' : 'fx'}">${escapeHtml(statementStatusLabels[st.status] || st.status)}</span>
+              ${collapsibleToggleHtml(itemId, itemOpen, { title: `${acc.name || st.account_id}月結單` })}
+            </div>
           </div>
-          <div class="form-grid statement-form">
-            <div class="form-field"><label class="field-label" for="stmt-total-${escapeHtml(st.id)}">月結單總額 (HKD)</label><input id="stmt-total-${escapeHtml(st.id)}" class="input num" type="number" step="0.01" value="${st.statement_total_hkd === '' || st.statement_total_hkd === null || st.statement_total_hkd === undefined ? '' : Number(st.statement_total_hkd)}" placeholder="輸入銀行月結單總額" /></div>
-            <div class="form-field"><label class="field-label" for="stmt-note-${escapeHtml(st.id)}">備註</label><input id="stmt-note-${escapeHtml(st.id)}" class="input" value="${escapeHtml(st.note || '')}" placeholder="例如年費、回贈" /></div>
-            <div class="form-field"><label class="field-label" for="stmt-paid-tx-${escapeHtml(st.id)}">已還款轉帳（選填）</label><select id="stmt-paid-tx-${escapeHtml(st.id)}" class="input"><option value="">未連結</option>${transferOptions.map((t) => `<option value="${escapeHtml(t.id)}" ${st.paid_tx_id === t.id ? 'selected' : ''}>${escapeHtml(t.date || '')} ${escapeHtml(t.merchant || '轉帳')} ${formatHKD(t.amount_hkd || 0, { decimals: 0 })}</option>`).join('')}</select></div>
-          </div>
-          ${diff !== null && diff !== undefined && Math.abs(diff) > 0.01 ? `<div class="statement-diff"><strong>差額 ${formatHKD(diff, { signed: true })}</strong><ul>${(st.difference_checklist || []).map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul></div>` : diff !== null && diff !== undefined ? '<div class="statement-ok">已記錄總額同月結單一致。</div>' : ''}
-          <div class="statement-actions">
-            <button class="btn btn-sm" type="button" data-save-statement="${escapeHtml(st.id)}">儲存／對帳</button>
-            ${diff !== null && diff !== undefined && Math.abs(diff) > 0.01 ? `<button class="btn btn-sm" type="button" data-adjust-statement="${escapeHtml(st.id)}">建立差額調整</button>` : ''}
-            <button class="btn btn-sm btn-primary" type="button" data-pay-statement="${escapeHtml(st.id)}">${st.status === 'paid' ? '已還款' : '標記已還款'}</button>
-            <button class="btn btn-sm" type="button" data-ignore-statement="${escapeHtml(st.id)}">${st.status === 'ignored' ? '取消忽略' : '忽略此期'}</button>
+          <div class="collapsible-body statement-item-body" id="${collapsibleBodyId(itemId)}" ${itemOpen ? '' : 'hidden'}>
+            <div class="statement-figures num">
+              <span>總消費 ${formatHKD(st.gross_spend_hkd || 0, { decimals: 0 })}</span>
+              <span>退款 −${formatHKD(st.refund_hkd || 0, { decimals: 0 })}</span>
+              <span>調整 ${formatHKD(st.adjustment_hkd || 0, { signed: true, decimals: 0 })}</span>
+              <strong>已記錄 ${formatHKD(st.recorded_total_hkd || 0, { decimals: 0 })}</strong>
+              <span>個人淨額 ${formatHKD(st.personal_net_hkd || 0, { decimals: 0 })}</span>
+            </div>
+            <div class="form-grid statement-form">
+              <div class="form-field"><label class="field-label" for="stmt-total-${escapeHtml(st.id)}">月結單總額 (HKD)</label><input id="stmt-total-${escapeHtml(st.id)}" class="input num" type="number" step="0.01" value="${st.statement_total_hkd === '' || st.statement_total_hkd === null || st.statement_total_hkd === undefined ? '' : Number(st.statement_total_hkd)}" placeholder="輸入銀行月結單總額" /></div>
+              <div class="form-field"><label class="field-label" for="stmt-note-${escapeHtml(st.id)}">備註</label><input id="stmt-note-${escapeHtml(st.id)}" class="input" value="${escapeHtml(st.note || '')}" placeholder="例如年費、回贈" /></div>
+              <div class="form-field"><label class="field-label" for="stmt-paid-tx-${escapeHtml(st.id)}">已還款轉帳（選填）</label><select id="stmt-paid-tx-${escapeHtml(st.id)}" class="input"><option value="">未連結</option>${transferOptions.map((t) => `<option value="${escapeHtml(t.id)}" ${st.paid_tx_id === t.id ? 'selected' : ''}>${escapeHtml(t.date || '')} ${escapeHtml(t.merchant || '轉帳')} ${formatHKD(t.amount_hkd || 0, { decimals: 0 })}</option>`).join('')}</select></div>
+            </div>
+            ${diff !== null && diff !== undefined && Math.abs(diff) > 0.01 ? `<div class="statement-diff"><strong>差額 ${formatHKD(diff, { signed: true })}</strong><ul>${(st.difference_checklist || []).map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul></div>` : diff !== null && diff !== undefined ? '<div class="statement-ok">已記錄總額同月結單一致。</div>' : ''}
+            <div class="statement-actions">
+              <button class="btn btn-sm" type="button" data-save-statement="${escapeHtml(st.id)}">儲存／對帳</button>
+              ${diff !== null && diff !== undefined && Math.abs(diff) > 0.01 ? `<button class="btn btn-sm" type="button" data-adjust-statement="${escapeHtml(st.id)}">建立差額調整</button>` : ''}
+              <button class="btn btn-sm btn-primary" type="button" data-pay-statement="${escapeHtml(st.id)}">${st.status === 'paid' ? '已還款' : '標記已還款'}</button>
+              <button class="btn btn-sm" type="button" data-ignore-statement="${escapeHtml(st.id)}">${st.status === 'ignored' ? '取消忽略' : '忽略此期'}</button>
+            </div>
           </div>
         </article>`;
       }).join('') : '<div class="empty-state">未有已設定截數日嘅信用卡帳戶；喺設定加入帳戶後會自動產生上一期同本期月結單。</div>'}
@@ -338,7 +346,6 @@ export function renderAnalytics(root) {
       </div>`).join('')}
       </div>
     </div>
-
     <div class="grid-2" style="margin-top:16px;">
       <div class="card" id="analytics-account-cycles">
         <div class="card-header">
@@ -512,6 +519,24 @@ export function renderAnalytics(root) {
   `;
 
 
+  enhanceCollapsibleCards(root, [
+    { selector: '#analytics-trend-card', id: 'analytics.trend', defaultOpen: true, summary: `${escapeHtml(period.label)} · 收入 <span class="num">${formatHKD(stats.totalIncome, { decimals: 0 })}</span> · 支出 <span class="num">${formatHKD(stats.totalExpense, { decimals: 0 })}</span>` },
+    { selector: '#analytics-payment-card', id: 'analytics.payment-breakdown', defaultOpen: false, summary: activePayBreakdown.length ? `最高：${escapeHtml(activePayBreakdown[0].label || activePayBreakdown[0].name || activePayBreakdown[0].method || '付款方式')} <span class="num">${formatHKD(activePayBreakdown[0].amount || activePayBreakdown[0].total || 0, { decimals: 0 })}</span>` : '暫無付款方式資料' },
+    { selector: '#analytics-category-trend', id: 'analytics.category-trend', defaultOpen: false, summary: categoryTrend.deltas?.length ? `變化最大：${escapeHtml(categoryTrend.deltas[0].category)} <span class="num">${formatHKD(categoryTrend.deltas[0].diff, { signed: true, decimals: 0 })}</span>` : '暫無分類趨勢變化' },
+    { selector: '#analytics-top-merchants-card', id: 'analytics.top-merchants', defaultOpen: false, summary: stats.topMerchants.length ? `第 1 位：${escapeHtml(stats.topMerchants[0].merchant)} <span class="num">${formatHKD(stats.topMerchants[0].total, { decimals: 0 })}</span>` : '暫無商戶排行資料' },
+    { selector: '#analytics-statements', id: 'analytics.statements', defaultOpen: true, summary: `${statementCycles.length} 張月結單 · 已記錄 <span class="num">${formatHKD(statementRecordedTotal, { decimals: 0 })}</span>${urgentStatementCount ? ` · <strong>${urgentStatementCount} 項需處理</strong>` : ''}${statementDifferenceCount ? ` · ${statementDifferenceCount} 項有差額` : ''}` },
+    { selector: '#analytics-month-close', id: 'analytics.month-close', defaultOpen: monthCloseRemaining.length > 0, summary: monthCloseRemaining.length ? `尚餘 ${monthCloseRemaining.length} 項：${escapeHtml(monthCloseRemaining.slice(0, 3).map((item) => item.label).join('、'))}` : '全部項目已完成' },
+    { selector: '#analytics-account-cycles', id: 'analytics.account-cycles', defaultOpen: false, summary: `${accountCycles.length} 個帳戶週期 · 本期淨實付 <span class="num">${formatHKD(accountCycles.reduce((sum, item) => sum + (Number(item.netSpend) || 0), 0), { decimals: 0 })}</span>` },
+    { selector: '#analytics-split-summary', id: 'analytics.aa-summary', defaultOpen: splitSummary.totalPending > 0, summary: `待收 <span class="num">${formatHKD(splitSummary.totalPending, { decimals: 0 })}</span> · 累計已收回 <span class="num">${formatHKD(splitSummary.totalRecovered, { decimals: 0 })}</span>` },
+    { selector: '#analytics-trips-card', id: 'analytics.trips', defaultOpen: false, summary: trips.length ? `${trips.length} 個行程／專案 · 個人淨實付 <span class="num">${formatHKD(trips.reduce((sum, trip) => sum + (Number(trip.totalExpenseHkd) || 0), 0), { decimals: 0 })}</span>` : '未有行程／專案標籤' }
+  ]);
+  bindCollapsibles(root, ({ id, open }) => {
+    if (!open) return;
+    if (id === 'analytics.trend') renderSixMonthChart(document.getElementById('chart-six-month'), periodMonthsSeries);
+    if (id === 'analytics.payment-breakdown') renderPaymentMethodChart(document.getElementById('chart-payment-methods'), activePayBreakdown, payMode);
+    if (id === 'analytics.category-trend') renderCategoryTrendChart(document.getElementById('chart-category-trend'), categoryTrend);
+  });
+
   const refreshStatements = async () => {
     try { const res = await LedgerApi.listStatements(todayStr); state.statements = res.statements || state.statements; } catch (_) {}
     renderCurrentView();
@@ -555,8 +580,8 @@ export function renderAnalytics(root) {
     const action = btn.dataset.monthCloseAction;
     if (action === 'ledger_review') { state.filters.onlyReview = true; state.filters.scope = 'month'; setView('ledger'); }
     else if (action === 'analytics_aa') { state.filters.aa = 'pending'; state.filters.scope = 'all'; setView('ledger'); }
-    else if (action === 'settings_backup') { state.settingsGroup = 'data'; setView('settings'); }
-    else if (action === 'analytics_statements') document.getElementById('analytics-statements')?.scrollIntoView({ behavior: 'smooth' });
+    else if (action === 'settings_backup') { state.settingsGroup = 'data'; state.settingsFocusId = 'settings.data-safety'; setView('settings'); }
+    else if (action === 'analytics_statements') openCollapsible('analytics.statements', root, { scroll: true });
   }));
 
   renderSixMonthChart(document.getElementById('chart-six-month'), periodMonthsSeries);
@@ -619,7 +644,7 @@ export function renderAnalytics(root) {
     });
   });
 
-  document.getElementById('btn-add-recurring').addEventListener('click', () => openRecurringModal(null));
+  document.getElementById('btn-add-recurring')?.addEventListener('click', () => openRecurringModal(null));
 
   document.querySelectorAll('[data-edit-rec]').forEach((btn) => {
     btn.addEventListener('click', () => {

@@ -33,6 +33,7 @@ import {
   showUndoToast
 } from '../components/modals.js';
 import { openAccountModal, openCategoryModal } from '../components/m3-modals.js';
+import { bindCollapsibles, enhanceCollapsibleCards, openCollapsible } from '../collapsible.js';
 
 function getExportFilteredRows() {
   const { start, end, category, includeTransfers } = state.exportRange;
@@ -69,7 +70,7 @@ export function renderSettings(root) {
     </nav>
     <div class="grid-2">
       <!-- Export Center -->
-      <div class="card">
+      <div class="card" id="settings-export-card">
         <div class="card-header">
           <h3 class="card-title">一鍵匯出中心</h3>
           <span class="tag aa num" id="export-count-badge">共 ${exportRows.length} 筆符合</span>
@@ -107,7 +108,7 @@ export function renderSettings(root) {
       </div>
 
       <!-- Connection & Security -->
-      <div class="card">
+      <div class="card" id="settings-connection-card">
         <div class="card-header">
           <h3 class="card-title">Google Sheets 連線與安全鎖</h3>
           <span class="tag">${state.mode === 'live' ? 'Live 模式' : 'Demo 模式'}</span>
@@ -137,7 +138,7 @@ export function renderSettings(root) {
 
 
     <!-- Milestone 6.1 Trust Foundation -->
-    <div class="card" style="margin-top:18px;">
+    <div class="card" id="settings-health-card" style="margin-top:18px;">
       <div class="card-header">
         <div>
           <h3 class="card-title">自動入帳健康、回收桶與操作紀錄</h3>
@@ -198,7 +199,7 @@ export function renderSettings(root) {
     </div>
 
     <!-- Theme Switcher -->
-    <div class="card" style="margin-top:18px;">
+    <div class="card" id="settings-appearance-card" style="margin-top:18px;">
       <div class="card-header">
         <div>
           <h3 class="card-title">外觀主題</h3>
@@ -218,7 +219,7 @@ export function renderSettings(root) {
     </div>
 
     <!-- iPhone Telegram Push Notifications -->
-    <div class="card" style="margin-top:18px;">
+    <div class="card" id="settings-telegram-card" style="margin-top:18px;">
       <div class="card-header">
         <div>
           <h3 class="card-title">iPhone 自動入帳通知（Telegram Bot）</h3>
@@ -299,7 +300,7 @@ export function renderSettings(root) {
 
     <div class="grid-2" style="margin-top:18px;">
       <!-- Budgets Editor -->
-      <div class="card">
+      <div class="card" id="settings-budgets-card">
         <div class="card-header">
           <div>
             <h3 class="card-title">各分類月度預算上限與預警線</h3>
@@ -329,7 +330,7 @@ export function renderSettings(root) {
       </div>
 
       <!-- Learned Merchant Rules -->
-      <div class="card">
+      <div class="card" id="settings-rules-card">
         <div class="card-header">
           <div>
             <h3 class="card-title">商戶自動分類規則庫 (${state.rules.length})</h3>
@@ -509,6 +510,27 @@ export function renderSettings(root) {
     </div>
   `;
 
+  const taxSummary = (() => {
+    const tr = normalizeTaxReserveConfig(state.taxReserve);
+    return tr.mode === 'rate' ? `預估稅率 ${tr.value}%` : tr.mode === 'fixed' ? `每月預扣 HK$${tr.value.toLocaleString()}` : '未扣減（稅前）';
+  })();
+  enhanceCollapsibleCards(root, [
+    { selector: '#settings-export-card', id: 'settings.export', defaultOpen: false, summary: `目前篩選共 ${exportRows.length} 筆 · ${escapeHtml(state.exportRange.start || '起點')} 至 ${escapeHtml(state.exportRange.end || '最新')}` },
+    { selector: '#settings-connection-card', id: 'settings.connection', defaultOpen: false, summary: `${state.mode === 'live' ? 'Live Google Sheets' : 'Demo 模式'} · PIN ${cfg.pinHash ? '已設定' : '未設定'}` },
+    { selector: '#settings-health-card', id: 'settings.health-trash-audit', defaultOpen: false, summary: `${state.automationHealth ? `自動入帳${state.automationHealth.overallStatus === 'healthy' ? '正常' : state.automationHealth.overallStatus === 'error' ? '異常' : state.automationHealth.overallStatus === 'warning' ? '需要注意' : '狀態未明'}` : '查看自動化狀態'} · 回收桶 ${Number(state.trashCount) || 0} 筆` },
+    { selector: '#settings-data-safety', id: 'settings.data-safety', defaultOpen: false, summary: `${state.lastBackupAt ? `上次備份 ${escapeHtml(formatRelativeTime(state.lastBackupAt))}` : '<strong>未有備份紀錄</strong>'}${backupStale ? ' · <strong>建議即刻備份</strong>' : ''} · Outbox ${outbox.length} 項` },
+    { selector: '#settings-appearance-card', id: 'settings.appearance-privacy', defaultOpen: false, summary: `主題：${themePref === 'light' ? '淺色' : themePref === 'system' ? '跟隨系統' : '深色'} · 私隱模式${state.privacyMode ? '已開啟' : '已關閉'} · 自動鎖定 ${Number(state.autoLockMinutes) ? `${Number(state.autoLockMinutes)} 分鐘` : '關閉'}` },
+    { selector: '#settings-telegram-card', id: 'settings.telegram', defaultOpen: false, summary: `${notif.configured ? '已綁定' : '未設定憑證'} · 通知${notif.enabled ? '已開啟' : '已關閉'} · ${notif.scope === 'review_only' ? '只通知待核對' : '全部自動入帳'}` },
+    { selector: '#settings-budgets-card', id: 'settings.budgets', defaultOpen: false, summary: `${activeCats.length} 個分類 · 月度上限合計 <span class="num">HK$${state.budgets.reduce((sum, b) => sum + (Number(b.monthly_limit_hkd) || 0), 0).toLocaleString()}</span>` },
+    { selector: '#settings-rules-card', id: 'settings.rules', defaultOpen: false, summary: `${state.rules.length} 條商戶自動分類規則` },
+    { selector: '#settings-tax-reserve-card', id: 'settings.tax-reserve', defaultOpen: false, summary: escapeHtml(taxSummary) },
+    { selector: '#settings-default-trip-card', id: 'settings.default-trip-tag', defaultOpen: false, summary: state.defaultTripTag ? `啟用中：#${escapeHtml(state.defaultTripTag)}` : '未設定預設標籤' },
+    { selector: '#settings-accounts-card', id: 'settings.accounts', defaultOpen: false, summary: `${accounts.length} 個帳戶 · ${accounts.filter((a) => a.active !== false && String(a.active).toLowerCase() !== 'false').length} 個啟用中` },
+    { selector: '#settings-categories-card', id: 'settings.categories', defaultOpen: false, summary: `${allCats.length} 個分類 · ${allCats.filter((c) => c.active !== false && String(c.active).toLowerCase() !== 'false').length} 個啟用中` }
+  ]);
+  root.querySelectorAll('.card.collapsible-section').forEach((card) => card.classList.add('settings-collapsible'));
+  bindCollapsibles(root);
+
   document.getElementById('btn-open-health').addEventListener('click', () => openAutomationHealthModal());
   document.getElementById('btn-open-trash').addEventListener('click', () => openTrashModal());
   document.getElementById('btn-open-audit').addEventListener('click', () => openAuditLogModal());
@@ -539,11 +561,24 @@ export function renderSettings(root) {
       grid.style.display = anyVisible ? '' : 'none';
     });
   };
+  const firstCardByGroup = {
+    finance: 'settings.budgets',
+    automation: 'settings.health-trash-audit',
+    data: 'settings.data-safety',
+    appearance: 'settings.appearance-privacy'
+  };
   root.querySelectorAll('[data-settings-group]').forEach((btn) => btn.addEventListener('click', () => {
     state.settingsGroup = btn.dataset.settingsGroup;
     applySettingsGroup();
+    const firstId = firstCardByGroup[state.settingsGroup];
+    if (firstId) openCollapsible(firstId, root);
   }));
   applySettingsGroup();
+  if (state.settingsFocusId) {
+    const focusId = state.settingsFocusId;
+    state.settingsFocusId = '';
+    requestAnimationFrame(() => openCollapsible(focusId, root, { scroll: true }));
+  }
 
   const downloadJson = (payload, filename) => {
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });

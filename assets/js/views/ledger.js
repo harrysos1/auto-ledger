@@ -37,6 +37,7 @@ import {
   openModal,
   showUndoToast
 } from '../components/modals.js';
+import { bindCollapsibles, collapsibleBodyId, collapsibleToggleHtml, isCollapsibleOpen } from '../collapsible.js';
 
 function getAllDistinctTags(transactions = []) {
   const tagsSet = new Set();
@@ -95,8 +96,45 @@ function buildFilterSelectOptions() {
   return { catOptions, srcOptions, tagOptions, accountOptions, savedViewOptions, hasTags: tags.length > 0 };
 }
 
+
+function advancedFilterLabels() {
+  const f = state.filters;
+  const labels = [];
+  if (f.scope && f.scope !== 'month') labels.push(f.scope === 'all' ? '全部歷史' : '日期範圍');
+  if (f.startDate) labels.push(`由 ${f.startDate}`);
+  if (f.endDate) labels.push(`至 ${f.endDate}`);
+  if (f.accountId && f.accountId !== 'all') labels.push(`帳戶：${(state.accounts || []).find((a) => a.id === f.accountId)?.name || f.accountId}`);
+  if (f.type && f.type !== 'all') labels.push(`類型：${f.type}`);
+  if (f.status && f.status !== 'all') labels.push(`狀態：${f.status}`);
+  if (f.aa && f.aa !== 'all') labels.push(`AA：${f.aa === 'pending' ? '待收' : '已收回'}`);
+  if (f.minAmountHkd !== '' && f.minAmountHkd !== undefined && f.minAmountHkd !== null) labels.push(`≥ ${formatHKD(f.minAmountHkd, { decimals: 0 })}`);
+  if (f.maxAmountHkd !== '' && f.maxAmountHkd !== undefined && f.maxAmountHkd !== null) labels.push(`≤ ${formatHKD(f.maxAmountHkd, { decimals: 0 })}`);
+  return labels;
+}
+
+function updateAdvancedFilterSummary(root) {
+  const labels = advancedFilterLabels();
+  const summary = root.querySelector('#ledger-advanced-summary');
+  if (summary) {
+    summary.innerHTML = labels.length
+      ? `<strong>進階篩選已啟用 ${labels.length} 項：</strong>${escapeHtml(labels.join(' · '))}`
+      : '<strong>進階篩選</strong> · 日期、帳戶、類型、狀態、AA、金額同儲存檢視';
+  }
+  const clear = root.querySelector('#btn-clear-advanced-filters');
+  if (clear) clear.disabled = labels.length === 0;
+}
+
 function syncFilterBarControls(root) {
   const f = state.filters;
+  bindCollapsibles(root);
+  const clearAdvancedBtn = root.querySelector('#btn-clear-advanced-filters');
+  if (clearAdvancedBtn && !clearAdvancedBtn.dataset.bound) { clearAdvancedBtn.dataset.bound = '1'; clearAdvancedBtn.addEventListener('click', async () => {
+    const defaults = defaultFilters();
+    ['scope','startDate','endDate','accountId','type','status','aa','minAmountHkd','maxAmountHkd'].forEach((key) => { state.filters[key] = defaults[key]; });
+    const saved = root.querySelector('#ledger-saved-view'); if (saved) saved.value = '';
+    syncFilterBarControls(root);
+    renderLedgerListOnly(root);
+  }); }
   const searchEl = root.querySelector('#ledger-search');
   if (searchEl && document.activeElement !== searchEl) {
     searchEl.value = f.search;
@@ -135,12 +173,14 @@ function syncFilterBarControls(root) {
   if (chipSplit) chipSplit.classList.toggle('active', Boolean(f.onlySplit));
   const chipTransfers = root.querySelector('#chip-transfers');
   if (chipTransfers) chipTransfers.classList.toggle('active', Boolean(f.showTransfers));
+  updateAdvancedFilterSummary(root);
   const chipBatch = root.querySelector('#chip-batch-mode');
   if (chipBatch) chipBatch.classList.toggle('active', Boolean(state.batchMode));
 }
 
 function mountLedgerShell(root) {
   const { catOptions, srcOptions, tagOptions, accountOptions, savedViewOptions, hasTags } = buildFilterSelectOptions();
+  const advancedOpen = isCollapsibleOpen('ledger.advanced-filters', false);
   root.innerHTML = `
     <div id="ledger-shell">
       <div class="card filter-bar">
@@ -150,7 +190,15 @@ function mountLedgerShell(root) {
           <select id="ledger-src-filter" class="input">${srcOptions}</select>
           <select id="ledger-tag-filter" class="input" style="${hasTags || (state.filters.tag && state.filters.tag !== 'all') ? '' : 'display:none;'}">${tagOptions}</select>
         </div>
-        <div class="ledger-advanced-filters" aria-label="進階篩選">
+        <div class="collapsible-item ${advancedOpen ? 'is-open' : 'is-closed'}" data-collapsible-id="ledger.advanced-filters">
+          <div class="collapsible-inline-toggle-row ledger-advanced-toggle-row">
+            <div id="ledger-advanced-summary" class="collapsible-inline-summary" aria-live="polite"></div>
+            <div class="ledger-advanced-actions">
+              <button id="btn-clear-advanced-filters" class="btn btn-sm ledger-clear-advanced" type="button">清除進階</button>
+              ${collapsibleToggleHtml('ledger.advanced-filters', advancedOpen, { title: '進階篩選' })}
+            </div>
+          </div>
+          <div class="ledger-advanced-filters collapsible-body" id="${collapsibleBodyId('ledger.advanced-filters')}" aria-label="進階篩選" ${advancedOpen ? '' : 'hidden'}>
           <label>範圍 <select id="ledger-scope-filter" class="input"><option value="month">本月</option><option value="all">全部歷史</option><option value="range">日期範圍</option></select></label>
           <label>開始 <input id="ledger-start-date" class="input" type="date" /></label>
           <label>結束 <input id="ledger-end-date" class="input" type="date" /></label>
@@ -163,6 +211,7 @@ function mountLedgerShell(root) {
           <label>檢視 <select id="ledger-saved-view" class="input">${savedViewOptions}</select></label>
           <button id="btn-save-view" class="btn btn-sm" type="button">儲存檢視</button>
           <button id="btn-delete-view" class="btn btn-sm" type="button">刪除檢視</button>
+          </div>
         </div>
         <div id="ledger-active-filters"></div>
         <div id="ledger-filter-summary"></div>

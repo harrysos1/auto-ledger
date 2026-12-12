@@ -48,7 +48,7 @@ export const state = {
   autoLockMinutes: 0,
   outbox: [],
   settingsGroup: 'finance',
-  budgetExpanded: false,
+  settingsFocusId: '',
   lastSync: '',
   liveInsights: null,
   paymentChartMode: 'method',

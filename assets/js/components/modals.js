@@ -34,6 +34,7 @@ import {
   state,
   updateTopbarChrome
 } from '../state.js';
+import { bindCollapsibles, collapsibleSection } from '../collapsible.js';
 
 function getRecentCounterparties(transactions = []) {
   const counts = new Map();
@@ -185,6 +186,7 @@ export function openModal(html) {
     panel.innerHTML = html;
   }
   backdrop.classList.add('open');
+  bindCollapsibles(document);
   trapModalFocus(backdrop, panel, closeModal);
 }
 
@@ -464,16 +466,16 @@ export async function openAutomationHealthModal() {
         <span>Gmail ${escapeHtml(formatRelativeTime(health.lastGmailSync))}同步 · 上一筆交易 ${escapeHtml(formatRelativeTime(health.lastTransactionAt))}${needsAction ? ` · ${needsAction} 筆待核對` : ''}${pendingOctopus ? ` · ${pendingOctopus} 筆八達通待補金額` : ''}</span>
       </div>
       <div class="health-source-list">
-        ${(health.sources || []).map((source) => `
-          <section class="health-source-card">
-            <div class="health-source-head">
-              <div>
-                <strong>${escapeHtml(source.label || source.source)}</strong>
-                <div class="health-source-expected">預期：${escapeHtml(source.expected || '')}</div>
-              </div>
-              <span class="health-status-pill health-${escapeHtml(source.status)}">${escapeHtml(healthStatusLabel(source.status))}</span>
-            </div>
-            <p class="health-source-message">${escapeHtml(source.message || '')}</p>
+        ${(health.sources || []).map((source) => collapsibleSection({
+          id: `modal.health-source.${source.source || source.label || 'unknown'}`,
+          title: escapeHtml(source.label || source.source),
+          subtitle: `預期：${escapeHtml(source.expected || '')}`,
+          defaultOpen: source.status === 'warning' || source.status === 'error',
+          className: 'health-source-card modal-collapsible',
+          headingLevel: 4,
+          badge: `<span class="health-status-pill health-${escapeHtml(source.status)}">${escapeHtml(healthStatusLabel(source.status))}</span>`,
+          summary: `${escapeHtml(source.message || '')} · 最後成功 ${escapeHtml(formatRelativeTime(source.lastSuccessAt))}`,
+          content: `
             <div class="health-source-grid">
               <span>最後成功<br><strong>${escapeHtml(formatRelativeTime(source.lastSuccessAt))}</strong></span>
               <span>最後交易<br><strong>${escapeHtml(formatRelativeTime(source.lastTransactionAt))}</strong></span>
@@ -481,9 +483,8 @@ export async function openAutomationHealthModal() {
               <span>略過／失敗<br><strong class="num">${source.skipped24h || 0} / ${source.failed24h || 0}</strong></span>
             </div>
             ${source.lastFailure ? `<div class="health-failure">最近失敗（${escapeHtml(formatRelativeTime(source.lastFailureAt))}）：${escapeHtml(source.lastFailure)}</div>` : ''}
-            <div class="health-action-text">建議：${escapeHtml(source.action || '')}</div>
-          </section>
-        `).join('')}
+            <div class="health-action-text">建議：${escapeHtml(source.action || '')}</div>`
+        })).join('')}
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;">
         <button id="btn-health-refresh" class="btn" style="flex:1;" type="button">重新檢查</button>
@@ -532,6 +533,19 @@ export async function openTrashModal() {
     }
     const trash = res.transactions || [];
     state.trashCount = Number(res.trashCount ?? trash.length) || 0;
+    const renderTrashRow = (tx) => `
+      <div class="trash-row">
+        <label class="trash-row-main">
+          <input type="checkbox" data-trash-select="${escapeHtml(tx.id)}" />
+          <span><strong>${escapeHtml(tx.merchant || '未知商戶')}</strong><small>${escapeHtml(tx.date || '')} · ${escapeHtml(tx.category || '其他')} · 刪除於 ${escapeHtml(formatRelativeTime(tx.deleted_at))}${tx.purge_eligible ? ' · 可永久清除' : ''}${tx.merged_into_id ? ' · 已合併至另一筆' : ''}</small></span>
+        </label>
+        <div class="trash-row-actions">
+          <strong class="num">${formatHKD(tx.amount_hkd || 0)}</strong>
+          ${tx.merged_into_id ? `<button class="btn btn-sm" data-trash-unmerge="${escapeHtml(tx.id)}" type="button">取消合併</button>` : ''}
+          <button class="btn btn-sm" data-trash-restore="${escapeHtml(tx.id)}" type="button">還原</button>
+          <button class="btn btn-sm btn-danger" data-trash-purge="${escapeHtml(tx.id)}" type="button">永久清除</button>
+        </div>
+      </div>`;
     openModal(`
       <div class="modal-header">
         <h3 class="modal-title">回收桶（${trash.length} 筆）</h3>
@@ -547,23 +561,17 @@ export async function openTrashModal() {
           </div>
         </div>
         <div class="trash-list">
-          ${trash.map((tx) => `
-            <div class="trash-row">
-              <label class="trash-row-main">
-                <input type="checkbox" data-trash-select="${escapeHtml(tx.id)}" />
-                <span>
-                  <strong>${escapeHtml(tx.merchant || '未知商戶')}</strong>
-                  <small>${escapeHtml(tx.date || '')} · ${escapeHtml(tx.category || '其他')} · 刪除於 ${escapeHtml(formatRelativeTime(tx.deleted_at))}${tx.purge_eligible ? ' · 可永久清除' : ''}${tx.merged_into_id ? ' · 已合併至另一筆' : ''}</small>
-                </span>
-              </label>
-              <div class="trash-row-actions">
-                <strong class="num">${formatHKD(tx.amount_hkd || 0)}</strong>
-                ${tx.merged_into_id ? `<button class="btn btn-sm" data-trash-unmerge="${escapeHtml(tx.id)}" type="button">取消合併</button>` : ''}
-                <button class="btn btn-sm" data-trash-restore="${escapeHtml(tx.id)}" type="button">還原</button>
-                <button class="btn btn-sm btn-danger" data-trash-purge="${escapeHtml(tx.id)}" type="button">永久清除</button>
-              </div>
-            </div>
-          `).join('')}
+          ${trash.slice(0, 5).map(renderTrashRow).join('')}
+          ${trash.length > 5 ? collapsibleSection({
+            id: 'modal.trash-more',
+            title: `其餘回收桶帳目（${trash.length - 5} 筆）`,
+            subtitle: '先顯示最近 5 筆，避免清單過長',
+            defaultOpen: false,
+            className: 'modal-collapsible trash-more',
+            headingLevel: 4,
+            summary: `另有 ${trash.length - 5} 筆可還原或永久清除`,
+            content: `<div class="trash-list">${trash.slice(5).map(renderTrashRow).join('')}</div>`
+          }) : ''}
         </div>
       ` : '<div class="empty-state" style="padding:24px 0;">回收桶暫時無帳目。</div>'}
     `);
@@ -711,7 +719,7 @@ export async function openAuditLogModal() {
         <button id="modal-close" class="icon-btn" type="button" aria-label="關閉">✕</button>
       </div>
       <p class="trust-modal-note">只顯示被修改欄位、操作者同時間，不包含完整電郵、SMS、Token 或銀行帳戶秘密。</p>
-      ${entries.length ? `<div class="audit-list">${entries.map((entry) => {
+      ${entries.length ? `<div class="audit-list">${entries.map((entry, entryIndex) => {
         const fields = Array.from(new Set([
           ...Object.keys(entry.before || {}),
           ...Object.keys(entry.after || {})
@@ -719,23 +727,21 @@ export async function openAuditLogModal() {
         const canRevert = entry.action_group_id && !entry.reverted_at &&
           entry.action !== 'purge_transaction' &&
           (!entry.undo_expires_at || new Date(entry.undo_expires_at).getTime() >= Date.now());
-        return `
-          <section class="audit-entry">
-            <div class="audit-entry-head">
-              <div>
-                <strong>${escapeHtml(auditActionLabel(entry.action))}</strong>
-                <small>${escapeHtml(formatRelativeTime(entry.occurred_at))} · ${escapeHtml(entry.actor || 'user')} · ${escapeHtml(entry.entity_id || '')}</small>
-              </div>
-              ${entry.reverted_at ? '<span class="tag">已復原</span>' : canRevert ? `<button class="btn btn-sm" data-audit-revert="${escapeHtml(entry.action_group_id)}" type="button">Undo</button>` : ''}
-            </div>
-            ${fields.length ? `<div class="audit-diff-list">${fields.map((field) => `
-              <div class="audit-diff-row">
-                <span>${escapeHtml(auditFieldLabel(field))}</span>
-                <span>${escapeHtml(auditValueText(entry.before ? entry.before[field] : ''))} → <strong>${escapeHtml(auditValueText(entry.after ? entry.after[field] : ''))}</strong></span>
-              </div>
-            `).join('')}</div>` : '<div class="audit-diff-row"><span>無欄位變更摘要</span></div>'}
-          </section>
-        `;
+        return collapsibleSection({
+          id: `modal.audit-entry.${entry.id || entry.action_group_id || entryIndex}`,
+          title: escapeHtml(auditActionLabel(entry.action)),
+          subtitle: `${escapeHtml(formatRelativeTime(entry.occurred_at))} · ${escapeHtml(entry.actor || 'user')} · ${escapeHtml(entry.entity_id || '')}`,
+          defaultOpen: false,
+          className: 'audit-entry modal-collapsible',
+          headingLevel: 4,
+          headerActions: entry.reverted_at ? '<span class="tag">已復原</span>' : canRevert ? `<button class="btn btn-sm" data-audit-revert="${escapeHtml(entry.action_group_id)}" type="button">Undo</button>` : '',
+          summary: fields.length ? `${fields.length} 個欄位變更：${escapeHtml(fields.slice(0, 3).map(auditFieldLabel).join('、'))}${fields.length > 3 ? '…' : ''}` : '無欄位變更摘要',
+          content: fields.length ? `<div class="audit-diff-list">${fields.map((field) => `
+            <div class="audit-diff-row">
+              <span>${escapeHtml(auditFieldLabel(field))}</span>
+              <span>${escapeHtml(auditValueText(entry.before ? entry.before[field] : ''))} → <strong>${escapeHtml(auditValueText(entry.after ? entry.after[field] : ''))}</strong></span>
+            </div>`).join('')}</div>` : '<div class="audit-diff-row"><span>無欄位變更摘要</span></div>'
+        });
       }).join('')}</div>` : '<div class="empty-state" style="padding:24px 0;">暫時無操作紀錄。</div>'}
     `);
     document.getElementById('modal-close').addEventListener('click', closeModal);
@@ -791,6 +797,12 @@ export function openEditModal(tx) {
   const isIncomeSettleCandidate =
     hasPendingAa &&
     (tx.type === 'income' || tx.source === 'payme' || tx.source === 'fps');
+  const hasAdvancedEditData = Boolean(tx.split_with || initialExpected > 0 || recovered > 0 || tx.tags || tx.note || allocations.length > 1 || tx.refund_of_tx_id || tx.linked_tx_id);
+  const advancedEditSummary = [
+    initialExpected > recovered ? `AA 待收 ${formatHKD(Math.max(0, initialExpected - recovered), { decimals: 0 })}` : recovered > 0 ? `已收 AA ${formatHKD(recovered, { decimals: 0 })}` : '未設定 AA',
+    allocations.length > 1 ? `多分類 ${allocations.length} 項` : '單一分類',
+    tx.tags ? `標籤 ${tx.tags}` : '未有標籤'
+  ].join(' · ');
 
   openModal(`
     <div class="modal-header">
@@ -863,6 +875,15 @@ export function openEditModal(tx) {
       </label>
     </div>
 
+    ${collapsibleSection({
+      id: 'modal.edit-advanced',
+      title: '進階設定：AA、標籤、多分類同來源',
+      subtitle: '基本商戶、日期、金額同分類保持顯示；其餘設定可收起',
+      defaultOpen: hasAdvancedEditData,
+      className: 'modal-collapsible',
+      headingLevel: 4,
+      summary: escapeHtml(advancedEditSummary),
+      content: `
     <div class="aa-box" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap;">
         <span style="font-size:12.5px;font-weight:700;color:#C7D2FE;">AA 夾錢 / 待收拆帳</span>
@@ -956,6 +977,8 @@ export function openEditModal(tx) {
         : ''
     }
 
+      `
+    })}
     <div style="display:flex;justify-content:space-between;gap:10px;">
       <button id="btn-delete-tx" class="btn btn-danger" type="button">刪除</button>
       <button id="btn-save-tx" class="btn btn-primary" style="flex:1;" type="button">儲存並確認</button>
