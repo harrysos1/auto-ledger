@@ -690,6 +690,81 @@ function normalizeTaxReserveConfig(raw) {
   };
 }
 
+/**
+ * Pure recursive-descent arithmetic parser for inline calculator inputs.
+ * Supports +, -, *, / (and ×, ÷, −), parentheses (), decimals, unary +/-.
+ * Returns rounded 2-decimal number or null on invalid/unsafe input.
+ */
+function evaluateSimpleMath(raw) {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw)
+    .replace(/×/g, '*')
+    .replace(/÷/g, '/')
+    .replace(/−/g, '-')
+    .replace(/,/g, '')
+    .replace(/\s+/g, '');
+  if (!s || !/^[0-9+\-*/().]+$/.test(s)) return null;
+
+  let pos = 0;
+  function parseExpr() {
+    let left = parseTerm();
+    if (left === null) return null;
+    while (pos < s.length && (s[pos] === '+' || s[pos] === '-')) {
+      const op = s[pos++];
+      const right = parseTerm();
+      if (right === null) return null;
+      left = op === '+' ? left + right : left - right;
+    }
+    return left;
+  }
+
+  function parseTerm() {
+    let left = parseFactor();
+    if (left === null) return null;
+    while (pos < s.length && (s[pos] === '*' || s[pos] === '/')) {
+      const op = s[pos++];
+      const right = parseFactor();
+      if (right === null) return null;
+      if (op === '/') {
+        if (right === 0) return null;
+        left = left / right;
+      } else {
+        left = left * right;
+      }
+    }
+    return left;
+  }
+
+  function parseFactor() {
+    if (pos < s.length && (s[pos] === '+' || s[pos] === '-')) {
+      const sign = s[pos++] === '-' ? -1 : 1;
+      const val = parseFactor();
+      return val === null ? null : sign * val;
+    }
+    if (pos < s.length && s[pos] === '(') {
+      pos++;
+      const val = parseExpr();
+      if (val === null || pos >= s.length || s[pos] !== ')') return null;
+      pos++;
+      return val;
+    }
+    const start = pos;
+    let dots = 0;
+    while (pos < s.length && ((s[pos] >= '0' && s[pos] <= '9') || s[pos] === '.')) {
+      if (s[pos] === '.') dots++;
+      if (dots > 1) return null;
+      pos++;
+    }
+    if (pos === start || s.slice(start, pos) === '.') return null;
+    const num = Number(s.slice(start, pos));
+    return isFinite(num) ? num : null;
+  }
+
+  const result = parseExpr();
+  if (result === null || pos !== s.length || !isFinite(result)) return null;
+  return Math.round(result * 100) / 100;
+}
+
   return {
     FALLBACK_FX_RATES: FALLBACK_FX_RATES,
     SUPPORTED_CURRENCY_CODES: SUPPORTED_CURRENCY_CODES,
@@ -716,7 +791,8 @@ function normalizeTaxReserveConfig(raw) {
     matchAccountForTx: matchAccountForTx,
     computePendingSplitHkd: computePendingSplitHkd,
     normalizeOcrDraft: normalizeOcrDraft,
-    normalizeTaxReserveConfig: normalizeTaxReserveConfig
+    normalizeTaxReserveConfig: normalizeTaxReserveConfig,
+    evaluateSimpleMath: evaluateSimpleMath
   };
 })();
 /* ==== END SHARED CORE ==== */

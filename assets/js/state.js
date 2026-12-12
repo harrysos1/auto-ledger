@@ -157,3 +157,41 @@ export function loadInitialData() {
 export function ensureHistoryLoaded(targetDate) {
   return appHandlers.ensureHistoryLoaded(targetDate);
 }
+
+const THEME_STORAGE_KEY = 'auto_ledger_theme';
+
+export function getThemePreference() {
+  try {
+    const val = localStorage.getItem(THEME_STORAGE_KEY);
+    return val === 'light' || val === 'system' ? val : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
+export function resolveTheme(pref = getThemePreference()) {
+  if (pref === 'system') {
+    return typeof window !== 'undefined' &&
+      window.matchMedia &&
+      window.matchMedia('(prefers-color-scheme: light)').matches
+      ? 'light'
+      : 'dark';
+  }
+  return pref === 'light' ? 'light' : 'dark';
+}
+
+export function applyThemePreference(pref) {
+  const normalized = pref === 'light' || pref === 'system' ? pref : 'dark';
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, normalized);
+  } catch {
+    // ignore storage errors
+  }
+  const resolved = resolveTheme(normalized);
+  if (typeof document !== 'undefined') {
+    document.documentElement.dataset.theme = resolved;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', resolved === 'light' ? '#F8FAFC' : '#06080E');
+  }
+  return resolved;
+}

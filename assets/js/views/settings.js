@@ -9,7 +9,17 @@ import {
   saveStoredConfig
 } from '../api.js';
 import { exportCsv, exportExcel, exportJson } from '../exporter.js';
-import { ensureHistoryLoaded, escapeHtml, loadInitialData, showToast, state, updateTopbarChrome } from '../state.js';
+import {
+  applyThemePreference,
+  ensureHistoryLoaded,
+  escapeHtml,
+  getThemePreference,
+  loadInitialData,
+  renderCurrentView,
+  showToast,
+  state,
+  updateTopbarChrome
+} from '../state.js';
 import { openConfirmModal, openRuleModal } from '../components/modals.js';
 import { openAccountModal, openCategoryModal } from '../components/m3-modals.js';
 
@@ -29,6 +39,7 @@ export function renderSettings(root) {
   const cfg = getStoredConfig();
   const exportRows = getExportFilteredRows();
   const notif = state.notifications || getDefaultNotificationSettings();
+  const themePref = getThemePreference();
   let tgScope = notif.scope === 'review_only' ? 'review_only' : 'all';
   const activeCats = getActiveCategories();
   const allCats = getAllCategories();
@@ -101,6 +112,21 @@ export function renderSettings(root) {
           <button id="btn-switch-demo" class="btn btn-sm" type="button">切換 Demo 模式</button>
           <button id="btn-reset-demo" class="btn btn-sm" type="button">重設 Demo 資料</button>
           ${cfg.pinHash ? '<button id="btn-clear-pin" class="btn btn-sm btn-danger" type="button">清除 PIN 鎖</button>' : ''}
+        </div>
+      </div>
+    </div>
+
+    <!-- Theme Switcher -->
+    <div class="card" style="margin-top:18px;">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">外觀主題</h3>
+          <span class="card-subtitle">即時切換深色、淺色或跟隨系統外觀</span>
+        </div>
+        <div class="period-pills" id="theme-switcher" role="group" aria-label="外觀主題">
+          <button type="button" class="period-pill ${themePref === 'dark' ? 'active' : ''}" data-theme-pref="dark">深色</button>
+          <button type="button" class="period-pill ${themePref === 'light' ? 'active' : ''}" data-theme-pref="light">淺色</button>
+          <button type="button" class="period-pill ${themePref === 'system' ? 'active' : ''}" data-theme-pref="system">跟隨系統</button>
         </div>
       </div>
     </div>
@@ -453,6 +479,15 @@ export function renderSettings(root) {
   });
 
   // Connection & PIN
+  root.querySelectorAll('[data-theme-pref]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pref = btn.dataset.themePref;
+      applyThemePreference(pref);
+      renderCurrentView();
+      showToast(pref === 'light' ? '已切換至淺色主題' : pref === 'system' ? '已設定為跟隨系統主題' : '已切換至深色主題');
+    });
+  });
+
   document.getElementById('btn-save-live').addEventListener('click', async () => {
     const gasUrl = document.getElementById('cfg-gas-url').value.trim();
     const apiToken = document.getElementById('cfg-api-token').value.trim();

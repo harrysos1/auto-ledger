@@ -3,6 +3,7 @@ import { computeMonthlyStats, computeSplitSummary, generateLocalInsights } from 
 import { LedgerApi } from '../api.js';
 import { renderCategoryDonut, renderDailyTrendChart } from '../charts.js';
 import { escapeHtml, renderCurrentView, setView, shiftMonth, showToast, state } from '../state.js';
+import { openTriageModal } from '../components/modals.js';
 
 function renderSavingsRing(savingsRate) {
   const clamped = Math.max(0, Math.min(100, savingsRate));
@@ -58,7 +59,10 @@ export function renderOverview(root) {
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
           <span>有 <strong>${stats.needsReviewCount} 筆</strong> AI 自動分類信心度較低的帳目待你確認，確認後系統會自動記住商戶規則。</span>
         </div>
-        <button id="btn-goto-review" class="btn btn-sm" type="button" style="border-color:rgba(245,158,11,0.45);color:#FCD34D;">立即核對</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btn-triage-inbox" class="btn btn-sm btn-primary" type="button">⚡ 快速核對</button>
+          <button id="btn-goto-review" class="btn btn-sm" type="button" style="border-color:rgba(245,158,11,0.45);color:#FCD34D;">前往列表</button>
+        </div>
       </div>
     `
       : '';
@@ -250,6 +254,10 @@ export function renderOverview(root) {
       setView('analytics');
     });
   }
+
+  document.getElementById('btn-triage-inbox')?.addEventListener('click', () => {
+    openTriageModal();
+  });
 
   document.querySelectorAll('[data-cat-jump]').forEach((el) => {
     el.addEventListener('click', () => {

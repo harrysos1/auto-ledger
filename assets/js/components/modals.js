@@ -19,6 +19,7 @@ import {
   normalizeTagsString,
   parseTagsList
 } from '../parser-core.js';
+import { evaluateSimpleMath } from '../shared-core.js';
 import { LedgerApi } from '../api.js';
 import {
   escapeHtml,
@@ -148,6 +149,93 @@ export function closeConfirmModal() {
   document.getElementById('confirm-backdrop').classList.remove('open');
 }
 
+function readMathValue(id, fallback = 0) {
+  const el = typeof id === 'string' ? document.getElementById(id) : id;
+  if (!el) return fallback;
+  const parsed = evaluateSimpleMath(el.value);
+  if (parsed !== null) return parsed;
+  const num = Number(el.value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function attachMathInput(inputEl, { prefix = 'HK$', allowToolbar = true } = {}) {
+  if (!inputEl || inputEl.dataset.mathBound === '1') return;
+  inputEl.dataset.mathBound = '1';
+
+  const wrap = document.createElement('div');
+  wrap.className = 'calc-input-wrap';
+  inputEl.parentNode.insertBefore(wrap, inputEl);
+  wrap.appendChild(inputEl);
+
+  const meta = document.createElement('div');
+  meta.className = 'calc-meta-row';
+  const preview = document.createElement('span');
+  preview.className = 'calc-preview';
+  meta.appendChild(preview);
+
+  if (allowToolbar) {
+    const bar = document.createElement('div');
+    bar.className = 'calc-toolbar';
+    const ops = [
+      { label: '+', insert: '+' },
+      { label: '−', insert: '-' },
+      { label: '×', insert: '*' },
+      { label: '÷', insert: '/' },
+      { label: '÷2', action: 'half' },
+      { label: '=', action: 'eval' }
+    ];
+    for (const op of ops) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.tabIndex = -1;
+      btn.className = 'calc-op-btn';
+      btn.textContent = op.label;
+      btn.addEventListener('click', () => {
+        if (op.insert) {
+          inputEl.value = `${inputEl.value}${op.insert}`;
+          inputEl.focus();
+          updatePreview();
+          return;
+        }
+        const val = evaluateSimpleMath(inputEl.value);
+        if (val === null) return;
+        const next = op.action === 'half' ? Math.round((val / 2) * 100) / 100 : val;
+        inputEl.value = String(next);
+        inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+        updatePreview();
+      });
+      bar.appendChild(btn);
+    }
+    meta.appendChild(bar);
+  }
+  wrap.appendChild(meta);
+
+  function updatePreview() {
+    const raw = String(inputEl.value || '').trim();
+    const hasOp = /[+\-*/()×÷−]/.test(raw.replace(/^-/, ''));
+    if (!hasOp) {
+      preview.textContent = '';
+      return;
+    }
+    const val = evaluateSimpleMath(raw);
+    preview.textContent = val !== null ? `= ${prefix ? `${prefix} ` : ''}${val.toFixed(2)}` : '算式無效';
+    preview.classList.toggle('is-error', val === null);
+  }
+
+  inputEl.addEventListener('input', updatePreview);
+  inputEl.addEventListener('blur', () => {
+    const raw = String(inputEl.value || '').trim();
+    if (!/[+\-*/()×÷−]/.test(raw.replace(/^-/, ''))) return;
+    const val = evaluateSimpleMath(raw);
+    if (val !== null) {
+      inputEl.value = String(val);
+      inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+      updatePreview();
+    }
+  });
+  updatePreview();
+}
+
 export function openConfirmModal({
   title,
   message,
@@ -275,11 +363,11 @@ export function openEditModal(tx) {
       </div>
       <div class="form-field" id="edit-orig-wrap">
         <label class="field-label" id="edit-orig-label" for="edit-amount-orig">金額 (${escapeHtml(selectedCurrency)})</label>
-        <input id="edit-amount-orig" class="input num" type="number" step="0.01" value="${pendingOctopus ? '' : initialOrig}" ${pendingOctopus ? 'placeholder="例如：17.00"' : ''} />
+        <input id="edit-amount-orig" class="input num" type="text" inputmode="decimal" value="${pendingOctopus ? '' : initialOrig}" ${pendingOctopus ? 'placeholder="例如：17.00 或 48+17"' : ''} />
       </div>
       <div class="form-field" id="edit-hkd-wrap" style="${selectedCurrency === 'HKD' ? 'display:none;' : ''}">
         <label class="field-label" for="edit-amount-hkd">折合港幣 (HKD，可手動微調)</label>
-        <input id="edit-amount-hkd" class="input num" type="number" step="0.01" value="${initialHkd}" />
+        <input id="edit-amount-hkd" class="input num" type="text" inputmode="decimal" value="${initialHkd}" />
       </div>
     </div>
 
@@ -323,11 +411,11 @@ export function openEditModal(tx) {
         </div>
         <div class="form-field">
           <label class="field-label" for="edit-split-expected">應收對方金額 (HKD)</label>
-          <input id="edit-split-expected" class="input num" type="number" min="0" step="0.01" value="${initialExpected}" />
+          <input id="edit-split-expected" class="input num" type="text" inputmode="decimal" value="${initialExpected}" />
         </div>
         <div class="form-field full">
           <label class="field-label" for="edit-recovered">已收返朋友款項 (HKD · 現金收付制)</label>
-          <input id="edit-recovered" class="input num" type="number" min="0" step="0.01" value="${recovered}" />
+          <input id="edit-recovered" class="input num" type="text" inputmode="decimal" value="${recovered}" />
         </div>
       </div>
       ${
@@ -391,6 +479,10 @@ export function openEditModal(tx) {
 
   const origInput = document.getElementById('edit-amount-orig');
   const hkdInput = document.getElementById('edit-amount-hkd');
+  attachMathInput(origInput, { prefix: selectedCurrency === 'HKD' ? 'HK$' : selectedCurrency });
+  attachMathInput(hkdInput, { prefix: 'HK$', allowToolbar: false });
+  attachMathInput(document.getElementById('edit-split-expected'), { prefix: 'HK$', allowToolbar: false });
+  attachMathInput(document.getElementById('edit-recovered'), { prefix: 'HK$', allowToolbar: false });
   const hkdWrap = document.getElementById('edit-hkd-wrap');
   const origLabel = document.getElementById('edit-orig-label');
   const fxHintEl = document.getElementById('edit-fx-hint');
@@ -534,9 +626,9 @@ export function openEditModal(tx) {
         currency: selectedCurrency,
         amount_orig: nextOrig,
         amount_hkd: nextHkd,
-        recovered_hkd: Number(document.getElementById('edit-recovered').value) || 0,
+        recovered_hkd: Math.max(0, readMathValue('edit-recovered', 0)),
         split_with: document.getElementById('edit-split-with').value.trim(),
-        split_expected_hkd: Math.max(0, Number(document.getElementById('edit-split-expected').value) || 0),
+        split_expected_hkd: Math.max(0, readMathValue('edit-split-expected', 0)),
         tags: normalizeTagsString(document.getElementById('edit-tags').value),
         category: selectedType === 'transfer' ? '內部轉帳' : selectedType === 'income' ? '收入' : selectedType === 'investment' ? '投資儲蓄' : selectedCat,
         note: cleanedNote
@@ -622,7 +714,7 @@ export function openQuickAddModal() {
       </div>
       <div class="form-field">
         <label class="field-label" id="add-amount-label" for="add-amount">金額 (HKD)</label>
-        <input id="add-amount" class="input num" type="number" step="0.01" placeholder="0.00" autofocus style="font-size:20px;font-weight:700;" />
+        <input id="add-amount" class="input num" type="text" inputmode="decimal" placeholder="0.00 或 253/2" autofocus style="font-size:20px;font-weight:700;" />
       </div>
       <div class="form-field">
         <label class="field-label" for="add-merchant">商戶 / 項目</label>
@@ -644,11 +736,11 @@ export function openQuickAddModal() {
       </div>
       <div class="form-field">
         <label class="field-label" for="add-split-expected">待對方找數 (HKD，選填)</label>
-        <input id="add-split-expected" class="input num" type="number" min="0" step="0.01" value="0" />
+        <input id="add-split-expected" class="input num" type="text" inputmode="decimal" value="0" />
       </div>
       <div class="form-field full">
         <label class="field-label" for="add-recovered">已收 AA 款項 (HKD，選填)</label>
-        <input id="add-recovered" class="input num" type="number" min="0" step="0.01" value="0" />
+        <input id="add-recovered" class="input num" type="text" inputmode="decimal" value="0" />
       </div>
       ${
         counterparties.length
@@ -728,6 +820,9 @@ export function openQuickAddModal() {
     document.querySelectorAll('[data-add-cat]').forEach((b) => b.classList.toggle('active', b.dataset.addCat === catId));
   };
 
+  attachMathInput(document.getElementById('add-amount'), { prefix: 'HK$' });
+  attachMathInput(document.getElementById('add-split-expected'), { prefix: 'HK$', allowToolbar: false });
+  attachMathInput(document.getElementById('add-recovered'), { prefix: 'HK$', allowToolbar: false });
   document.getElementById('add-amount').addEventListener('input', updateFxHint);
 
   document.querySelectorAll('[data-add-type]').forEach((btn) => {
@@ -841,7 +936,7 @@ export function openQuickAddModal() {
   });
 
   document.getElementById('btn-submit-add').addEventListener('click', async () => {
-    const amountOrig = Number(document.getElementById('add-amount').value);
+    const amountOrig = readMathValue('add-amount', NaN);
     if (!amountOrig || amountOrig <= 0) {
       showToast('請輸入大於 0 的金額', 'error');
       return;
@@ -864,9 +959,9 @@ export function openQuickAddModal() {
         merchant: document.getElementById('add-merchant').value.trim() || fallbackMerchant,
         category: txType === 'income' ? '收入' : txType === 'transfer' ? '內部轉帳' : txType === 'investment' ? '投資儲蓄' : selectedCat,
         payment_method: document.getElementById('add-method').value,
-        recovered_hkd: Number(document.getElementById('add-recovered').value) || 0,
+        recovered_hkd: Math.max(0, readMathValue('add-recovered', 0)),
         split_with: document.getElementById('add-split-with').value.trim(),
-        split_expected_hkd: Math.max(0, Number(document.getElementById('add-split-expected').value) || 0),
+        split_expected_hkd: Math.max(0, readMathValue('add-split-expected', 0)),
         tags: normalizeTagsString(document.getElementById('add-tags').value),
         date: dateVal,
         timestamp: `${dateVal}T${nowTime}+08:00`,
@@ -1132,4 +1227,155 @@ export function openRuleModal(existingRule = null) {
       showToast(err.message || '儲存規則失敗', 'error');
     }
   });
+}
+
+export function openTriageModal(startTxId = null) {
+  const queue = state.transactions
+    .filter((t) => t.status === 'needs_review')
+    .sort((a, b) => (b.timestamp || b.date || '').localeCompare(a.timestamp || a.date || ''));
+
+  if (!queue.length) {
+    showToast('目前沒有待核對帳目');
+    return;
+  }
+
+  let idx = startTxId ? Math.max(0, queue.findIndex((t) => t.id === startTxId)) : 0;
+  const activeCats = getActiveCategories();
+
+  function renderCard() {
+    if (idx >= queue.length) {
+      closeModal();
+      updateTopbarChrome();
+      renderCurrentView();
+      showToast('已完成快速核對！');
+      return;
+    }
+
+    const tx = queue[idx];
+    const pendingOctopus = isPendingOctopusAmount(tx);
+    const srcMeta = getSourceMeta(tx.source);
+    const currentAmt = Number(tx.amount_hkd) || 0;
+
+    openModal({
+      title: `快速核對收件匣 (${idx + 1} / ${queue.length})`,
+      bodyHtml: `
+        <div class="triage-card">
+          <div class="triage-meta">
+            <span class="tag">${escapeHtml(srcMeta.label)}</span>
+            <span class="tag">${escapeHtml(tx.payment_method || '未指定')}</span>
+            <span class="triage-date">${escapeHtml(tx.date || '')} ${escapeHtml(formatHktTime(tx.timestamp || ''))}</span>
+          </div>
+          <div class="triage-merchant">${escapeHtml(tx.merchant || '未命名商戶')}</div>
+          ${tx.note ? `<div class="triage-note">${escapeHtml(tx.note)}</div>` : ''}
+
+          <div class="form-field" style="margin-top:12px;">
+            <label class="field-label" for="triage-amount">金額 (HKD)${pendingOctopus ? ' · 請補填八達通實數' : ''}</label>
+            <input id="triage-amount" class="input num" type="text" inputmode="decimal" value="${pendingOctopus ? '' : currentAmt}" placeholder="${pendingOctopus ? '輸入實數，例如 17.00' : '0.00'}" style="font-size:20px;font-weight:700;" />
+          </div>
+
+          <div style="margin-top:12px;">
+            <div class="field-label" style="margin-bottom:6px;">一鍵選分類並確認</div>
+            <div class="chip-grid" id="triage-cat-chips">
+              ${activeCats
+                .map(
+                  (c) => `
+                <button type="button" class="chip ${c.id === tx.category ? 'active' : ''}" data-triage-cat="${escapeHtml(c.id)}">
+                  <span class="chip-dot" style="background:${c.color}"></span>
+                  ${escapeHtml(c.label)}
+                </button>`
+                )
+                .join('')}
+            </div>
+          </div>
+
+          <label class="check-row" style="margin-top:12px;">
+            <input id="triage-learn-rule" type="checkbox" ${!isGenericPlaceholderMerchant(tx.merchant) ? 'checked' : ''} />
+            <span>記住商戶分類規則（下次自動套用）</span>
+          </label>
+        </div>
+      `,
+      footerHtml: `
+        <div class="triage-actions">
+          <button id="triage-delete" class="btn btn-sm btn-danger" type="button">刪除</button>
+          <button id="triage-skip" class="btn btn-sm" type="button">略過</button>
+          <button id="triage-aa" class="btn btn-sm" type="button">÷2 AA 拆帳</button>
+          <button id="triage-confirm" class="btn btn-sm btn-primary" type="button">✓ 確認</button>
+        </div>
+      `
+    });
+
+    const amtInput = document.getElementById('triage-amount');
+    attachMathInput(amtInput, { prefix: 'HK$' });
+    if (pendingOctopus) {
+      setTimeout(() => amtInput?.focus(), 40);
+    }
+
+    async function commitAndNext(patch) {
+      const nextAmt = readMathValue('triage-amount', currentAmt);
+      if (!Number.isFinite(nextAmt) || nextAmt <= 0) {
+        showToast('請輸入有效金額', 'error');
+        amtInput?.focus();
+        return;
+      }
+      const learnRule = Boolean(document.getElementById('triage-learn-rule')?.checked);
+      const finalPatch = {
+        amount_hkd: nextAmt,
+        amount_orig: tx.currency === 'HKD' || !tx.currency ? nextAmt : tx.amount_orig,
+        status: 'verified',
+        ...patch
+      };
+      try {
+        const updated = await LedgerApi.updateTransaction(tx.id, finalPatch, { learnRule });
+        const i = state.transactions.findIndex((x) => x.id === tx.id);
+        if (i !== -1) state.transactions[i] = updated || { ...tx, ...finalPatch };
+        idx += 1;
+        renderCard();
+      } catch (err) {
+        showToast(err.message || '更新失敗', 'error');
+      }
+    }
+
+    document.querySelectorAll('[data-triage-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        commitAndNext({ category: btn.dataset.triageCat });
+      });
+    });
+
+    document.getElementById('triage-confirm').addEventListener('click', () => {
+      commitAndNext({ category: tx.category || '其他' });
+    });
+
+    document.getElementById('triage-aa').addEventListener('click', () => {
+      const nextAmt = readMathValue('triage-amount', currentAmt);
+      if (!Number.isFinite(nextAmt) || nextAmt <= 0) {
+        showToast('請先輸入有效金額', 'error');
+        amtInput?.focus();
+        return;
+      }
+      const half = Math.round((nextAmt / 2) * 100) / 100;
+      commitAndNext({
+        category: tx.category || '其他',
+        split_expected_hkd: half,
+        recovered_hkd: 0
+      });
+    });
+
+    document.getElementById('triage-skip').addEventListener('click', () => {
+      idx += 1;
+      renderCard();
+    });
+
+    document.getElementById('triage-delete').addEventListener('click', async () => {
+      try {
+        await LedgerApi.deleteTransaction(tx.id);
+        state.transactions = state.transactions.filter((x) => x.id !== tx.id);
+        idx += 1;
+        renderCard();
+      } catch (err) {
+        showToast(err.message || '刪除失敗', 'error');
+      }
+    });
+  }
+
+  renderCard();
 }

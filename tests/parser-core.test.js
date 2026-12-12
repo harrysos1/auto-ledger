@@ -1173,6 +1173,24 @@ test('computePeriodAnalytics & computeMonthlyStats support after-tax denominator
   assertEqual(zeroInc.savingsRate, 0);
 });
 
+// 57. P4.3: evaluateSimpleMath safe arithmetic parser
+test('evaluateSimpleMath evaluates valid expressions, precedence, and rejects invalid/injection inputs', () => {
+  assertEqual(evaluateSimpleMath('253/2'), 126.5);
+  assertEqual(evaluateSimpleMath('48+17'), 65);
+  assertEqual(evaluateSimpleMath('10 + 2 * 5'), 20);
+  assertEqual(evaluateSimpleMath('(10 + 2) * 5'), 60);
+  assertEqual(evaluateSimpleMath('100÷3'), 33.33);
+  assertEqual(evaluateSimpleMath('25×4−10'), 90);
+  assertEqual(evaluateSimpleMath('-12.5 + 20'), 7.5);
+  assertEqual(evaluateSimpleMath('10/0'), null);
+  assertEqual(evaluateSimpleMath(''), null);
+  assertEqual(evaluateSimpleMath('alert(1)'), null);
+  assertEqual(evaluateSimpleMath('1+2;process.exit()'), null);
+  assertEqual(evaluateSimpleMath('1..2+3'), null);
+});
+
+import { evaluateSimpleMath } from '../assets/js/shared-core.js';
+
 export function runAllTests() {
   return results;
 }

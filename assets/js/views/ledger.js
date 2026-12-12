@@ -532,6 +532,93 @@ function bindTxRowClicks(root = document.getElementById('view-root')) {
   });
 
   root.querySelectorAll('[data-tx-id]').forEach((row) => {
+    let startX = 0;
+    let startY = 0;
+    let dx = 0;
+    let dy = 0;
+    let tracking = false;
+    let lockedHorizontal = false;
+
+    row.addEventListener(
+      'touchstart',
+      (e) => {
+        if (state.batchMode || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        if (t.clientX < 24 || t.clientX > window.innerWidth - 24) return;
+        startX = t.clientX;
+        startY = t.clientY;
+        dx = 0;
+        dy = 0;
+        tracking = true;
+        lockedHorizontal = false;
+      },
+      { passive: true }
+    );
+
+    row.addEventListener(
+      'touchmove',
+      (e) => {
+        if (!tracking || state.batchMode || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        dx = t.clientX - startX;
+        dy = t.clientY - startY;
+        if (!lockedHorizontal) {
+          if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+            lockedHorizontal = true;
+            row.classList.add('swiping');
+          } else if (Math.abs(dy) > 12) {
+            tracking = false;
+            return;
+          } else {
+            return;
+          }
+        }
+        const clamped = Math.max(-96, Math.min(96, dx));
+        row.style.transform = `translateX(${clamped}px)`;
+        row.classList.toggle('swipe-right-hint', clamped > 64);
+        row.classList.toggle('swipe-left-hint', clamped < -64);
+      },
+      { passive: true }
+    );
+
+    const resetSwipe = () => {
+      tracking = false;
+      lockedHorizontal = false;
+      row.classList.remove('swiping', 'swipe-right-hint', 'swipe-left-hint');
+      row.style.transform = '';
+    };
+
+    row.addEventListener('touchcancel', resetSwipe, { passive: true });
+    row.addEventListener('touchend', async () => {
+      if (!tracking || !lockedHorizontal) {
+        resetSwipe();
+        return;
+      }
+      const finalDx = dx;
+      resetSwipe();
+      const tx = state.transactions.find((item) => item.id === row.dataset.txId);
+      if (!tx) return;
+
+      if (finalDx > 64) {
+        if (tx.status === 'needs_review' && !isPendingOctopusAmount(tx)) {
+          try {
+            const updated = await LedgerApi.updateTransaction(tx.id, { status: 'verified' }, { learnRule: false });
+            const i = state.transactions.findIndex((x) => x.id === tx.id);
+            if (i !== -1) state.transactions[i] = updated || { ...tx, status: 'verified' };
+            updateTopbarChrome();
+            renderCurrentView();
+            showToast('已快速確認');
+          } catch (err) {
+            showToast(err.message || '確認失敗', 'error');
+          }
+        } else {
+          openEditModal(tx);
+        }
+      } else if (finalDx < -64) {
+        openEditModal(tx);
+      }
+    });
+
     row.addEventListener('click', () => {
       const id = row.dataset.txId;
       if (state.batchMode) {

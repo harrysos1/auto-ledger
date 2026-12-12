@@ -2,6 +2,16 @@ import { getCategoryMeta, getPaymentMethodColor, getSourceMeta, formatHKD } from
 
 const chartRegistry = new Map();
 
+function getChartThemeColors() {
+  const isLight = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
+  return {
+    gridColor: isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.05)',
+    tickColor: isLight ? '#475569' : '#94A3B8',
+    labelColor: isLight ? '#0F172A' : '#E2E8F0',
+    donutBorder: isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(255, 255, 255, 0.12)'
+  };
+}
+
 function destroyExisting(canvas) {
   if (!canvas) return;
   const prev = chartRegistry.get(canvas.id);
@@ -129,7 +139,7 @@ export function renderDailyTrendChart(canvas, dailySeries = []) {
         },
         y: {
           beginAtZero: true,
-          grid: { color: 'rgba(255, 255, 255, 0.05)', tickBorderDash: [4, 4] },
+          grid: { color: getChartThemeColors().gridColor, tickBorderDash: [4, 4] },
           border: { display: false },
           ticks: {
             color: '#64748B',
@@ -198,11 +208,11 @@ export function renderSixMonthChart(canvas, monthlySeries = []) {
       scales: {
         x: {
           grid: { display: false },
-          ticks: { color: '#94A3B8', font: { size: 11 } }
+          ticks: { color: getChartThemeColors().tickColor, font: { size: 11 } }
         },
         y: {
           beginAtZero: true,
-          grid: { color: 'rgba(255, 255, 255, 0.05)' },
+          grid: { color: getChartThemeColors().gridColor },
           border: { display: false },
           ticks: {
             color: '#64748B',
@@ -270,11 +280,11 @@ export function renderCategoryTrendChart(canvas, categoryTrend = { labels: [], s
       scales: {
         x: {
           grid: { display: false },
-          ticks: { color: '#94A3B8', font: { size: 11 } }
+          ticks: { color: getChartThemeColors().tickColor, font: { size: 11 } }
         },
         y: {
           beginAtZero: true,
-          grid: { color: 'rgba(255, 255, 255, 0.05)' },
+          grid: { color: getChartThemeColors().gridColor },
           border: { display: false },
           ticks: {
             color: '#64748B',
@@ -335,7 +345,7 @@ export function renderPaymentMethodChart(canvas, paymentBreakdown = [], mode = '
       scales: {
         x: {
           beginAtZero: true,
-          grid: { color: 'rgba(255, 255, 255, 0.05)' },
+          grid: { color: getChartThemeColors().gridColor },
           border: { display: false },
           ticks: {
             color: '#64748B',
@@ -345,7 +355,7 @@ export function renderPaymentMethodChart(canvas, paymentBreakdown = [], mode = '
         },
         y: {
           grid: { display: false },
-          ticks: { color: '#E2E8F0', font: { size: 12 } }
+          ticks: { color: getChartThemeColors().labelColor, font: { size: 12 } }
         }
       },
       plugins: {
