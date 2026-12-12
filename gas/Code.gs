@@ -676,6 +676,20 @@ function normalizeOcrDraft(raw, activeCategories) {
   };
 }
 
+function normalizeTaxReserveConfig(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const mode = src.mode === 'rate' || src.mode === 'fixed' ? src.mode : 'none';
+  const num = Number(src.value);
+  const value = isFinite(num) && num > 0 ? Math.round(num * 100) / 100 : 0;
+  if (mode === 'none' || value <= 0) {
+    return { mode: 'none', value: 0 };
+  }
+  return {
+    mode: mode,
+    value: mode === 'rate' ? Math.min(100, value) : value
+  };
+}
+
   return {
     FALLBACK_FX_RATES: FALLBACK_FX_RATES,
     SUPPORTED_CURRENCY_CODES: SUPPORTED_CURRENCY_CODES,
@@ -701,7 +715,8 @@ function normalizeOcrDraft(raw, activeCategories) {
     getStatementCycleWindow: getStatementCycleWindow,
     matchAccountForTx: matchAccountForTx,
     computePendingSplitHkd: computePendingSplitHkd,
-    normalizeOcrDraft: normalizeOcrDraft
+    normalizeOcrDraft: normalizeOcrDraft,
+    normalizeTaxReserveConfig: normalizeTaxReserveConfig
   };
 })();
 /* ==== END SHARED CORE ==== */
@@ -817,10 +832,11 @@ function setupSpreadsheet() {
   const setHeaders = ['key', 'value'];
   const setSheet = ensureSheet_(ss, SHEETS.SETTINGS, setHeaders, '#1E293B');
   if (setSheet.getLastRow() <= 1) {
-    setSheet.getRange(2, 1, 3, 2).setValues([
+    setSheet.getRange(2, 1, 4, 2).setValues([
       ['last_gmail_sync', ''],
       ['currency_base', 'HKD'],
-      ['default_trip_tag', '']
+      ['default_trip_tag', ''],
+      ['tax_reserve_json', '{"mode":"none","value":0}']
     ]);
   }
 }
@@ -1062,6 +1078,16 @@ function invalidateBootstrapCache_() {
   } catch (e) {}
 }
 
+function getTaxReserveConfig_() {
+  const raw = getSetting_('tax_reserve_json');
+  if (!raw) return { mode: 'none', value: 0 };
+  try {
+    return SharedCore.normalizeTaxReserveConfig(JSON.parse(raw));
+  } catch (e) {
+    return { mode: 'none', value: 0 };
+  }
+}
+
 function buildBootstrapPayload_(payload) {
   const opts = payload || {};
   const since = opts.since === 'all'
@@ -1088,6 +1114,7 @@ function buildBootstrapPayload_(payload) {
     accounts: getAccountsList_(),
     categories: getCategoriesList_(),
     defaultTripTag: String(getSetting_('default_trip_tag') || ''),
+    taxReserve: getTaxReserveConfig_(),
     notifications: getNotificationSettingsSummary_(),
     lastSync: getSetting_('last_gmail_sync'),
     fxRates: getFxRatesMap_(),
@@ -1152,6 +1179,14 @@ function routeAction_(action, payload, tokenScope) {
       setSetting_('default_trip_tag', nextTag);
       invalidateBootstrapCache_();
       return { ok: true, defaultTripTag: nextTag };
+    }
+    case 'saveTaxReserve': {
+      const nextCfg = SharedCore.normalizeTaxReserveConfig(payload && payload.taxReserve);
+      const ss = SpreadsheetApp.getActiveSpreadsheet();
+      ensureSheet_(ss, SHEETS.SETTINGS, ['key', 'value'], '#1E293B');
+      setSetting_('tax_reserve_json', JSON.stringify(nextCfg));
+      invalidateBootstrapCache_();
+      return { ok: true, taxReserve: nextCfg };
     }
     case 'settleSplit':
       return settleSplit_(payload || {});

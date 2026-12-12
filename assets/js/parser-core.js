@@ -13,6 +13,7 @@ import {
   matchMerchantRule,
   normalizeOcrDraft,
   normalizeTagsString,
+  normalizeTaxReserveConfig,
   parseAmountValue,
   parseLinkedAllocations,
   parseTagsList,
@@ -36,6 +37,7 @@ export {
   matchMerchantRule,
   normalizeOcrDraft,
   normalizeTagsString,
+  normalizeTaxReserveConfig,
   parseAmountValue,
   parseLinkedAllocations,
   parseTagsList,
@@ -815,8 +817,24 @@ function computeStatsForRows(rows = [], budgets = [], opts = {}) {
   totalExpense = Math.round(Math.max(0, totalExpense) * 100) / 100;
   totalIncome = Math.round(totalIncome * 100) / 100;
   totalInvestment = Math.round(Math.max(0, totalInvestment) * 100) / 100;
-  const netSavings = Math.round((totalIncome - totalExpense) * 100) / 100;
-  const savingsRate = totalIncome > 0 ? Math.round((netSavings / totalIncome) * 1000) / 10 : 0;
+
+  const taxCategoryExpense = Math.round(Math.max(0, categoryMap.get('稅務') || 0) * 100) / 100;
+  const taxCfg = normalizeTaxReserveConfig(opts.taxReserve);
+  const activeMonths = Math.max(1, Number(opts.activeMonths) || 1);
+  let estimatedTax = 0;
+  if (totalIncome > 0 && taxCfg.mode === 'rate') {
+    estimatedTax = Math.round(totalIncome * (taxCfg.value / 100) * 100) / 100;
+  } else if (totalIncome > 0 && taxCfg.mode === 'fixed') {
+    estimatedTax = Math.round(taxCfg.value * activeMonths * 100) / 100;
+  }
+  const afterTaxIncome = Math.max(0, Math.round((totalIncome - estimatedTax) * 100) / 100);
+  const hasTaxReserve = estimatedTax > 0;
+  const effectiveExpenseForSavings = hasTaxReserve
+    ? Math.max(0, Math.round((totalExpense - taxCategoryExpense) * 100) / 100)
+    : totalExpense;
+
+  const netSavings = Math.round((afterTaxIncome - effectiveExpenseForSavings) * 100) / 100;
+  const savingsRate = afterTaxIncome > 0 ? Math.round((netSavings / afterTaxIncome) * 1000) / 10 : 0;
 
   const categoryBreakdown = Array.from(categoryMap.entries())
     .map(([category, rawAmount]) => {
@@ -893,6 +911,10 @@ function computeStatsForRows(rows = [], budgets = [], opts = {}) {
     totalGrossExpense: Math.round(totalGrossExpense * 100) / 100,
     totalRecovered: Math.round(totalRecovered * 100) / 100,
     totalIncome,
+    afterTaxIncome,
+    estimatedTax,
+    taxCategoryExpense,
+    hasTaxReserve,
     totalInvestment,
     netSavings,
     savingsRate,
@@ -909,16 +931,20 @@ function computeStatsForRows(rows = [], budgets = [], opts = {}) {
 /**
  * Compute comprehensive monthly statistics for Overview & Analytics.
  */
-export function computeMonthlyStats(transactions = [], budgets = [], yearMonth) {
+export function computeMonthlyStats(transactions = [], budgets = [], yearMonth, taxReserve = null) {
   const ymRows = transactions.filter((t) => (t.date || '').startsWith(yearMonth));
-  return computeStatsForRows(ymRows, budgets, { yearMonth });
+  return computeStatsForRows(ymRows, budgets, { yearMonth, taxReserve, activeMonths: 1 });
 }
 
 /**
  * Compute range-consistent statistics across any filtered transaction list (for Excel export & custom periods).
  */
-export function computeRangeStats(transactions = [], budgets = [], rangeLabel = '全部篩選區間') {
-  return computeStatsForRows(transactions, budgets, { rangeLabel });
+export function computeRangeStats(transactions = [], budgets = [], rangeLabel = '全部篩選區間', opts = {}) {
+  return computeStatsForRows(transactions, budgets, {
+    rangeLabel,
+    taxReserve: opts.taxReserve,
+    activeMonths: opts.activeMonths
+  });
 }
 
 /**
@@ -1349,7 +1375,7 @@ export function resolveAnalyticsPeriod(preset = 'month', anchorYm = '', customRa
 /**
  * Compute KPIs, monthly income/expense/investment series, and Top 5 category trends for a period.
  */
-export function computePeriodAnalytics(transactions = [], budgets = [], period = null) {
+export function computePeriodAnalytics(transactions = [], budgets = [], period = null, taxReserve = null) {
   const p = period || resolveAnalyticsPeriod('month');
   const round2 = (n) => Math.round(n * 100) / 100;
 
@@ -1359,7 +1385,6 @@ export function computePeriodAnalytics(transactions = [], budgets = [], period =
     return d && d >= p.startDate && d <= p.endDate;
   });
 
-  const stats = computeRangeStats(periodTxs, budgets, p.label);
   const periodMonthSet = new Set(p.months || []);
   const activeMonthSet = new Set();
   for (const t of periodTxs) {
@@ -1372,15 +1397,19 @@ export function computePeriodAnalytics(transactions = [], budgets = [], period =
 
   const monthsInPeriod = Math.max(1, (p.months || []).length);
   const activeMonths = activeMonthSet.size > 0 ? activeMonthSet.size : monthsInPeriod;
+  const stats = computeRangeStats(periodTxs, budgets, p.label, { taxReserve, activeMonths });
   const monthlyAvgExpense = round2(stats.totalExpense / Math.max(1, activeMonths));
-  const investRate = stats.totalIncome > 0
-    ? Math.round((stats.totalInvestment / stats.totalIncome) * 1000) / 10
+  const investRate = stats.afterTaxIncome > 0
+    ? Math.round((stats.totalInvestment / stats.afterTaxIncome) * 1000) / 10
     : 0;
-  const cashLeftAfterInvest = round2(stats.totalIncome - stats.totalExpense - stats.totalInvestment);
+  const effectiveExpenseForSavings = stats.hasTaxReserve
+    ? Math.max(0, round2(stats.totalExpense - (stats.taxCategoryExpense || 0)))
+    : stats.totalExpense;
+  const cashLeftAfterInvest = round2(stats.afterTaxIncome - effectiveExpenseForSavings - stats.totalInvestment);
 
   const trendMonths = Array.isArray(p.trendMonths) && p.trendMonths.length ? p.trendMonths : (p.months || []);
   const monthlySeries = trendMonths.map((ym) => {
-    const mStats = computeMonthlyStats(transactions, budgets, ym);
+    const mStats = computeMonthlyStats(transactions, budgets, ym, taxReserve);
     const byCategory = {};
     for (const c of mStats.categoryBreakdown) {
       byCategory[c.category] = c.amount;

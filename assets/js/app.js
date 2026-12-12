@@ -1,4 +1,5 @@
 import { setRuntimeCategories } from './config.js';
+import { normalizeTaxReserveConfig } from './shared-core.js';
 import {
   LedgerApi,
   getDefaultFxRates,
@@ -40,6 +41,7 @@ async function loadInitialData() {
     state.accounts = data.accounts || [];
     state.categories = data.categories || [];
     state.defaultTripTag = data.defaultTripTag || '';
+    state.taxReserve = normalizeTaxReserveConfig(data.taxReserve);
     setRuntimeCategories(state.categories);
     state.fxRates = data.fxRates || getDefaultFxRates();
     state.notifications = data.notifications || getDefaultNotificationSettings();

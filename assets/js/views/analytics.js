@@ -21,7 +21,7 @@ export function renderAnalytics(root) {
   const anchorYm = state.yearMonth || getCurrentHktYearMonth();
   const periodSpec = state.analyticsPeriod || { preset: 'month' };
   const period = resolveAnalyticsPeriod(periodSpec.preset || 'month', anchorYm, periodSpec, todayStr);
-  const analytics = computePeriodAnalytics(state.transactions, state.budgets, period);
+  const analytics = computePeriodAnalytics(state.transactions, state.budgets, period, state.taxReserve);
   const stats = analytics.stats;
   const periodMonthsSeries = analytics.monthlySeries;
   const categoryTrend = analytics.categoryTrend;
@@ -89,7 +89,11 @@ export function renderAnalytics(root) {
       <div class="card analytics-kpi">
         <div class="analytics-kpi-label">期間總收入</div>
         <div class="analytics-kpi-value num" style="color:#34D399;">${formatHKD(stats.totalIncome, { decimals: 0 })}</div>
-        <div class="analytics-kpi-sub">${period.preset === 'month' ? escapeHtml(period.label) : `${analytics.activeMonths} 個月合計`}</div>
+        <div class="analytics-kpi-sub num">${
+          stats.hasTaxReserve
+            ? `稅後 ${formatHKD(stats.afterTaxIncome, { decimals: 0 })}（預扣 ${formatHKD(stats.estimatedTax, { decimals: 0 })}）`
+            : (period.preset === 'month' ? escapeHtml(period.label) : `${analytics.activeMonths} 個月合計`)
+        }</div>
       </div>
       <div class="card analytics-kpi">
         <div class="analytics-kpi-label">消費淨支出</div>
@@ -99,12 +103,12 @@ export function renderAnalytics(root) {
       <div class="card analytics-kpi">
         <div class="analytics-kpi-label">投資儲蓄撥備</div>
         <div class="analytics-kpi-value num" style="color:#38BDF8;">${formatHKD(stats.totalInvestment, { decimals: 0 })}</div>
-        <div class="analytics-kpi-sub num">佔收入 ${analytics.investRate}%</div>
+        <div class="analytics-kpi-sub num">佔${stats.hasTaxReserve ? '稅後' : ''}收入 ${analytics.investRate}%</div>
       </div>
       <div class="card analytics-kpi">
         <div class="analytics-kpi-label">真實儲蓄率</div>
         <div class="analytics-kpi-value num" style="color:${savingsColor};">${stats.savingsRate}%</div>
-        <div class="analytics-kpi-sub num">淨結餘 ${formatHKD(stats.netSavings, { decimals: 0 })}</div>
+        <div class="analytics-kpi-sub num">${stats.hasTaxReserve ? '稅後' : ''}淨結餘 ${formatHKD(stats.netSavings, { decimals: 0 })}</div>
       </div>
       <div class="card analytics-kpi">
         <div class="analytics-kpi-label">年度固定承擔</div>

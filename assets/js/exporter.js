@@ -153,6 +153,12 @@ export async function exportExcel(transactions, stats, filename = 'auto-ledger.x
     ['總淨支出 (HKD)', stats.totalExpense],
     ['投資儲蓄撥備 (HKD)', stats.totalInvestment || 0],
     ['總收入 (HKD)', stats.totalIncome],
+    ...(stats.hasTaxReserve
+      ? [
+          ['預估稅項 (HKD)', stats.estimatedTax || 0],
+          ['稅後可支配收入 (HKD)', stats.afterTaxIncome || 0]
+        ]
+      : []),
     ['淨結餘 (HKD)', stats.netSavings],
     ['儲蓄率 (%)', `${stats.savingsRate}%`],
     ['已扣減 AA 代付 (HKD)', stats.totalRecovered],

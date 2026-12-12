@@ -605,4 +605,18 @@ export function normalizeOcrDraft(raw, activeCategories) {
   };
 }
 
+export function normalizeTaxReserveConfig(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const mode = src.mode === 'rate' || src.mode === 'fixed' ? src.mode : 'none';
+  const num = Number(src.value);
+  const value = isFinite(num) && num > 0 ? Math.round(num * 100) / 100 : 0;
+  if (mode === 'none' || value <= 0) {
+    return { mode: 'none', value: 0 };
+  }
+  return {
+    mode: mode,
+    value: mode === 'rate' ? Math.min(100, value) : value
+  };
+}
+
 

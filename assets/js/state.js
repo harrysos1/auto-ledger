@@ -34,6 +34,7 @@ export const state = {
   accounts: [],
   categories: [],
   defaultTripTag: '',
+  taxReserve: { mode: 'none', value: 0 },
   fxRates: getDefaultFxRates(),
   notifications: getDefaultNotificationSettings(),
   capabilities: { hasGemini: false },

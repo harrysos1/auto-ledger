@@ -29,8 +29,8 @@ function renderSavingsRing(savingsRate) {
 
 export function renderOverview(root) {
   const prevYm = shiftMonth(state.yearMonth, -1);
-  const stats = computeMonthlyStats(state.transactions, state.budgets, state.yearMonth);
-  const prevStats = computeMonthlyStats(state.transactions, state.budgets, prevYm);
+  const stats = computeMonthlyStats(state.transactions, state.budgets, state.yearMonth, state.taxReserve);
+  const prevStats = computeMonthlyStats(state.transactions, state.budgets, prevYm, state.taxReserve);
   const splitSummary = computeSplitSummary(state.transactions);
 
   let momHtml = `<span class="mom-badge neutral">暫無上月對比</span>`;
@@ -122,6 +122,11 @@ export function renderOverview(root) {
                   : ''
               }
               ${
+                stats.hasTaxReserve
+                  ? `<span class="tag aa">稅後儲蓄口徑（已預扣 ${formatHKD(stats.estimatedTax, { decimals: 0 })}）</span>`
+                  : ''
+              }
+              ${
                 state.defaultTripTag
                   ? `<span class="tag fx">預設行程 #${escapeHtml(state.defaultTripTag)}</span>`
                   : ''
@@ -133,8 +138,8 @@ export function renderOverview(root) {
 
         <div class="hero-stats-row">
           <div>
-            <div class="mini-stat-label">本月收入</div>
-            <div class="mini-stat-val income num">${formatHKD(stats.totalIncome, { decimals: 0 })}</div>
+            <div class="mini-stat-label">${stats.hasTaxReserve ? '本月收入 (稅後)' : '本月收入'}</div>
+            <div class="mini-stat-val income num">${formatHKD(stats.hasTaxReserve ? stats.afterTaxIncome : stats.totalIncome, { decimals: 0 })}</div>
           </div>
           <div>
             <div class="mini-stat-label">本月淨結餘</div>

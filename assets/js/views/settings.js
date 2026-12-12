@@ -1,5 +1,5 @@
 import { getActiveCategories, getAllCategories, renderIconByKey, setRuntimeCategories } from '../config.js';
-import { computeRangeStats, normalizeTagsString } from '../parser-core.js';
+import { computeRangeStats, normalizeTagsString, normalizeTaxReserveConfig } from '../parser-core.js';
 import {
   LedgerApi,
   getDefaultNotificationSettings,
@@ -249,6 +249,33 @@ export function renderSettings(root) {
       </div>
     </div>
 
+    <!-- Tax Reserve Setting (After-tax Analytics) -->
+    <div class="card" style="margin-top:18px;" id="settings-tax-reserve-card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">預估稅項設定（稅後分析口徑）</h3>
+          <span class="card-subtitle">設定後，分析頁的「投資儲蓄佔收入比率」與「真實儲蓄率」將以稅後收入為分母，並自動剔除「稅務」分類實際支出以免重複扣減</span>
+        </div>
+        <span class="tag ${normalizeTaxReserveConfig(state.taxReserve).mode !== 'none' ? 'aa' : ''}">${
+          (() => {
+            const tr = normalizeTaxReserveConfig(state.taxReserve);
+            if (tr.mode === 'rate') return `預估稅率：${tr.value}%`;
+            if (tr.mode === 'fixed') return `每月預扣：HK$${tr.value.toLocaleString()}`;
+            return '未扣減（稅前）';
+          })()
+        }</span>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+        <select id="cfg-tax-mode" class="input" style="min-width:190px;max-width:240px;">
+          <option value="none" ${normalizeTaxReserveConfig(state.taxReserve).mode === 'none' ? 'selected' : ''}>不扣減（維持稅前收入）</option>
+          <option value="rate" ${normalizeTaxReserveConfig(state.taxReserve).mode === 'rate' ? 'selected' : ''}>預估實際稅率 (%)</option>
+          <option value="fixed" ${normalizeTaxReserveConfig(state.taxReserve).mode === 'fixed' ? 'selected' : ''}>固定每月預扣 (HK$)</option>
+        </select>
+        <input id="cfg-tax-value" class="input num" type="number" min="0" step="0.1" style="flex:1;min-width:140px;max-width:220px;" placeholder="輸入稅率 % 或每月 HK$" value="${normalizeTaxReserveConfig(state.taxReserve).value || ''}" ${normalizeTaxReserveConfig(state.taxReserve).mode === 'none' ? 'disabled' : ''} />
+        <button id="btn-save-tax-reserve" class="btn btn-primary" type="button">儲存稅項設定</button>
+      </div>
+    </div>
+
     <!-- Default Trip / Project Tag Bar -->
     <div class="card" style="margin-top:18px;" id="settings-default-trip-card">
       <div class="card-header">
@@ -403,7 +430,8 @@ export function renderSettings(root) {
       const rangeLabel = (state.exportRange.start || state.exportRange.end)
         ? `${state.exportRange.start || '起點'} 至 ${state.exportRange.end || '最新'}`
         : '全部篩選區間';
-      const stats = computeRangeStats(rows, state.budgets, rangeLabel);
+      const activeMonths = new Set(rows.map((r) => String(r.date || '').slice(0, 7)).filter(Boolean)).size || 1;
+      const stats = computeRangeStats(rows, state.budgets, rangeLabel, { taxReserve: state.taxReserve, activeMonths });
       await exportExcel(rows, stats, `auto-ledger-${state.exportRange.start || state.yearMonth}.xlsx`);
       showToast(`已匯出 Excel 多分頁報表 (${rows.length} 筆)`);
     } catch (err) {
@@ -621,6 +649,42 @@ export function renderSettings(root) {
   });
 
   // M3: Default trip tag bar
+  const taxModeSel = document.getElementById('cfg-tax-mode');
+  const taxValInput = document.getElementById('cfg-tax-value');
+  taxModeSel.addEventListener('change', () => {
+    const isNone = taxModeSel.value === 'none';
+    taxValInput.disabled = isNone;
+    if (isNone) taxValInput.value = '';
+    else if (!taxValInput.value) taxValInput.focus();
+  });
+
+  document.getElementById('btn-save-tax-reserve').addEventListener('click', async () => {
+    const saveBtn = document.getElementById('btn-save-tax-reserve');
+    const mode = taxModeSel.value;
+    const rawVal = Number(taxValInput.value) || 0;
+    if (mode !== 'none' && rawVal <= 0) {
+      showToast('請輸入大於 0 的稅率或每月預扣金額', 'error');
+      return;
+    }
+    saveBtn.disabled = true;
+    saveBtn.textContent = '儲存中...';
+    try {
+      state.taxReserve = await LedgerApi.saveTaxReserve({ mode, value: rawVal });
+      renderSettings(root);
+      showToast(
+        state.taxReserve.mode === 'none'
+          ? '已切換回稅前收入口徑'
+          : state.taxReserve.mode === 'rate'
+            ? `已設定預估稅率 ${state.taxReserve.value}%（稅後分析口徑）`
+            : `已設定每月預扣稅項 HK$${state.taxReserve.value.toLocaleString()}`
+      );
+    } catch (err) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '儲存稅項設定';
+      showToast(err.message || '儲存稅項設定失敗', 'error');
+    }
+  });
+
   document.getElementById('btn-save-default-trip-tag').addEventListener('click', async () => {
     const saveBtn = document.getElementById('btn-save-default-trip-tag');
     const raw = document.getElementById('cfg-default-trip-tag').value;

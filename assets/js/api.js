@@ -5,6 +5,7 @@ import {
   formatLinkedAllocations,
   isGenericPlaceholderMerchant,
   normalizeTagsString,
+  normalizeTaxReserveConfig,
   parseLinkedAllocations
 } from './shared-core.js';
 
@@ -148,12 +149,14 @@ function loadDemoState() {
         accounts: Array.isArray(parsed.accounts) && parsed.accounts.length ? parsed.accounts : structuredClone(DEFAULT_ACCOUNTS),
         categories: Array.isArray(parsed.categories) && parsed.categories.length ? parsed.categories : structuredClone(DEFAULT_CATEGORIES),
         defaultTripTag: String(parsed.defaultTripTag || ''),
+        taxReserve: normalizeTaxReserveConfig(parsed.taxReserve),
         notifications: { ...getDefaultNotificationSettings(), ...(parsed.notifications || {}) }
       };
     }
   } catch (_) {}
   const fresh = {
     ...buildDemoLedger(new Date()),
+    taxReserve: { mode: 'none', value: 0 },
     notifications: getDefaultNotificationSettings()
   };
   localStorage.setItem(STORAGE_KEYS.DEMO_STATE, JSON.stringify(fresh));
@@ -167,6 +170,7 @@ function saveDemoState(state) {
 export function resetDemoState() {
   const fresh = {
     ...buildDemoLedger(new Date()),
+    taxReserve: { mode: 'none', value: 0 },
     notifications: getDefaultNotificationSettings()
   };
   saveDemoState(fresh);
@@ -285,6 +289,7 @@ export const LedgerApi = {
         accounts: Array.isArray(data.accounts) && data.accounts.length ? data.accounts : structuredClone(DEFAULT_ACCOUNTS),
         categories: Array.isArray(data.categories) && data.categories.length ? data.categories : structuredClone(DEFAULT_CATEGORIES),
         defaultTripTag: String(data.defaultTripTag || ''),
+        taxReserve: normalizeTaxReserveConfig(data.taxReserve),
         fxRates: { ...getDefaultFxRates(), ...(data.fxRates || {}) },
         notifications: { ...getDefaultNotificationSettings(), ...(data.notifications || {}) },
         capabilities: data.capabilities || { hasGemini: false },
@@ -307,6 +312,7 @@ export const LedgerApi = {
           accounts: Array.isArray(parsed.accounts) && parsed.accounts.length ? parsed.accounts : structuredClone(DEFAULT_ACCOUNTS),
           categories: Array.isArray(parsed.categories) && parsed.categories.length ? parsed.categories : structuredClone(DEFAULT_CATEGORIES),
           defaultTripTag: String(parsed.defaultTripTag || ''),
+          taxReserve: normalizeTaxReserveConfig(parsed.taxReserve),
           fxRates: { ...getDefaultFxRates(), ...(parsed.fxRates || {}) },
           notifications: { ...getDefaultNotificationSettings(), ...(parsed.notifications || {}) },
           capabilities: parsed.capabilities || { hasGemini: false },
@@ -695,6 +701,19 @@ export const LedgerApi = {
     }
     const res = await callGasApi('saveDefaultTripTag', { tag: cleanTag });
     return res.defaultTripTag !== undefined ? String(res.defaultTripTag) : cleanTag;
+  },
+
+  async saveTaxReserve(taxReserve = {}) {
+    const cleanCfg = normalizeTaxReserveConfig(taxReserve);
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      state.taxReserve = cleanCfg;
+      saveDemoState(state);
+      return cleanCfg;
+    }
+    const res = await callGasApi('saveTaxReserve', { taxReserve: cleanCfg });
+    return normalizeTaxReserveConfig(res.taxReserve || cleanCfg);
   },
 
   async settleSplit(payload = {}) {

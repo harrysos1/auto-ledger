@@ -25,6 +25,7 @@ import {
   normalizeMerchant,
   normalizeOcrDraft,
   normalizeTagsString,
+  normalizeTaxReserveConfig,
   parseHsbcOrPaymeText,
   parseLinkedAllocations,
   parseTagsList,
@@ -1102,6 +1103,74 @@ await asyncTest('LedgerApi.parseReceiptImage rejects cleanly when app is in Demo
   }
   assertTrue(Boolean(caught));
   assertTrue(String(caught.message || '').includes('Live'));
+});
+
+// 56. After-tax denominator: rate mode, fixed multi-month mode, 稅務 double-count guard, zero-income edge case
+test('computePeriodAnalytics & computeMonthlyStats support after-tax denominator without double-counting 稅務 expenses', () => {
+  const normNull = normalizeTaxReserveConfig(null);
+  assertEqual(normNull.mode, 'none');
+  assertEqual(normNull.value, 0);
+  const normCap = normalizeTaxReserveConfig({ mode: 'rate', value: 150 });
+  assertEqual(normCap.mode, 'rate');
+  assertEqual(normCap.value, 100);
+  const normNeg = normalizeTaxReserveConfig({ mode: 'fixed', value: -50 });
+  assertEqual(normNeg.mode, 'none');
+  assertEqual(normNeg.value, 0);
+
+  const txs = [
+    { date: '2026-10-01', type: 'income', category: '收入', merchant: 'Salary', amount_hkd: 40000 },
+    { date: '2026-10-05', type: 'investment', category: '投資儲蓄', merchant: 'ETF', amount_hkd: 9000, my_share_hkd: 9000 },
+    { date: '2026-10-10', type: 'expense', category: '餐飲', merchant: 'Lunch', amount_hkd: 18000, my_share_hkd: 18000 },
+    { date: '2026-11-01', type: 'income', category: '收入', merchant: 'Salary', amount_hkd: 40000 },
+    { date: '2026-11-05', type: 'investment', category: '投資儲蓄', merchant: 'ETF', amount_hkd: 9000, my_share_hkd: 9000 },
+    { date: '2026-11-12', type: 'expense', category: '稅務', merchant: 'IRD', amount_hkd: 10000, my_share_hkd: 10000 },
+    { date: '2026-11-15', type: 'expense', category: '餐飲', merchant: 'Dinner', amount_hkd: 18000, my_share_hkd: 18000 }
+  ];
+
+  // Default (none): pre-tax denominator, 稅務 stays in netSavings expense
+  const preTax = computeMonthlyStats(txs, [], '2026-11', { mode: 'none', value: 0 });
+  assertEqual(preTax.hasTaxReserve, false);
+  assertEqual(preTax.afterTaxIncome, 40000);
+  assertEqual(preTax.netSavings, 12000);
+  assertEqual(preTax.savingsRate, 30);
+
+  // Rate mode (10%): afterTaxIncome = 36000, 稅務 (10000) excluded from savings deduction
+  const ratePeriod = computePeriodAnalytics(
+    txs,
+    [],
+    { preset: 'month', startDate: '2026-11-01', endDate: '2026-11-30', months: ['2026-11'], trendMonths: ['2026-11'], label: '2026-11' },
+    { mode: 'rate', value: 10 }
+  );
+  assertEqual(ratePeriod.stats.hasTaxReserve, true);
+  assertEqual(ratePeriod.stats.estimatedTax, 4000);
+  assertEqual(ratePeriod.stats.afterTaxIncome, 36000);
+  assertEqual(ratePeriod.stats.totalExpense, 28000);
+  assertEqual(ratePeriod.stats.netSavings, 18000); // 36000 - (28000 - 10000)
+  assertEqual(ratePeriod.stats.savingsRate, 50); // 18000 / 36000
+  assertEqual(ratePeriod.investRate, 25); // 9000 / 36000
+
+  // Fixed mode (HK$4000/month across 2 active months = HK$8000): afterTaxIncome = 80000 - 8000 = 72000
+  const fixed2m = computePeriodAnalytics(
+    txs,
+    [],
+    { preset: 'custom', startDate: '2026-10-01', endDate: '2026-11-30', months: ['2026-10', '2026-11'], trendMonths: ['2026-10', '2026-11'], label: '2026-10 ~ 2026-11' },
+    { mode: 'fixed', value: 4000 }
+  );
+  assertEqual(fixed2m.activeMonths, 2);
+  assertEqual(fixed2m.stats.estimatedTax, 8000);
+  assertEqual(fixed2m.stats.afterTaxIncome, 72000);
+  assertEqual(fixed2m.investRate, 25); // 18000 / 72000
+
+  // Zero-income edge case: no negative afterTaxIncome or NaN
+  const zeroInc = computeMonthlyStats(
+    [{ date: '2026-12-01', type: 'expense', category: '餐飲', merchant: 'Cafe', amount_hkd: 100, my_share_hkd: 100 }],
+    [],
+    '2026-12',
+    { mode: 'fixed', value: 3000 }
+  );
+  assertEqual(zeroInc.estimatedTax, 0);
+  assertEqual(zeroInc.afterTaxIncome, 0);
+  assertEqual(zeroInc.savingsRate, 0);
 });
 
 export function runAllTests() {
