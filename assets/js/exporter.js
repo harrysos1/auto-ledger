@@ -1,5 +1,5 @@
 import { formatHktDate, formatHktTime } from './config.js';
-import { computePendingSplitHkd } from './shared-core.js';
+import { activeTransactions, computePendingSplitHkd } from './shared-core.js';
 
 function csvEscape(val) {
   const s = val === null || val === undefined ? '' : String(val);
@@ -28,7 +28,10 @@ const CSV_HEADERS = [
   '拆帳對象',
   '待收AA(HKD)',
   '標籤',
-  '關聯帳目'
+  '關聯帳目',
+  '分類來源',
+  '分類信心度',
+  '分類原因'
 ];
 
 function mapTxToRow(t) {
@@ -61,7 +64,10 @@ function mapTxToRow(t) {
     t.split_with || '',
     computePendingSplitHkd(t),
     t.tags || '',
-    t.linked_tx_id || ''
+    t.linked_tx_id || '',
+    t.classification_source || '',
+    t.classification_confidence ?? '',
+    t.classification_reason || ''
   ];
 }
 
@@ -70,7 +76,7 @@ function mapTxToRow(t) {
  */
 export function buildCsvContent(transactions = []) {
   const lines = [CSV_HEADERS.map(csvEscape).join(',')];
-  for (const t of transactions) {
+  for (const t of activeTransactions(transactions)) {
     lines.push(mapTxToRow(t).map(csvEscape).join(','));
   }
   return '\uFEFF' + lines.join('\r\n');
@@ -142,7 +148,7 @@ export async function exportExcel(transactions, stats, filename = 'auto-ledger.x
   const wb = XLSX.utils.book_new();
 
   // Sheet 1: Transactions
-  const txSheetData = [CSV_HEADERS, ...transactions.map(mapTxToRow)];
+  const txSheetData = [CSV_HEADERS, ...activeTransactions(transactions).map(mapTxToRow)];
   const wsTx = XLSX.utils.aoa_to_sheet(txSheetData);
   XLSX.utils.book_append_sheet(wb, wsTx, '帳目明細');
 

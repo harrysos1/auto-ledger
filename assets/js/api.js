@@ -1,6 +1,15 @@
 import { CURRENCIES, formatHktDate, normalizeTransactionDateTime, setRuntimeCategories } from './config.js';
 import { DEFAULT_ACCOUNTS, DEFAULT_CATEGORIES, buildDemoLedger } from './demo-data.js';
-import { calculateNetShare, convertToHkd, normalizeYearMonth } from './parser-core.js';
+import {
+  activeTransactions,
+  buildAuditDiff,
+  calculateNetShare,
+  computeAutomationHealth,
+  convertToHkd,
+  isDeletedTransaction,
+  isTrashPurgeEligible,
+  normalizeYearMonth
+} from './parser-core.js';
 import {
   formatLinkedAllocations,
   isGenericPlaceholderMerchant,
@@ -99,6 +108,121 @@ function applyDemoTxUpdates(current, updates, fxRates = null, defaultStatus = 'v
   return merged;
 }
 
+
+function demoNowIso() {
+  return new Date().toISOString();
+}
+
+function demoId(prefix) {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function normalizeDemoTx(tx) {
+  if (!tx) return tx;
+  return {
+    deleted_at: '',
+    deleted_by: '',
+    classification_source: '',
+    classification_confidence: '',
+    classification_reason: '',
+    created_at: tx.timestamp || '',
+    updated_at: tx.timestamp || '',
+    row_version: 1,
+    merged_into_id: '',
+    refund_of_tx_id: '',
+    category_allocations_json: '',
+    attachment_refs_json: '',
+    client_mutation_id: '',
+    ...tx,
+    row_version: Math.max(1, Number(tx.row_version) || 1)
+  };
+}
+
+function touchDemoTx(before, after) {
+  after.created_at = before.created_at || after.created_at || before.timestamp || after.timestamp || demoNowIso();
+  after.updated_at = demoNowIso();
+  after.row_version = Math.max(1, Number(before.row_version) || 1) + 1;
+  return normalizeDemoTx(after);
+}
+
+function recordDemoAutomationEvent(state, event) {
+  state.automationEvents = Array.isArray(state.automationEvents) ? state.automationEvents : [];
+  state.automationEvents.push({
+    id: demoId('demo_evt'),
+    occurred_at: demoNowIso(),
+    source: event.source || 'manual',
+    event_type: event.event_type || 'created',
+    status: event.status || 'success',
+    tx_id: event.tx_id || '',
+    source_ref_hash: event.source_ref ? 'demo_hash' : '',
+    added_count: Number(event.added_count) || 0,
+    merged_count: Number(event.merged_count) || 0,
+    skipped_count: Number(event.skipped_count) || 0,
+    duration_ms: Number(event.duration_ms) || 0,
+    error_code: String(event.error_code || '').slice(0, 200),
+    details_json: JSON.stringify(event.details || {})
+  });
+  if (state.automationEvents.length > 1000) {
+    state.automationEvents = state.automationEvents.slice(-1000);
+  }
+}
+
+function recordDemoAuditPairs(state, pairs, { actor = 'user', action = 'update_transaction', label = '復原修改' } = {}) {
+  state.auditLog = Array.isArray(state.auditLog) ? state.auditLog : [];
+  const actionGroupId = demoId('demo_act');
+  const expiresAt = new Date(Date.now() + 30 * 86400000).toISOString();
+  let count = 0;
+  for (const pair of pairs || []) {
+    const diff = buildAuditDiff(pair.before || {}, pair.after || {});
+    if (!diff.changedFields.length && action !== 'purge_transaction') continue;
+    state.auditLog.push({
+      id: demoId('demo_aud'),
+      occurred_at: demoNowIso(),
+      actor,
+      action,
+      entity_type: 'transaction',
+      entity_id: pair.after.id || pair.before.id,
+      action_group_id: actionGroupId,
+      before_json: JSON.stringify(diff.before),
+      after_json: JSON.stringify(diff.after),
+      undo_expires_at: expiresAt,
+      reverted_at: '',
+      details_json: '{}'
+    });
+    count += 1;
+  }
+  return {
+    actionGroupId,
+    undo: count ? { actionGroupId, action, label, expiresAt } : null
+  };
+}
+
+function demoHealthPayload(state) {
+  const transactions = (state.transactions || []).map(normalizeDemoTx);
+  return {
+    automationHealth: computeAutomationHealth({
+      events: state.automationEvents || [],
+      transactions,
+      lastGmailSync: state.lastGmailSync || '',
+      now: new Date(),
+      mode: 'demo'
+    }),
+    trashCount: transactions.filter((tx) => isDeletedTransaction(tx)).length,
+    lastSync: state.lastGmailSync || ''
+  };
+}
+
+function parseDemoJson(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object') return raw;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
 export function getStoredConfig() {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.CONFIG);
@@ -144,8 +268,13 @@ function loadDemoState() {
     const raw = localStorage.getItem(STORAGE_KEYS.DEMO_STATE);
     if (raw) {
       const parsed = JSON.parse(raw);
+      const freshForMigration = buildDemoLedger(new Date());
       return {
         ...parsed,
+        transactions: (parsed.transactions || []).map(normalizeDemoTx),
+        automationEvents: Array.isArray(parsed.automationEvents) ? parsed.automationEvents : freshForMigration.automationEvents,
+        auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : freshForMigration.auditLog,
+        lastGmailSync: parsed.lastGmailSync || freshForMigration.lastGmailSync,
         accounts: Array.isArray(parsed.accounts) && parsed.accounts.length ? parsed.accounts : structuredClone(DEFAULT_ACCOUNTS),
         categories: Array.isArray(parsed.categories) && parsed.categories.length ? parsed.categories : structuredClone(DEFAULT_CATEGORIES),
         defaultTripTag: String(parsed.defaultTripTag || ''),
@@ -269,11 +398,14 @@ export const LedgerApi = {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live' || !cfg.gasUrl) {
       const demo = loadDemoState();
+      const activeDemoTx = activeTransactions(demo.transactions || []);
       return {
         ...demo,
+        transactions: activeDemoTx,
+        ...demoHealthPayload(demo),
         loadedSince: since || 'all',
         hasOlderTransactions: false,
-        totalTransactionCount: (demo.transactions || []).length,
+        totalTransactionCount: activeDemoTx.length,
         fxRates: getDefaultFxRates(),
         capabilities: { hasGemini: false },
         mode: 'demo'
@@ -296,7 +428,9 @@ export const LedgerApi = {
         loadedSince: data.loadedSince || since || '',
         hasOlderTransactions: Boolean(data.hasOlderTransactions),
         totalTransactionCount: data.totalTransactionCount ?? (data.transactions || []).length,
-        lastSync: data.lastSync || new Date().toISOString()
+        trashCount: Number(data.trashCount) || 0,
+        automationHealth: data.automationHealth || null,
+        lastSync: data.lastSync || ''
       };
       localStorage.setItem(STORAGE_KEYS.LIVE_CACHE, JSON.stringify(state));
       return { ...state, mode: 'live' };
@@ -319,6 +453,9 @@ export const LedgerApi = {
           loadedSince: parsed.loadedSince || '',
           hasOlderTransactions: Boolean(parsed.hasOlderTransactions),
           totalTransactionCount: parsed.totalTransactionCount ?? (parsed.transactions || []).length,
+          trashCount: Number(parsed.trashCount) || 0,
+          automationHealth: parsed.automationHealth || null,
+          lastSync: parsed.lastSync || '',
           mode: 'live',
           offlineFallback: true,
           error: err.message
@@ -332,7 +469,7 @@ export const LedgerApi = {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
       const demo = loadDemoState();
-      const transactions = (demo.transactions || []).filter((t) => {
+      const transactions = activeTransactions(demo.transactions || []).filter((t) => {
         const d = String(t.date || '');
         if (start && (!d || d < start)) return false;
         if (end && (!d || d > end)) return false;
@@ -375,9 +512,44 @@ export const LedgerApi = {
         split_with: String(txPayload.split_with || '').trim(),
         linked_tx_id: String(txPayload.linked_tx_id || '').trim(),
         tags: normalizeTagsString(txPayload.tags || ''),
-        split_expected_hkd: splitExpected
+        split_expected_hkd: splitExpected,
+        deleted_at: '',
+        deleted_by: '',
+        classification_source: txPayload.classification_source || (txPayload.source === 'recurring' ? 'recurring' : (txPayload.source === 'import' ? 'import' : 'manual')),
+        classification_confidence: txPayload.classification_confidence ?? 1,
+        classification_reason: txPayload.classification_reason || (txPayload.source === 'recurring' ? '每月固定排程自動入帳' : '用戶手動分類'),
+        created_at: demoNowIso(),
+        updated_at: demoNowIso(),
+        row_version: 1,
+        merged_into_id: '',
+        refund_of_tx_id: txPayload.refund_of_tx_id || '',
+        category_allocations_json: txPayload.category_allocations_json || '',
+        attachment_refs_json: txPayload.attachment_refs_json || '',
+        client_mutation_id: txPayload.client_mutation_id || ''
       };
       state.transactions.unshift(newTx);
+      recordDemoAuditPairs(state, [{
+        before: {},
+        after: {
+          id: newTx.id,
+          merchant: newTx.merchant,
+          date: newTx.date,
+          category: newTx.category,
+          amount_hkd: newTx.amount_hkd,
+          source: newTx.source,
+          status: newTx.status,
+          classification_source: newTx.classification_source,
+          classification_confidence: newTx.classification_confidence,
+          classification_reason: newTx.classification_reason
+        }
+      }], { actor: newTx.source === 'recurring' ? 'system' : 'user', action: 'create_transaction', label: '復原建立' });
+      recordDemoAutomationEvent(state, {
+        source: newTx.source === 'recurring' ? 'recurring' : 'manual',
+        event_type: 'created',
+        tx_id: newTx.id,
+        added_count: 1,
+        details: { stage: 'demo_manual_created' }
+      });
       saveDemoState(state);
       return newTx;
     }
@@ -389,15 +561,37 @@ export const LedgerApi = {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
       const state = loadDemoState();
-      const idx = state.transactions.findIndex((t) => t.id === id);
+      const idx = state.transactions.findIndex((t) => t.id === id && !isDeletedTransaction(t));
       if (idx === -1) throw new Error('找不到該筆帳目');
-      const updated = applyDemoTxUpdates(state.transactions[idx], updates, fxRates);
+      const before = normalizeDemoTx(state.transactions[idx]);
+      let updated = applyDemoTxUpdates(before, updates, fxRates);
+      if (updates.classification_source === undefined && (updated.category !== before.category || updated.type !== before.type)) {
+        updated = {
+          ...updated,
+          classification_source: 'manual',
+          classification_confidence: 1,
+          classification_reason: '用戶手動修改分類'
+        };
+      }
+      updated = touchDemoTx(before, updated);
       state.transactions[idx] = updated;
-      if (learnRule) upsertDemoRule(state, updated);
+      const learn = learnRule && typeof learnRule === 'object' ? Boolean(learnRule.learnRule) : Boolean(learnRule);
+      if (learn) upsertDemoRule(state, updated);
+      const audit = recordDemoAuditPairs(state, [{ before, after: updated }], {
+        action: (learnRule && learnRule.auditAction) || 'update_transaction',
+        label: (learnRule && learnRule.undoLabel) || '復原修改'
+      });
       saveDemoState(state);
-      return { transaction: updated, rules: state.rules };
+      return { transaction: updated, rules: state.rules, undo: audit.undo, actionGroupId: audit.actionGroupId };
     }
-    const res = await callGasApi('updateTransaction', { id, updates, learnRule });
+    const learn = learnRule && typeof learnRule === 'object' ? Boolean(learnRule.learnRule) : Boolean(learnRule);
+    const res = await callGasApi('updateTransaction', {
+      id,
+      updates,
+      learnRule: learn,
+      auditAction: (learnRule && learnRule.auditAction) || 'update_transaction',
+      undoLabel: (learnRule && learnRule.undoLabel) || '復原修改'
+    });
     if (res && res.transaction) res.transaction = normalizeTransactionDateTime(res.transaction);
     return res;
   },
@@ -412,9 +606,10 @@ export const LedgerApi = {
       delete cleanUpd.addTag;
       const isStrictStatusVerifyOnly = Object.keys(upd).length === 1 && upd.status === 'verified';
       const updatedList = [];
+      const auditPairs = [];
       for (let i = 0; i < state.transactions.length; i++) {
-        const current = state.transactions[i];
-        if (!idSet.has(current.id)) continue;
+        const current = normalizeDemoTx(state.transactions[i]);
+        if (!idSet.has(current.id) || isDeletedTransaction(current)) continue;
         const isZeroOctopus = current.source === 'octopus' && Number(current.amount_hkd) === 0;
         if (isZeroOctopus && isStrictStatusVerifyOnly) continue;
 
@@ -425,11 +620,22 @@ export const LedgerApi = {
         if (isZeroOctopus && upd.amount_orig === undefined && upd.amount_hkd === undefined && upd.status === 'verified') {
           rowUpdates.status = 'needs_review';
         }
-        const updated = applyDemoTxUpdates(current, rowUpdates, null, current.status || 'auto');
+        let updated = applyDemoTxUpdates(current, rowUpdates, null, current.status || 'auto');
+        if (upd.classification_source === undefined && (updated.category !== current.category || updated.type !== current.type)) {
+          updated = {
+            ...updated,
+            classification_source: 'manual',
+            classification_confidence: 1,
+            classification_reason: '用戶批量修改分類'
+          };
+        }
+        updated = touchDemoTx(current, updated);
         state.transactions[i] = updated;
         updatedList.push(updated);
+        auditPairs.push({ before: current, after: updated });
       }
-      if (learnRule && updatedList.length > 0) {
+      const learnBatch = learnRule && typeof learnRule === 'object' ? Boolean(learnRule.learnRule) : Boolean(learnRule);
+      if (learnBatch && updatedList.length > 0) {
         const seenMerchants = new Set();
         for (const tx of updatedList) {
           const m = String(tx.merchant || '').trim();
@@ -440,10 +646,21 @@ export const LedgerApi = {
           upsertDemoRule(state, tx);
         }
       }
+      const audit = recordDemoAuditPairs(state, auditPairs, {
+        action: (learnRule && learnRule.auditAction) || 'batch_update_transactions',
+        label: (learnRule && learnRule.undoLabel) || '復原批量修改'
+      });
       saveDemoState(state);
-      return { updatedCount: updatedList.length, transactions: updatedList, rules: state.rules };
+      return { updatedCount: updatedList.length, transactions: updatedList, rules: state.rules, undo: audit.undo, actionGroupId: audit.actionGroupId };
     }
-    const res = await callGasApi('batchUpdateTransactions', { ids, updates, learnRule });
+    const learn = learnRule && typeof learnRule === 'object' ? Boolean(learnRule.learnRule) : Boolean(learnRule);
+    const res = await callGasApi('batchUpdateTransactions', {
+      ids,
+      updates,
+      learnRule: learn,
+      auditAction: (learnRule && learnRule.auditAction) || 'batch_update_transactions',
+      undoLabel: (learnRule && learnRule.undoLabel) || '復原批量修改'
+    });
     if (res && Array.isArray(res.transactions)) {
       res.transactions = res.transactions.map(normalizeTransactionDateTime);
     }
@@ -454,25 +671,227 @@ export const LedgerApi = {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
       const state = loadDemoState();
-      state.transactions = state.transactions.filter((t) => t.id !== id);
+      const idx = state.transactions.findIndex((t) => t.id === id && !isDeletedTransaction(t));
+      if (idx === -1) return { ok: true, deletedCount: 0, transactions: [], undo: null };
+      const before = normalizeDemoTx(state.transactions[idx]);
+      const deletedAt = demoNowIso();
+      const after = touchDemoTx(before, { ...before, deleted_at: deletedAt, deleted_by: 'user' });
+      state.transactions[idx] = after;
+      const audit = recordDemoAuditPairs(state, [{ before, after }], {
+        action: 'delete_transaction',
+        label: '復原刪除'
+      });
       saveDemoState(state);
-      return true;
+      return { ok: true, deletedCount: 1, transactions: [after], undo: audit.undo, actionGroupId: audit.actionGroupId };
     }
-    await callGasApi('deleteTransaction', { id });
-    return true;
+    const res = await callGasApi('deleteTransaction', { id });
+    if (res && Array.isArray(res.transactions)) res.transactions = res.transactions.map(normalizeTransactionDateTime);
+    return res;
   },
 
   async batchDeleteTransactions(ids) {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
       const state = loadDemoState();
-      const idSet = new Set(ids);
-      const before = state.transactions.length;
-      state.transactions = state.transactions.filter((t) => !idSet.has(t.id));
+      const idSet = new Set(ids || []);
+      const deletedAt = demoNowIso();
+      const pairs = [];
+      const deleted = [];
+      state.transactions = state.transactions.map((tx) => {
+        const before = normalizeDemoTx(tx);
+        if (!idSet.has(before.id) || isDeletedTransaction(before)) return before;
+        const after = touchDemoTx(before, { ...before, deleted_at: deletedAt, deleted_by: 'user' });
+        pairs.push({ before, after });
+        deleted.push(after);
+        return after;
+      });
+      const audit = recordDemoAuditPairs(state, pairs, {
+        action: 'batch_delete_transactions',
+        label: '復原批量刪除'
+      });
       saveDemoState(state);
-      return { deletedCount: before - state.transactions.length };
+      return { ok: true, deletedCount: pairs.length, transactions: deleted, undo: audit.undo, actionGroupId: audit.actionGroupId };
     }
-    return await callGasApi('batchDeleteTransactions', { ids });
+    const res = await callGasApi('batchDeleteTransactions', { ids });
+    if (res && Array.isArray(res.transactions)) res.transactions = res.transactions.map(normalizeTransactionDateTime);
+    return res;
+  },
+
+  async restoreTransactions(ids) {
+    const cleanIds = Array.isArray(ids) ? ids : [ids];
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      const idSet = new Set(cleanIds);
+      const pairs = [];
+      const restored = [];
+      state.transactions = state.transactions.map((tx) => {
+        const before = normalizeDemoTx(tx);
+        if (!idSet.has(before.id) || !isDeletedTransaction(before)) return before;
+        const after = touchDemoTx(before, { ...before, deleted_at: '', deleted_by: '' });
+        pairs.push({ before, after });
+        restored.push(after);
+        return after;
+      });
+      const audit = recordDemoAuditPairs(state, pairs, {
+        action: pairs.length > 1 ? 'batch_restore_transactions' : 'restore_transaction',
+        label: '復原還原'
+      });
+      saveDemoState(state);
+      return { ok: true, restoredCount: pairs.length, transactions: restored, undo: audit.undo, actionGroupId: audit.actionGroupId };
+    }
+    const res = await callGasApi('restoreTransactions', { ids: cleanIds });
+    if (res && Array.isArray(res.transactions)) res.transactions = res.transactions.map(normalizeTransactionDateTime);
+    return res;
+  },
+
+  async listTrash(limit = 200) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      const transactions = (state.transactions || [])
+        .map(normalizeDemoTx)
+        .filter((tx) => isDeletedTransaction(tx))
+        .sort((a, b) => String(b.deleted_at).localeCompare(String(a.deleted_at)))
+        .slice(0, limit)
+        .map((tx) => ({ ...tx, purge_eligible: isTrashPurgeEligible(tx, new Date(), 30), retention_days: 30 }));
+      return { ok: true, transactions, trashCount: transactions.length, retentionDays: 30 };
+    }
+    const res = await callGasApi('listTrash', { limit });
+    return {
+      ...res,
+      transactions: (res.transactions || []).map(normalizeTransactionDateTime)
+    };
+  },
+
+  async purgeTrash(ids) {
+    const cleanIds = Array.isArray(ids) ? ids : [ids];
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      const idSet = new Set(cleanIds);
+      const purged = (state.transactions || [])
+        .map(normalizeDemoTx)
+        .filter((tx) => idSet.has(tx.id) && isDeletedTransaction(tx));
+      state.transactions = (state.transactions || []).filter((tx) => !(idSet.has(tx.id) && isDeletedTransaction(tx)));
+      if (purged.length) {
+        state.auditLog = Array.isArray(state.auditLog) ? state.auditLog : [];
+        const groupId = demoId('demo_act');
+        for (const tx of purged) {
+          state.auditLog.push({
+            id: demoId('demo_aud'),
+            occurred_at: demoNowIso(),
+            actor: 'user',
+            action: 'purge_transaction',
+            entity_type: 'transaction',
+            entity_id: tx.id,
+            action_group_id: groupId,
+            before_json: JSON.stringify({
+              merchant: tx.merchant,
+              date: tx.date,
+              category: tx.category,
+              amount_hkd: tx.amount_hkd,
+              source: tx.source,
+              deleted_at: tx.deleted_at
+            }),
+            after_json: JSON.stringify({ purged: true }),
+            undo_expires_at: demoNowIso(),
+            reverted_at: '',
+            details_json: JSON.stringify({ message: '用戶在回收桶明確確認永久清除' })
+          });
+        }
+      }
+      saveDemoState(state);
+      return { ok: true, purgedCount: purged.length };
+    }
+    return await callGasApi('purgeTrash', { ids: cleanIds, confirm: true });
+  },
+
+  async revertActionGroup(actionGroupId) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      state.auditLog = Array.isArray(state.auditLog) ? state.auditLog : [];
+      const entries = state.auditLog.filter((entry) =>
+        entry.action_group_id === actionGroupId && !entry.reverted_at
+      );
+      if (!entries.length) throw new Error('找不到可復原的操作，或已復原');
+      if (entries.some((entry) => entry.action === 'purge_transaction')) {
+        throw new Error('永久清除不可復原');
+      }
+      if (entries.some((entry) => entry.undo_expires_at && new Date(entry.undo_expires_at).getTime() < Date.now())) {
+        throw new Error('此操作已超過可復原期限');
+      }
+      const pairs = [];
+      const transactions = [];
+      for (const entry of entries.slice().reverse()) {
+        const idx = state.transactions.findIndex((tx) => tx.id === entry.entity_id);
+        if (idx === -1) throw new Error(`找不到要復原的帳目：${entry.entity_id}`);
+        const current = normalizeDemoTx(state.transactions[idx]);
+        const before = parseDemoJson(entry.before_json);
+        const after = parseDemoJson(entry.after_json);
+        for (const [field, afterValue] of Object.entries(after)) {
+          if (field === 'purged') continue;
+          const currentValue = current[field] ?? '';
+          const equal = String(currentValue) === String(afterValue ?? '') ||
+            (currentValue !== '' && afterValue !== '' && Number(currentValue) === Number(afterValue));
+          if (!equal) throw new Error(`帳目已有後續修改，未能安全復原：${current.merchant || entry.entity_id}`);
+        }
+        const restoredRaw = entry.action === 'create_transaction' && !Object.keys(before).length
+          ? { ...current, deleted_at: demoNowIso(), deleted_by: 'undo_create' }
+          : { ...current, ...before };
+        const restored = touchDemoTx(current, restoredRaw);
+        state.transactions[idx] = restored;
+        pairs.push({ before: current, after: restored });
+        transactions.push(restored);
+      }
+      const revertedAt = demoNowIso();
+      for (const entry of entries) entry.reverted_at = revertedAt;
+      const audit = recordDemoAuditPairs(state, pairs, {
+        action: 'revert_action_group',
+        label: '再次套用'
+      });
+      saveDemoState(state);
+      return { ok: true, revertedCount: entries.length, transactions, undo: audit.undo, actionGroupId: audit.actionGroupId };
+    }
+    const res = await callGasApi('revertActionGroup', { actionGroupId });
+    if (res && Array.isArray(res.transactions)) res.transactions = res.transactions.map(normalizeTransactionDateTime);
+    return res;
+  },
+
+  async listAuditLog(limit = 100) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      const entries = (state.auditLog || [])
+        .slice(-limit)
+        .reverse()
+        .map((entry) => ({
+          id: entry.id,
+          occurred_at: entry.occurred_at,
+          actor: entry.actor,
+          action: entry.action,
+          entity_type: entry.entity_type,
+          entity_id: entry.entity_id,
+          action_group_id: entry.action_group_id,
+          before: parseDemoJson(entry.before_json),
+          after: parseDemoJson(entry.after_json),
+          undo_expires_at: entry.undo_expires_at,
+          reverted_at: entry.reverted_at,
+          details: parseDemoJson(entry.details_json)
+        }));
+      return { ok: true, entries };
+    }
+    return await callGasApi('listAuditLog', { limit });
+  },
+
+  async getAutomationHealth() {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const state = loadDemoState();
+      return { ok: true, ...demoHealthPayload(state) };
+    }
+    return await callGasApi('getAutomationHealth', {});
   },
 
   async saveBudgets(budgets) {
@@ -607,7 +1026,16 @@ export const LedgerApi = {
   async syncGmail() {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
-      return { added: 0, merged: 0, message: 'Demo 模式無需同步 Gmail，可於設定切換至 Live 模式。' };
+      const state = loadDemoState();
+      state.lastGmailSync = demoNowIso();
+      recordDemoAutomationEvent(state, {
+        source: 'gmail',
+        event_type: 'sync_completed',
+        skipped_count: 0,
+        details: { stage: 'demo_gmail_sync_completed' }
+      });
+      saveDemoState(state);
+      return { added: 0, merged: 0, skipped: 0, failed: 0, message: 'Demo 模式已更新 Gmail 健康狀態示範。' };
     }
     return await callGasApi('syncGmail', {});
   },
@@ -740,7 +1168,7 @@ export const LedgerApi = {
       const totalAllocated = Math.round(allocations.reduce((acc, a) => acc + a.amount, 0) * 100) / 100;
       let incomingIdx = -1;
       if (incomingTxId) {
-        incomingIdx = state.transactions.findIndex((t) => t.id === incomingTxId);
+        incomingIdx = state.transactions.findIndex((t) => t.id === incomingTxId && !isDeletedTransaction(t));
         if (incomingIdx === -1) throw new Error('找不到收款入帳紀錄');
         const maxInc = Number(state.transactions[incomingIdx].amount_hkd) || 0;
         if (totalAllocated > maxInc + 0.01) {
@@ -749,10 +1177,12 @@ export const LedgerApi = {
       }
 
       const updatedTransactions = [];
+      const auditPairs = [];
       for (const alloc of allocations) {
-        const tIdx = state.transactions.findIndex((t) => t.id === alloc.txId);
+        const tIdx = state.transactions.findIndex((t) => t.id === alloc.txId && !isDeletedTransaction(t));
         if (tIdx === -1) throw new Error(`找不到待結算帳目: ${alloc.txId}`);
-        const target = { ...state.transactions[tIdx] };
+        const targetBefore = normalizeDemoTx(state.transactions[tIdx]);
+        const target = { ...targetBefore };
         const gross = Number(target.amount_hkd) || 0;
         const nextRec = Math.min(gross, Math.round(((Math.max(0, Number(target.recovered_hkd) || 0)) + alloc.amount) * 100) / 100);
         target.recovered_hkd = nextRec;
@@ -761,13 +1191,16 @@ export const LedgerApi = {
           const prevLinks = parseLinkedAllocations(target.linked_tx_id);
           target.linked_tx_id = formatLinkedAllocations([...prevLinks, { txId: incomingTxId, amount: alloc.amount }]);
         }
-        state.transactions[tIdx] = target;
-        updatedTransactions.push(target);
+        const normalizedTarget = touchDemoTx(targetBefore, target);
+        state.transactions[tIdx] = normalizedTarget;
+        updatedTransactions.push(normalizedTarget);
+        auditPairs.push({ before: targetBefore, after: normalizedTarget });
       }
 
       let incomingTransaction = null;
       if (incomingIdx !== -1) {
-        const inc = { ...state.transactions[incomingIdx] };
+        const incBefore = normalizeDemoTx(state.transactions[incomingIdx]);
+        const inc = { ...incBefore };
         const prevIncLinks = parseLinkedAllocations(inc.linked_tx_id);
         inc.type = 'transfer';
         inc.category = '內部轉帳';
@@ -775,14 +1208,19 @@ export const LedgerApi = {
         inc.linked_tx_id = formatLinkedAllocations([...prevIncLinks, ...allocations]);
         const baseNote = String(inc.note || '').trim();
         inc.note = baseNote ? (baseNote.includes('已結算 AA 拆帳') ? baseNote : `${baseNote} · 已結算 AA 拆帳`) : '已結算 AA 拆帳';
-        state.transactions[incomingIdx] = inc;
-        incomingTransaction = inc;
-        updatedTransactions.push(inc);
+        incomingTransaction = touchDemoTx(incBefore, inc);
+        state.transactions[incomingIdx] = incomingTransaction;
+        updatedTransactions.push(incomingTransaction);
+        auditPairs.push({ before: incBefore, after: incomingTransaction });
       }
 
       // Note: Do NOT learn MerchantRules during AA settlement.
+      const audit = recordDemoAuditPairs(state, auditPairs, {
+        action: 'settle_split',
+        label: '復原 AA 結算'
+      });
       saveDemoState(state);
-      return { ok: true, updatedTransactions, incomingTransaction };
+      return { ok: true, updatedTransactions, incomingTransaction, undo: audit.undo, actionGroupId: audit.actionGroupId };
     }
 
     const res = await callGasApi('settleSplit', payload);
@@ -796,6 +1234,17 @@ export const LedgerApi = {
   async parseReceiptImage({ imageBase64, mimeType = 'image/jpeg' } = {}) {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live' || !cfg.gasUrl) {
+      try {
+        const state = loadDemoState();
+        recordDemoAutomationEvent(state, {
+          source: 'receipt_ocr',
+          event_type: 'failed',
+          status: 'failed',
+          error_code: 'Demo 模式未啟用收據 OCR',
+          details: { stage: 'demo_receipt_ocr_unavailable' }
+        });
+        saveDemoState(state);
+      } catch (_) {}
       throw new Error('收據 OCR 僅支援 Live Google Sheets 模式（需設定 GEMINI_API_KEY）');
     }
     const res = await callGasApi(

@@ -46,6 +46,9 @@ async function loadInitialData() {
     state.fxRates = data.fxRates || getDefaultFxRates();
     state.notifications = data.notifications || getDefaultNotificationSettings();
     state.capabilities = data.capabilities || { hasGemini: false };
+    state.automationHealth = data.automationHealth || null;
+    state.trashCount = Number(data.trashCount) || 0;
+    state.lastSync = data.lastSync || '';
     state.loadedSince = data.loadedSince || '';
     state.hasOlderTransactions = Boolean(data.hasOlderTransactions);
     updateTopbarChrome();

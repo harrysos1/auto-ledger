@@ -1,5 +1,5 @@
 import { getActiveCategories, getAllCategories, renderIconByKey, setRuntimeCategories } from '../config.js';
-import { computeRangeStats, normalizeTagsString, normalizeTaxReserveConfig } from '../parser-core.js';
+import { computeRangeStats, isDeletedTransaction, normalizeTagsString, normalizeTaxReserveConfig } from '../parser-core.js';
 import {
   LedgerApi,
   getDefaultNotificationSettings,
@@ -20,12 +20,20 @@ import {
   state,
   updateTopbarChrome
 } from '../state.js';
-import { openConfirmModal, openRuleModal } from '../components/modals.js';
+import {
+  formatRelativeTime,
+  openAuditLogModal,
+  openAutomationHealthModal,
+  openConfirmModal,
+  openRuleModal,
+  openTrashModal
+} from '../components/modals.js';
 import { openAccountModal, openCategoryModal } from '../components/m3-modals.js';
 
 function getExportFilteredRows() {
   const { start, end, category, includeTransfers } = state.exportRange;
   return state.transactions.filter((t) => {
+    if (isDeletedTransaction(t)) return false;
     const d = t.date || '';
     if (start && d < start) return false;
     if (end && d > end) return false;
@@ -113,6 +121,30 @@ export function renderSettings(root) {
           <button id="btn-reset-demo" class="btn btn-sm" type="button">重設 Demo 資料</button>
           ${cfg.pinHash ? '<button id="btn-clear-pin" class="btn btn-sm btn-danger" type="button">清除 PIN 鎖</button>' : ''}
         </div>
+      </div>
+    </div>
+
+
+    <!-- Milestone 6.1 Trust Foundation -->
+    <div class="card" style="margin-top:18px;">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">自動入帳健康、回收桶與操作紀錄</h3>
+          <span class="card-subtitle">
+            ${state.automationHealth
+              ? `目前狀態：${state.automationHealth.overallStatus === 'healthy' ? '正常' : state.automationHealth.overallStatus === 'error' ? '異常' : state.automationHealth.overallStatus === 'warning' ? '需要注意' : '未有足夠紀錄'} · Gmail ${escapeHtml(formatRelativeTime(state.automationHealth.lastGmailSync))}同步`
+              : '查看 Gmail、Apple Wallet、SMS、固定排程、OCR 同 Telegram 狀態'}
+          </span>
+        </div>
+        <span class="tag aa num">回收桶 ${Number(state.trashCount) || 0} 筆</span>
+      </div>
+      <p style="margin:0 0 14px;font-size:13px;line-height:1.6;color:var(--text-secondary);">
+        一般刪除只會移至回收桶，保留至少 30 日；系統不會自動永久刪除。重要修改會寫入 Audit Log，可用 Undo 復原。
+      </p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <button id="btn-open-health" class="btn btn-primary" type="button">自動入帳健康中心</button>
+        <button id="btn-open-trash" class="btn" type="button">回收桶 (${Number(state.trashCount) || 0})</button>
+        <button id="btn-open-audit" class="btn" type="button">操作紀錄／Audit Log</button>
       </div>
     </div>
 
@@ -418,6 +450,10 @@ export function renderSettings(root) {
       </div>
     </div>
   `;
+
+  document.getElementById('btn-open-health').addEventListener('click', () => openAutomationHealthModal());
+  document.getElementById('btn-open-trash').addEventListener('click', () => openTrashModal());
+  document.getElementById('btn-open-audit').addEventListener('click', () => openAuditLogModal());
 
   // Export range listeners
   const syncExportCount = () => {

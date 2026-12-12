@@ -3,7 +3,7 @@ import { computeMonthlyStats, computeSplitSummary, generateLocalInsights } from 
 import { LedgerApi } from '../api.js';
 import { renderCategoryDonut, renderDailyTrendChart } from '../charts.js';
 import { escapeHtml, renderCurrentView, setView, shiftMonth, showToast, state } from '../state.js';
-import { openTriageModal } from '../components/modals.js';
+import { formatRelativeTime, openAutomationHealthModal, openTriageModal } from '../components/modals.js';
 
 function renderSavingsRing(savingsRate) {
   const clamped = Math.max(0, Math.min(100, savingsRate));
@@ -50,6 +50,23 @@ export function renderOverview(root) {
     state.liveInsights && state.liveInsights.yearMonth === state.yearMonth
       ? state.liveInsights.items
       : generateLocalInsights(stats, prevStats, state.transactions, state.budgets);
+
+  const health = state.automationHealth;
+  const gmailHealth = health && Array.isArray(health.sources)
+    ? health.sources.find((source) => source.source === 'gmail')
+    : null;
+  const healthProblem = health && (health.overallStatus === 'error' || health.overallStatus === 'warning');
+  const healthStrip = health ? `
+    <button id="btn-automation-health" class="automation-health-strip health-${escapeHtml(health.overallStatus || 'unknown')}" type="button">
+      <span class="health-dot" aria-hidden="true"></span>
+      <span class="automation-health-text">
+        ${healthProblem
+          ? `<strong>${escapeHtml(gmailHealth && (gmailHealth.status === 'error' || gmailHealth.status === 'warning') ? gmailHealth.message : '自動入帳需要注意')}</strong> · 查看原因`
+          : `<strong>${health.overallStatus === 'healthy' ? '自動入帳正常' : '自動入帳狀態未明'}</strong> · Gmail ${escapeHtml(formatRelativeTime(health.lastGmailSync))}同步 · 上一筆交易 ${escapeHtml(formatRelativeTime(health.lastTransactionAt))}${stats.needsReviewCount ? ` · ${stats.needsReviewCount} 筆待核對` : ''}`}
+      </span>
+      <span class="automation-health-chevron" aria-hidden="true">›</span>
+    </button>
+  ` : '';
 
   const reviewBanner =
     stats.needsReviewCount > 0
@@ -101,6 +118,7 @@ export function renderOverview(root) {
     .sort((a, b) => b.realPct - a.realPct);
 
   root.innerHTML = `
+    ${healthStrip}
     ${reviewBanner}
     <div class="bento-hero">
       <div class="card hero-card">
@@ -254,6 +272,10 @@ export function renderOverview(root) {
       setView('analytics');
     });
   }
+
+  document.getElementById('btn-automation-health')?.addEventListener('click', () => {
+    openAutomationHealthModal();
+  });
 
   document.getElementById('btn-triage-inbox')?.addEventListener('click', () => {
     openTriageModal();

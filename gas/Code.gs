@@ -19,7 +19,9 @@ const SHEETS = {
   RECURRING: 'Recurring',
   SETTINGS: 'Settings',
   ACCOUNTS: 'Accounts',
-  CATEGORIES: 'Categories'
+  CATEGORIES: 'Categories',
+  AUTOMATION_EVENTS: 'AutomationEvents',
+  AUDIT_LOG: 'AuditLog'
 };
 
 const CATEGORIES = [
@@ -32,7 +34,23 @@ const TX_REQUIRED_HEADERS = [
   'category', 'amount_orig', 'currency', 'fx_rate', 'amount_hkd',
   'my_share_hkd', 'recovered_hkd', 'payment_method', 'status', 'note',
   'dedup_key', 'source_ref',
-  'split_with', 'linked_tx_id', 'tags', 'split_expected_hkd'
+  'split_with', 'linked_tx_id', 'tags', 'split_expected_hkd',
+  'deleted_at', 'deleted_by', 'classification_source', 'classification_confidence',
+  'classification_reason', 'created_at', 'updated_at', 'row_version',
+  'merged_into_id', 'refund_of_tx_id', 'category_allocations_json',
+  'attachment_refs_json', 'client_mutation_id'
+];
+
+const AUTOMATION_EVENT_HEADERS = [
+  'id', 'occurred_at', 'source', 'event_type', 'status', 'tx_id',
+  'source_ref_hash', 'added_count', 'merged_count', 'skipped_count',
+  'duration_ms', 'error_code', 'details_json'
+];
+
+const AUDIT_LOG_HEADERS = [
+  'id', 'occurred_at', 'actor', 'action', 'entity_type', 'entity_id',
+  'action_group_id', 'before_json', 'after_json', 'undo_expires_at',
+  'reverted_at', 'details_json'
 ];
 
 const ACCOUNT_HEADERS = [
@@ -344,6 +362,7 @@ function findDuplicateTransaction(incoming, existingList, options) {
     if (!item) continue;
 
     if (incoming.source_ref && item.source_ref && incoming.source_ref === item.source_ref) return item;
+    if (isDeletedTransaction(item)) continue;
     if (isNaN(incTime) || isNaN(incAmt)) continue;
 
     const itemAmt = Number(item.amount_hkd);
@@ -398,7 +417,7 @@ function personalNetHkd(t) {
 
 /** Signed contribution to consumption spend: expense = +net, refund = -net, others = 0. */
 function spendContributionHkd(t) {
-  if (!t) return 0;
+  if (!t || isDeletedTransaction(t)) return 0;
   if (t.type === 'expense') return personalNetHkd(t);
   if (t.type === 'refund') return -personalNetHkd(t);
   return 0;
@@ -414,7 +433,7 @@ function summarizeNetSpend(transactions, yearMonth, category) {
   let total = 0;
   for (let i = 0; i < list.length; i++) {
     const t = list[i];
-    if (!t || String(t.date || '').indexOf(yearMonth) !== 0) continue;
+    if (!t || isDeletedTransaction(t) || String(t.date || '').indexOf(yearMonth) !== 0) continue;
     if (category && t.category !== category) continue;
     const delta = spendContributionHkd(t);
     if (!delta) continue;
@@ -765,6 +784,316 @@ function evaluateSimpleMath(raw) {
   return Math.round(result * 100) / 100;
 }
 
+
+
+
+/* ==================== Milestone 6.1 Trust Foundation ==================== */
+
+function isDeletedTransaction(tx) {
+  return Boolean(tx && String(tx.deleted_at || '').trim());
+}
+
+function activeTransactions(transactions) {
+  return (Array.isArray(transactions) ? transactions : []).filter(function (tx) {
+    return tx && !isDeletedTransaction(tx);
+  });
+}
+
+function isTrashPurgeEligible(tx, now, retentionDays) {
+  if (!isDeletedTransaction(tx)) return false;
+  var deletedMs = new Date(tx.deleted_at).getTime();
+  var nowMs = now ? new Date(now).getTime() : Date.now();
+  var days = retentionDays === undefined || retentionDays === null ? 30 : Number(retentionDays);
+  if (isNaN(deletedMs) || isNaN(nowMs) || !(days >= 0)) return false;
+  return nowMs - deletedMs >= days * 86400000;
+}
+
+function formatClassificationMeta(tx) {
+  var source = String((tx && tx.classification_source) || '').trim();
+  var labels = {
+    merchant_rule: '商戶規則',
+    gemini: 'Gemini AI',
+    fallback: '未識別／兜底分類',
+    manual: '手動分類',
+    shortcut_hint: '捷徑提示',
+    recurring: '固定排程',
+    import: '匯入資料'
+  };
+  var rawConfidence = tx ? tx.classification_confidence : '';
+  var confidence = rawConfidence === '' || rawConfidence === null || rawConfidence === undefined
+    ? null
+    : Number(rawConfidence);
+  if (confidence !== null && (isNaN(confidence) || !isFinite(confidence))) confidence = null;
+  if (confidence !== null) confidence = Math.max(0, Math.min(1, confidence));
+  var reason = String((tx && tx.classification_reason) || '').trim();
+  var label = source ? (labels[source] || source) : '舊紀錄／未記錄';
+  var parts = [label];
+  if (confidence !== null) parts.push('信心度 ' + Math.round(confidence * 100) + '%');
+  if (reason) parts.push(reason);
+  return {
+    source: source,
+    label: label,
+    confidence: confidence,
+    reason: reason,
+    display: parts.join(' · ')
+  };
+}
+
+var AUDIT_SENSITIVE_KEYS_ = {
+  token: 1, api_token: 1, ingest_token: 1, bot_token: 1, chat_id: 1,
+  password: 1, pin: 1, pin_hash: 1, api_key: 1, gemini_api_key: 1,
+  imagebase64: 1, image_base64: 1, raw_text: 1, sms: 1, body: 1
+};
+
+function auditValueEqual_(a, b) {
+  if (a === b) return true;
+  var aEmpty = a === '' || a === null || a === undefined;
+  var bEmpty = b === '' || b === null || b === undefined;
+  if (aEmpty && bEmpty) return true;
+  if (typeof a === 'number' || typeof b === 'number') {
+    var na = Number(a);
+    var nb = Number(b);
+    if (!isNaN(na) && !isNaN(nb) && na === nb) return true;
+  }
+  return String(a) === String(b);
+}
+
+function buildAuditDiff(before, after, fields) {
+  var beforeObj = before || {};
+  var afterObj = after || {};
+  var keys = Array.isArray(fields) && fields.length ? fields.slice() : [];
+  if (!keys.length) {
+    var seen = {};
+    Object.keys(beforeObj).concat(Object.keys(afterObj)).forEach(function (key) {
+      if (!seen[key]) { seen[key] = 1; keys.push(key); }
+    });
+  }
+  var beforeDiff = {};
+  var afterDiff = {};
+  var changedFields = [];
+  keys.forEach(function (key) {
+    if (AUDIT_SENSITIVE_KEYS_[String(key).toLowerCase()]) return;
+    if (key === 'updated_at' || key === 'row_version') return;
+    if (!auditValueEqual_(beforeObj[key], afterObj[key])) {
+      beforeDiff[key] = beforeObj[key] === undefined ? '' : beforeObj[key];
+      afterDiff[key] = afterObj[key] === undefined ? '' : afterObj[key];
+      changedFields.push(key);
+    }
+  });
+  return { before: beforeDiff, after: afterDiff, changedFields: changedFields };
+}
+
+function automationSourceKey_(source) {
+  var s = String(source || '').trim().toLowerCase();
+  if (s === 'gmail' || s === 'email' || s === 'fps' || s === 'payme') return 'gmail';
+  if (s === 'apple_wallet' || s === 'wallet_notification' || s === 'apple_pay' || s === 'octopus' || s === 'shortcut') return 'apple_wallet';
+  if (s === 'sms' || s === 'raw_text' || s === 'raw') return 'sms';
+  if (s === 'recurring') return 'recurring';
+  if (s === 'manual') return 'manual';
+  if (s === 'receipt_ocr' || s === 'ocr') return 'receipt_ocr';
+  if (s === 'telegram') return 'telegram';
+  return s || 'unknown';
+}
+
+function automationTxSourceKey_(tx) {
+  var s = String((tx && tx.source) || '').trim().toLowerCase();
+  if (s === 'email' || s === 'fps' || s === 'payme') return 'gmail';
+  if (s === 'apple_pay' || s === 'octopus') return 'apple_wallet';
+  if (s === 'sms') return 'sms';
+  if (s === 'recurring') return 'recurring';
+  if (s === 'manual') return 'manual';
+  return '';
+}
+
+function parseAutomationTime_(value) {
+  if (!value) return 0;
+  var ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  return isNaN(ms) ? 0 : ms;
+}
+
+function automationIso_(ms) {
+  return ms > 0 ? new Date(ms).toISOString() : '';
+}
+
+function computeAutomationHealth(input) {
+  var opts = input || {};
+  var events = Array.isArray(opts.events) ? opts.events : [];
+  var transactions = activeTransactions(opts.transactions || []);
+  var nowMs = parseAutomationTime_(opts.now) || Date.now();
+  var dayAgo = nowMs - 86400000;
+  var defs = [
+    { source: 'gmail', label: 'Gmail 銀行電郵', expected: '每 10 分鐘', action: '重新同步 Gmail；如持續失敗，檢查 Apps Script trigger 同 Gmail 授權。' },
+    { source: 'apple_wallet', label: 'Apple Wallet／捷徑', expected: '有消費時', action: '檢查 iPhone 捷徑自動化是否仍然啟用；長時間無消費不代表故障。' },
+    { source: 'sms', label: 'SMS／原始文字', expected: '有通知時', action: '檢查 iPhone 訊息捷徑；長時間無通知不代表故障。' },
+    { source: 'recurring', label: '每月固定排程', expected: '每日檢查', action: '檢查 Apps Script 每日 trigger 同固定排程設定。' },
+    { source: 'manual', label: '手動記帳', expected: '手動', action: '可直接用快速補記新增帳目。' },
+    { source: 'receipt_ocr', label: '收據 OCR', expected: '手動掃描時', action: '檢查 Gemini 設定，或改用手動輸入。' },
+    { source: 'telegram', label: 'Telegram 通知', expected: '有新帳目時', action: '檢查 Telegram Bot Token、Chat ID 同通知開關。' }
+  ];
+  var bySource = {};
+  defs.forEach(function (def) {
+    bySource[def.source] = {
+      source: def.source,
+      label: def.label,
+      expected: def.expected,
+      status: 'unknown',
+      lastSeenAt: '',
+      lastSuccessAt: '',
+      lastTransactionAt: '',
+      lastFailureAt: '',
+      lastFailure: '',
+      created24h: 0,
+      merged24h: 0,
+      skipped24h: 0,
+      failed24h: 0,
+      message: '',
+      action: def.action,
+      _lastSeenMs: 0,
+      _lastSuccessMs: 0,
+      _lastTxMs: 0,
+      _lastFailureMs: 0
+    };
+  });
+
+  events.forEach(function (event) {
+    if (!event) return;
+    var key = automationSourceKey_(event.source);
+    var bucket = bySource[key];
+    if (!bucket) return;
+    var occurredMs = parseAutomationTime_(event.occurred_at || event.created_at || event.timestamp);
+    if (!occurredMs) return;
+    var type = String(event.event_type || '').trim().toLowerCase();
+    var status = String(event.status || '').trim().toLowerCase();
+    var isFailure = status === 'failed' || status === 'error' || type === 'failed' || type === 'sync_failed';
+    var isSuccess = !isFailure && (
+      status === 'success' || status === 'completed' || status === 'ok' ||
+      type === 'created' || type === 'merged' || type === 'upgraded' ||
+      type === 'skipped' || type === 'sync_completed' || type === 'received'
+    );
+    if (occurredMs > bucket._lastSeenMs) bucket._lastSeenMs = occurredMs;
+    if (isSuccess && occurredMs > bucket._lastSuccessMs) bucket._lastSuccessMs = occurredMs;
+    if ((type === 'created' || type === 'upgraded' || event.tx_id) && occurredMs > bucket._lastTxMs) {
+      bucket._lastTxMs = occurredMs;
+    }
+    if (isFailure && occurredMs >= bucket._lastFailureMs) {
+      bucket._lastFailureMs = occurredMs;
+      var details = event.details_json || event.details || '';
+      var detailText = '';
+      if (details && typeof details === 'object') {
+        detailText = String(details.message || details.reason || details.stage || '');
+      } else if (typeof details === 'string' && details) {
+        try {
+          var parsedDetails = JSON.parse(details);
+          detailText = String(parsedDetails.message || parsedDetails.reason || parsedDetails.stage || '');
+        } catch (e) {
+          detailText = details.slice(0, 160);
+        }
+      }
+      bucket.lastFailure = String(event.error_code || detailText || '最近一次處理失敗').slice(0, 200);
+    }
+    if (occurredMs >= dayAgo) {
+      if (type === 'created' || type === 'upgraded') bucket.created24h += 1;
+      else if (type === 'merged') bucket.merged24h += 1;
+      else if (type === 'skipped') bucket.skipped24h += 1;
+      if (isFailure) bucket.failed24h += 1;
+    }
+  });
+
+  var lastTransactionMs = 0;
+  var needsReviewCount = 0;
+  var pendingOctopusCount = 0;
+  transactions.forEach(function (tx) {
+    if (tx.status === 'needs_review') needsReviewCount += 1;
+    if (tx.source === 'octopus' && Number(tx.amount_hkd) === 0 && tx.status === 'needs_review') {
+      pendingOctopusCount += 1;
+    }
+    var txMs = parseAutomationTime_(tx.created_at || tx.timestamp || tx.date);
+    if (txMs > lastTransactionMs) lastTransactionMs = txMs;
+    var key = automationTxSourceKey_(tx);
+    if (key && bySource[key] && txMs > bySource[key]._lastTxMs) {
+      bySource[key]._lastTxMs = txMs;
+      if (txMs > bySource[key]._lastSeenMs) bySource[key]._lastSeenMs = txMs;
+    }
+  });
+
+  var gmailSyncMs = parseAutomationTime_(opts.lastGmailSync);
+  if (gmailSyncMs > bySource.gmail._lastSuccessMs) bySource.gmail._lastSuccessMs = gmailSyncMs;
+  if (gmailSyncMs > bySource.gmail._lastSeenMs) bySource.gmail._lastSeenMs = gmailSyncMs;
+
+  defs.forEach(function (def) {
+    var b = bySource[def.source];
+    var successAgeMin = b._lastSuccessMs ? (nowMs - b._lastSuccessMs) / 60000 : Infinity;
+    var seenAgeMin = b._lastSeenMs ? (nowMs - b._lastSeenMs) / 60000 : Infinity;
+    var failedAfterSuccess = b._lastFailureMs > 0 && b._lastFailureMs > b._lastSuccessMs;
+
+    if (def.source === 'gmail') {
+      if (!b._lastSuccessMs) {
+        b.status = b._lastFailureMs ? 'error' : 'unknown';
+        b.message = b._lastFailureMs ? 'Gmail 同步曾失敗，尚未有成功紀錄' : '尚未有 Gmail 成功同步紀錄';
+      } else if (successAgeMin > 120) {
+        b.status = 'error';
+        b.message = 'Gmail 已超過 2 小時未成功同步';
+      } else if (successAgeMin > 30 || failedAfterSuccess) {
+        b.status = 'warning';
+        b.message = failedAfterSuccess ? 'Gmail 最近一次同步失敗' : 'Gmail 已超過 30 分鐘未成功同步';
+      } else {
+        b.status = 'healthy';
+        b.message = 'Gmail 同步正常';
+      }
+    } else if (def.source === 'recurring') {
+      if (!b._lastSuccessMs) {
+        b.status = b._lastFailureMs ? 'warning' : 'unknown';
+        b.message = b._lastFailureMs ? '固定排程檢查曾失敗' : '尚未有固定排程成功檢查紀錄';
+      } else if (successAgeMin > 36 * 60 || failedAfterSuccess) {
+        b.status = 'warning';
+        b.message = failedAfterSuccess ? '固定排程最近一次檢查失敗' : '固定排程已超過 36 小時未成功檢查';
+      } else {
+        b.status = 'healthy';
+        b.message = '固定排程檢查正常';
+      }
+    } else if (failedAfterSuccess) {
+      b.status = 'warning';
+      b.message = def.label + '最近一次處理失敗';
+    } else if (!b._lastSeenMs) {
+      b.status = 'unknown';
+      b.message = '尚未收到' + def.label + '事件';
+    } else if (seenAgeMin > 7 * 24 * 60) {
+      b.status = 'idle';
+      b.message = def.label + '一段時間無新事件；無交易時屬正常';
+    } else {
+      b.status = 'healthy';
+      b.message = def.label + '最近運作正常';
+    }
+
+    b.lastSeenAt = automationIso_(b._lastSeenMs);
+    b.lastSuccessAt = automationIso_(b._lastSuccessMs);
+    b.lastTransactionAt = automationIso_(b._lastTxMs);
+    b.lastFailureAt = automationIso_(b._lastFailureMs);
+    delete b._lastSeenMs;
+    delete b._lastSuccessMs;
+    delete b._lastTxMs;
+    delete b._lastFailureMs;
+  });
+
+  var sources = defs.map(function (def) { return bySource[def.source]; });
+  var overallStatus = 'healthy';
+  if (sources.some(function (s) { return s.status === 'error'; })) overallStatus = 'error';
+  else if (sources.some(function (s) { return s.status === 'warning'; })) overallStatus = 'warning';
+  else if (bySource.gmail.status === 'unknown' || bySource.recurring.status === 'unknown') overallStatus = 'unknown';
+
+  return {
+    generatedAt: automationIso_(nowMs),
+    mode: String(opts.mode || ''),
+    overallStatus: overallStatus,
+    sources: sources,
+    needsReviewCount: needsReviewCount,
+    pendingOctopusCount: pendingOctopusCount,
+    needsActionCount: needsReviewCount,
+    lastTransactionAt: automationIso_(lastTransactionMs),
+    lastGmailSync: automationIso_(gmailSyncMs)
+  };
+}
+
   return {
     FALLBACK_FX_RATES: FALLBACK_FX_RATES,
     SUPPORTED_CURRENCY_CODES: SUPPORTED_CURRENCY_CODES,
@@ -792,7 +1121,13 @@ function evaluateSimpleMath(raw) {
     computePendingSplitHkd: computePendingSplitHkd,
     normalizeOcrDraft: normalizeOcrDraft,
     normalizeTaxReserveConfig: normalizeTaxReserveConfig,
-    evaluateSimpleMath: evaluateSimpleMath
+    evaluateSimpleMath: evaluateSimpleMath,
+    isDeletedTransaction: isDeletedTransaction,
+    activeTransactions: activeTransactions,
+    isTrashPurgeEligible: isTrashPurgeEligible,
+    formatClassificationMeta: formatClassificationMeta,
+    buildAuditDiff: buildAuditDiff,
+    computeAutomationHealth: computeAutomationHealth
   };
 })();
 /* ==== END SHARED CORE ==== */
@@ -804,6 +1139,10 @@ function setupSpreadsheet() {
 
   const txSheet = ensureSheet_(ss, SHEETS.TX, TX_REQUIRED_HEADERS, '#0F172A');
   ensureColumns_(txSheet, TX_REQUIRED_HEADERS, '#0F172A');
+  ensureSheet_(ss, SHEETS.AUTOMATION_EVENTS, AUTOMATION_EVENT_HEADERS, '#155E75');
+  ensureColumns_(ss.getSheetByName(SHEETS.AUTOMATION_EVENTS), AUTOMATION_EVENT_HEADERS, '#155E75');
+  ensureSheet_(ss, SHEETS.AUDIT_LOG, AUDIT_LOG_HEADERS, '#713F12');
+  ensureColumns_(ss.getSheetByName(SHEETS.AUDIT_LOG), AUDIT_LOG_HEADERS, '#713F12');
 
   const ruleHeaders = [
     'id', 'pattern', 'match_type', 'category', 'type', 'normalized_name', 'hit_count', 'updated_at'
@@ -965,6 +1304,274 @@ function ensureColumns_(sheet, requiredHeaders, headerBg) {
   return existing.concat(missing);
 }
 
+/* ==================== Milestone 6.1 Trust Foundation ==================== */
+
+let TRUST_FOUNDATION_READY_ = false;
+let TELEGRAM_EVENT_CONTEXT_ = '';
+
+function ensureTrustFoundation_() {
+  if (TRUST_FOUNDATION_READY_) return;
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const txSheet = ensureSheet_(ss, SHEETS.TX, TX_REQUIRED_HEADERS, '#0F172A');
+  ensureColumns_(txSheet, TX_REQUIRED_HEADERS, '#0F172A');
+  const eventSheet = ensureSheet_(ss, SHEETS.AUTOMATION_EVENTS, AUTOMATION_EVENT_HEADERS, '#155E75');
+  ensureColumns_(eventSheet, AUTOMATION_EVENT_HEADERS, '#155E75');
+  const auditSheet = ensureSheet_(ss, SHEETS.AUDIT_LOG, AUDIT_LOG_HEADERS, '#713F12');
+  ensureColumns_(auditSheet, AUDIT_LOG_HEADERS, '#713F12');
+  TRUST_FOUNDATION_READY_ = true;
+}
+
+function nowHkt_() {
+  return formatTimestampHkt_(new Date());
+}
+
+function addDaysHkt_(dateObj, days) {
+  return formatTimestampHkt_(new Date(dateObj.getTime() + days * 86400000));
+}
+
+function hashSourceRef_(sourceRef) {
+  const raw = String(sourceRef || '').trim();
+  if (!raw) return '';
+  try {
+    const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, raw, Utilities.Charset.UTF_8);
+    return bytes.map(function (b) {
+      const v = b < 0 ? b + 256 : b;
+      return ('0' + v.toString(16)).slice(-2);
+    }).join('').slice(0, 32);
+  } catch (e) {
+    let h1 = 2166136261;
+    let h2 = 5381;
+    for (let i = 0; i < raw.length; i++) {
+      h1 ^= raw.charCodeAt(i);
+      h1 = Math.imul(h1, 16777619);
+      h2 = ((h2 << 5) + h2 + raw.charCodeAt(i)) | 0;
+    }
+    return ('00000000' + (h1 >>> 0).toString(16)).slice(-8) + ('00000000' + (h2 >>> 0).toString(16)).slice(-8);
+  }
+}
+
+function sanitizeAutomationDetails_(details) {
+  const input = details && typeof details === 'object' ? details : {};
+  const allowed = [
+    'message', 'reason', 'stage', 'parser', 'kind', 'action', 'category',
+    'confidence', 'added', 'merged', 'skipped', 'failed', 'count'
+  ];
+  const out = {};
+  allowed.forEach(function (key) {
+    if (input[key] === undefined || input[key] === null || input[key] === '') return;
+    if (typeof input[key] === 'number' || typeof input[key] === 'boolean') {
+      out[key] = input[key];
+    } else {
+      out[key] = String(input[key])
+        .replace(/(token|api[_-]?key|password|pin)\s*[:=]\s*\S+/gi, '$1=***')
+        .slice(0, 200);
+    }
+  });
+  return out;
+}
+
+function recordAutomationEvent_(event) {
+  try {
+    ensureTrustFoundation_();
+    const opts = event || {};
+    const row = {
+      id: 'evt_' + Utilities.getUuid().slice(0, 12),
+      occurred_at: opts.occurred_at || nowHkt_(),
+      source: String(opts.source || 'unknown').slice(0, 60),
+      event_type: String(opts.event_type || 'received').slice(0, 60),
+      status: String(opts.status || 'success').slice(0, 30),
+      tx_id: String(opts.tx_id || '').slice(0, 80),
+      source_ref_hash: hashSourceRef_(opts.source_ref || ''),
+      added_count: Number(opts.added_count) || 0,
+      merged_count: Number(opts.merged_count) || 0,
+      skipped_count: Number(opts.skipped_count) || 0,
+      duration_ms: Math.max(0, Math.round(Number(opts.duration_ms) || 0)),
+      error_code: String(opts.error_code || '').replace(/(token|api[_-]?key|password|pin)\s*[:=]\s*\S+/gi, '$1=***').slice(0, 200),
+      details_json: JSON.stringify(sanitizeAutomationDetails_(opts.details || {}))
+    };
+    appendObject_(SHEETS.AUTOMATION_EVENTS, row);
+    return row;
+  } catch (err) {
+    try { console.error('Automation event logging failed:', err.message); } catch (e) {}
+    return null;
+  }
+}
+
+function readRecentObjects_(sheetName, limit) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(sheetName);
+  if (!sheet || sheet.getLastRow() <= 1) return [];
+  const maxRows = Math.max(1, Math.min(2000, Number(limit) || 200));
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  const startRow = Math.max(2, lastRow - maxRows + 1);
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const values = sheet.getRange(startRow, 1, lastRow - startRow + 1, lastCol).getValues();
+  const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
+  const out = [];
+  values.forEach(function (row) {
+    const obj = {};
+    let hasAny = false;
+    headers.forEach(function (header, idx) {
+      if (row[idx] !== '' && row[idx] !== null && row[idx] !== undefined) hasAny = true;
+      obj[header] = normalizeSheetCell_(header, row[idx], ssTz);
+    });
+    if (hasAny) out.push(obj);
+  });
+  return out;
+}
+
+function normalizeTransactionForOutput_(tx) {
+  if (!tx) return tx;
+  const out = Object.assign({}, tx);
+  out.deleted_at = String(out.deleted_at || '');
+  out.deleted_by = String(out.deleted_by || '');
+  out.classification_source = String(out.classification_source || '');
+  out.classification_confidence = out.classification_confidence === '' || out.classification_confidence === undefined || out.classification_confidence === null
+    ? ''
+    : Number(out.classification_confidence);
+  out.classification_reason = String(out.classification_reason || '');
+  out.created_at = String(out.created_at || '');
+  out.updated_at = String(out.updated_at || '');
+  out.row_version = Math.max(1, Number(out.row_version) || 1);
+  out.merged_into_id = String(out.merged_into_id || '');
+  out.refund_of_tx_id = String(out.refund_of_tx_id || '');
+  out.category_allocations_json = String(out.category_allocations_json || '');
+  out.attachment_refs_json = String(out.attachment_refs_json || '');
+  out.client_mutation_id = String(out.client_mutation_id || '');
+  return out;
+}
+
+function touchTransactionMetadata_(before, after, nowValue) {
+  const now = nowValue || nowHkt_();
+  after.created_at = String((before && before.created_at) || after.created_at || (before && before.timestamp) || after.timestamp || now);
+  after.updated_at = now;
+  after.row_version = Math.max(1, Number(before && before.row_version) || 1) + 1;
+  return after;
+}
+
+function makeActionGroupId_() {
+  return 'act_' + Utilities.getUuid().slice(0, 12);
+}
+
+function makeUndoPayload_(actionGroupId, action, label, expiresAt) {
+  if (!actionGroupId) return null;
+  return {
+    actionGroupId: actionGroupId,
+    action: action || '',
+    label: label || '復原',
+    expiresAt: expiresAt || addDaysHkt_(new Date(), 30)
+  };
+}
+
+function appendAuditRows_(rows) {
+  if (!rows || !rows.length) return [];
+  ensureTrustFoundation_();
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.AUDIT_LOG);
+  const headers = ensureColumns_(sheet, AUDIT_LOG_HEADERS, '#713F12');
+  const values = rows.map(function (row) {
+    return headers.map(function (header) { return row[header] !== undefined ? row[header] : ''; });
+  });
+  sheet.getRange(sheet.getLastRow() + 1, 1, values.length, headers.length).setValues(values);
+  return rows;
+}
+
+function recordAuditEntries_(entries) {
+  try {
+    const list = Array.isArray(entries) ? entries : [];
+    if (!list.length) return [];
+    const now = new Date();
+    const occurredAt = formatTimestampHkt_(now);
+    const rows = list.map(function (entry) {
+      const before = entry.before || {};
+      const after = entry.after || {};
+      const diff = entry.diff || SharedCore.buildAuditDiff(before, after);
+      return {
+        id: 'aud_' + Utilities.getUuid().slice(0, 12),
+        occurred_at: occurredAt,
+        actor: String(entry.actor || 'user').slice(0, 60),
+        action: String(entry.action || 'update_transaction').slice(0, 80),
+        entity_type: String(entry.entity_type || 'transaction').slice(0, 60),
+        entity_id: String(entry.entity_id || '').slice(0, 100),
+        action_group_id: String(entry.action_group_id || '').slice(0, 100),
+        before_json: JSON.stringify(diff.before || {}),
+        after_json: JSON.stringify(diff.after || {}),
+        undo_expires_at: entry.undo_expires_at || addDaysHkt_(now, 30),
+        reverted_at: '',
+        details_json: JSON.stringify(sanitizeAutomationDetails_(entry.details || {}))
+      };
+    }).filter(function (row) {
+      return row.before_json !== '{}' || row.after_json !== '{}' || row.action === 'purge_transaction';
+    });
+    return appendAuditRows_(rows);
+  } catch (err) {
+    try { console.error('Audit log writing failed:', err.message); } catch (e) {}
+    return [];
+  }
+}
+
+function auditTransactionPairs_(pairs, options) {
+  const opts = options || {};
+  const groupId = opts.actionGroupId || makeActionGroupId_();
+  const expiresAt = opts.undoExpiresAt || addDaysHkt_(new Date(), 30);
+  const entries = (pairs || []).map(function (pair) {
+    return {
+      actor: opts.actor || 'user',
+      action: opts.action || 'update_transaction',
+      entity_type: 'transaction',
+      entity_id: pair.after.id || pair.before.id,
+      action_group_id: groupId,
+      before: pair.before,
+      after: pair.after,
+      undo_expires_at: expiresAt,
+      details: opts.details || {}
+    };
+  });
+  const rows = recordAuditEntries_(entries);
+  return {
+    actionGroupId: groupId,
+    undo: rows.length ? makeUndoPayload_(groupId, opts.action, opts.label || '復原', expiresAt) : null,
+    auditCount: rows.length
+  };
+}
+
+function parseJsonObject_(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object') return raw;
+  try {
+    const parsed = JSON.parse(String(raw));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function getAutomationHealthPayload_() {
+  ensureTrustFoundation_();
+  const allTx = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+  const events = readRecentObjects_(SHEETS.AUTOMATION_EVENTS, 1000);
+  const health = SharedCore.computeAutomationHealth({
+    events: events,
+    transactions: allTx,
+    lastGmailSync: getSetting_('last_gmail_sync'),
+    now: new Date().toISOString(),
+    mode: 'live'
+  });
+  const trashCount = allTx.filter(function (tx) { return SharedCore.isDeletedTransaction(tx); }).length;
+  return { health: health, trashCount: trashCount, transactions: allTx };
+}
+
+function getAutomationHealth_() {
+  const result = getAutomationHealthPayload_();
+  return {
+    ok: true,
+    automationHealth: result.health,
+    trashCount: result.trashCount,
+    lastSync: getSetting_('last_gmail_sync')
+  };
+}
+
+
 function getAccountsList_() {
   const rows = readObjects_(SHEETS.ACCOUNTS);
   if (!rows.length) {
@@ -1109,7 +1716,7 @@ function getBootstrapCache_(cacheKey) {
     const cache = CacheService.getScriptCache();
     const ver = cache.get('boot_v');
     if (!ver) return null;
-    const prefix = 'boot_' + ver + '_' + cacheKey + '_';
+    const prefix = 'boot_m61_' + ver + '_' + cacheKey + '_';
     const count = Number(cache.get(prefix + 'n')) || 0;
     if (count <= 0) return null;
     const parts = [];
@@ -1138,7 +1745,7 @@ function setBootstrapCache_(cacheKey, obj) {
       chunks.push(raw.slice(i, i + BOOTSTRAP_CACHE_CHUNK_SIZE));
     }
     if (!chunks.length || chunks.length > 25) return;
-    const prefix = 'boot_' + ver + '_' + cacheKey + '_';
+    const prefix = 'boot_m61_' + ver + '_' + cacheKey + '_';
     for (let i = 0; i < chunks.length; i++) {
       cache.put(prefix + i, chunks[i], BOOTSTRAP_CACHE_TTL);
     }
@@ -1165,25 +1772,35 @@ function getTaxReserveConfig_() {
 }
 
 function buildBootstrapPayload_(payload) {
+  ensureTrustFoundation_();
   const opts = payload || {};
   const since = opts.since === 'all'
     ? ''
     : (opts.since ? String(opts.since).slice(0, 10) : defaultBootstrapSince_());
   const cacheKey = since || 'all';
   const cached = getBootstrapCache_(cacheKey);
-  if (cached) return cached;
+  if (cached) {
+    const freshHealth = getAutomationHealthPayload_();
+    cached.automationHealth = freshHealth.health;
+    cached.trashCount = freshHealth.trashCount;
+    cached.lastSync = getSetting_('last_gmail_sync');
+    return cached;
+  }
 
-  const allTx = readObjects_(SHEETS.TX);
+  const healthPayload = getAutomationHealthPayload_();
+  const allTx = SharedCore.activeTransactions(healthPayload.transactions);
   const filteredTx = since
     ? allTx.filter(function (t) { return !t.date || String(t.date) >= since; })
     : allTx;
 
   const result = {
     ok: true,
-    transactions: filteredTx.reverse(),
+    transactions: filteredTx.slice().reverse(),
     loadedSince: cacheKey,
     hasOlderTransactions: filteredTx.length < allTx.length,
     totalTransactionCount: allTx.length,
+    trashCount: healthPayload.trashCount,
+    automationHealth: healthPayload.health,
     rules: readObjects_(SHEETS.RULES),
     budgets: readObjects_(SHEETS.BUDGETS),
     recurring: readObjects_(SHEETS.RECURRING),
@@ -1201,10 +1818,11 @@ function buildBootstrapPayload_(payload) {
 }
 
 function loadTransactionsByRange_(payload) {
+  ensureTrustFoundation_();
   const opts = payload || {};
   const start = opts.start ? String(opts.start).slice(0, 10) : '';
   const end = opts.end ? String(opts.end).slice(0, 10) : '';
-  const allTx = readObjects_(SHEETS.TX);
+  const allTx = SharedCore.activeTransactions(readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_));
   const filtered = allTx.filter(function (t) {
     const d = String(t.date || '');
     if (start && (!d || d < start)) return false;
@@ -1213,13 +1831,14 @@ function loadTransactionsByRange_(payload) {
   });
   return {
     ok: true,
-    transactions: filtered.reverse(),
+    transactions: filtered.slice().reverse(),
     start: start,
     end: end
   };
 }
 
 function routeAction_(action, payload, tokenScope) {
+  if (action !== 'ping') ensureTrustFoundation_();
   switch (action) {
     case 'ping':
       return { ok: true, status: 'connected', scope: tokenScope || 'admin', serverTime: new Date().toISOString() };
@@ -1232,12 +1851,23 @@ function routeAction_(action, payload, tokenScope) {
     case 'addTransaction':
       return addManualTransaction_(payload);
     case 'updateTransaction':
-      return updateTransactionById_(payload.id, payload.updates || {}, !!payload.learnRule);
+      return updateTransactionById_(payload.id, payload.updates || {}, !!payload.learnRule, { actor: 'user', action: payload.auditAction || 'update_transaction', label: payload.undoLabel || '復原修改' });
     case 'batchUpdateTransactions':
-      return batchUpdateTransactions_(payload.ids || [], payload.updates || {}, !!payload.learnRule);
+      return batchUpdateTransactions_(payload.ids || [], payload.updates || {}, !!payload.learnRule, { actor: 'user', action: payload.auditAction || 'batch_update_transactions', label: payload.undoLabel || '復原批量修改' });
     case 'deleteTransaction':
-      deleteById_(SHEETS.TX, payload.id);
-      return { ok: true };
+      return deleteTransaction_(payload.id);
+    case 'restoreTransactions':
+      return restoreTransactions_(payload.ids || (payload.id ? [payload.id] : []));
+    case 'listTrash':
+      return listTrash_(payload || {});
+    case 'purgeTrash':
+      return purgeTrash_(payload || {});
+    case 'revertActionGroup':
+      return revertActionGroup_(payload || {});
+    case 'listAuditLog':
+      return listAuditLog_(payload || {});
+    case 'getAutomationHealth':
+      return getAutomationHealth_();
     case 'batchDeleteTransactions':
       return batchDeleteTransactions_(payload.ids || []);
     case 'saveBudgets':
@@ -1288,34 +1918,76 @@ function routeAction_(action, payload, tokenScope) {
 
 /* ==================== Ingestion, Dedup & Classification ==================== */
 
+function setClassification_(tx, source, confidence, reason) {
+  tx.classification_source = source || 'fallback';
+  const conf = Number(confidence);
+  tx.classification_confidence = isNaN(conf) ? '' : Math.max(0, Math.min(1, conf));
+  tx.classification_reason = String(reason || '').slice(0, 200);
+  return tx;
+}
+
 function classifyIncomingTransaction_(incoming, statusHint) {
   if (incoming.source === 'octopus' && Number(incoming.amount_hkd) === 0) {
     incoming.status = statusHint || 'needs_review';
+    if (!incoming.category) incoming.category = '其他';
+    setClassification_(incoming, 'fallback', 0.4, '八達通待補金額，未能可靠分類');
     return;
   }
 
   // Check MerchantRules first so user-defined transfer/investment rules override income/expense
   const matchedRule = matchRuleOnly_(incoming.merchant, incoming.merchant_raw + ' ' + incoming.note);
 
-  // Classification (MerchantRules -> Gemini -> Fallback)
   if (incoming.type === 'transfer' || (matchedRule && matchedRule.type === 'transfer')) {
     incoming.type = 'transfer';
     incoming.category = '內部轉帳';
     if (matchedRule && matchedRule.normalized_name) incoming.merchant = matchedRule.normalized_name;
     incoming.status = 'auto';
+    if (matchedRule) {
+      setClassification_(incoming, 'merchant_rule', 1, matchedRule.reason);
+    } else {
+      setClassification_(incoming, 'fallback', 0.95, '系統識別為內部轉帳');
+    }
   } else if (incoming.type === 'investment' || (matchedRule && matchedRule.type === 'investment')) {
     incoming.type = 'investment';
     incoming.category = '投資儲蓄';
     if (matchedRule && matchedRule.normalized_name) incoming.merchant = matchedRule.normalized_name;
     incoming.status = 'auto';
+    if (matchedRule) {
+      setClassification_(incoming, 'merchant_rule', 1, matchedRule.reason);
+    } else {
+      setClassification_(incoming, 'fallback', 0.95, '系統識別為投資儲蓄');
+    }
   } else if (incoming.type === 'income') {
     incoming.category = '收入';
     incoming.status = statusHint || 'auto';
-  } else if (!incoming.category) {
-    const cls = classifyTransaction_(incoming.merchant, incoming.merchant_raw + ' ' + incoming.note, incoming.amount_hkd);
+    if (matchedRule && matchedRule.type === 'income') {
+      setClassification_(incoming, 'merchant_rule', 1, matchedRule.reason);
+    } else {
+      setClassification_(incoming, 'fallback', 0.95, '系統識別為收入');
+    }
+  } else if (incoming.category) {
+    if (matchedRule && matchedRule.category === incoming.category) {
+      if (matchedRule.normalized_name) incoming.merchant = matchedRule.normalized_name;
+      setClassification_(incoming, 'merchant_rule', 1, matchedRule.reason);
+    } else if (incoming.classification_source) {
+      setClassification_(
+        incoming,
+        incoming.classification_source,
+        incoming.classification_confidence === '' ? 0.8 : incoming.classification_confidence,
+        incoming.classification_reason || '來源已提供分類提示'
+      );
+    } else if (incoming.source === 'apple_pay' || incoming.source === 'octopus' || incoming.source === 'manual') {
+      setClassification_(incoming, 'shortcut_hint', 0.9, '捷徑／Wallet 提供分類提示：' + incoming.category);
+    } else {
+      setClassification_(incoming, 'fallback', 0.85, '通知內容識別為：' + incoming.category);
+    }
+    if (!incoming.status) incoming.status = statusHint || 'auto';
+  } else {
+    const cls = classifyTransaction_(incoming.merchant, incoming.merchant_raw + ' ' + incoming.note, incoming.amount_hkd, matchedRule);
     incoming.category = cls.category;
     if (cls.normalized_name) incoming.merchant = cls.normalized_name;
     if (cls.type) incoming.type = cls.type;
+    setClassification_(incoming, cls.classification_source, cls.confidence, cls.classification_reason);
     if (statusHint === 'needs_review') {
       incoming.status = 'needs_review';
     } else {
@@ -1324,10 +1996,11 @@ function classifyIncomingTransaction_(incoming, statusHint) {
   }
 }
 
-function processIncomingTransaction_(payload) {
+function processIncomingTransactionInternal_(payload) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
+    payload = payload || {};
     let parsed = null;
     const isWalletNotif =
       payload.source === 'wallet_notification' ||
@@ -1409,6 +2082,9 @@ function processIncomingTransaction_(payload) {
           currency: String(payload.currency || 'HKD').toUpperCase(),
           payment_method: cardName || (isOctopus ? 'Apple Wallet 八達通' : 'Apple Pay'),
           category_hint: transferType ? '內部轉帳' : payload.category,
+          classification_source: payload.category ? 'shortcut_hint' : '',
+          classification_confidence: payload.category ? 0.9 : '',
+          classification_reason: payload.category ? '捷徑提供分類提示：' + payload.category : '',
           status_hint: statusHint,
           source_ref: payload.source_ref || '',
           timestamp: payload.timestamp || new Date().toISOString(),
@@ -1449,13 +2125,41 @@ function processIncomingTransaction_(payload) {
       split_with: String(parsed.split_with || '').trim(),
       linked_tx_id: String(parsed.linked_tx_id || '').trim(),
       tags: SharedCore.normalizeTagsString(parsed.tags || ''),
-      split_expected_hkd: Math.round(Math.max(0, Number(parsed.split_expected_hkd) || 0) * 100) / 100
+      split_expected_hkd: Math.round(Math.max(0, Number(parsed.split_expected_hkd) || 0) * 100) / 100,
+      deleted_at: '',
+      deleted_by: '',
+      classification_source: parsed.classification_source || '',
+      classification_confidence: parsed.classification_confidence === undefined ? '' : parsed.classification_confidence,
+      classification_reason: parsed.classification_reason || '',
+      created_at: nowHkt_(),
+      updated_at: nowHkt_(),
+      row_version: 1,
+      merged_into_id: '',
+      refund_of_tx_id: String(parsed.refund_of_tx_id || ''),
+      category_allocations_json: String(parsed.category_allocations_json || ''),
+      attachment_refs_json: String(parsed.attachment_refs_json || ''),
+      client_mutation_id: String(payload.client_mutation_id || parsed.client_mutation_id || '')
     };
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const txSheet = ss.getSheetByName(SHEETS.TX);
     const defaultTripTag = SharedCore.normalizeTagsString(getSetting_('default_trip_tag') || '');
-    const recentRows = readObjects_(SHEETS.TX).slice(-120);
+    const allRows = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+    const recentRows = allRows.slice(-120);
+
+    // Exact source_ref idempotency includes soft-deleted rows, so a repeated
+    // notification can never resurrect a transaction the user deleted.
+    if (incoming.source_ref) {
+      const exactRef = allRows.filter(function (row) {
+        return row.source_ref && String(row.source_ref) === String(incoming.source_ref);
+      }).pop();
+      if (exactRef && SharedCore.isDeletedTransaction(exactRef)) {
+        return { ok: true, action: 'skipped', skipped: true, id: exactRef.id, reason: '同一通知對應的帳目已刪除，不會重新建立' };
+      }
+      if (exactRef && recentRows.indexOf(exactRef) === -1) {
+        return { ok: true, action: 'merged', id: exactRef.id, reason: '同一通知已入帳' };
+      }
+    }
 
     // 1. Incoming $0 Octopus draft: skip if an Octopus transaction or $0 draft was already recorded just now
     if (incoming.source === 'octopus' && incoming.amount_hkd === 0) {
@@ -1488,8 +2192,12 @@ function processIncomingTransaction_(payload) {
           status: incoming.status,
           dedup_key: incoming.dedup_key,
           tags: incoming.tags || placeholder.tags || '',
-          note: '已由 Apple Wallet 通知自動補填實數'
-        }, false);
+          note: '已由 Apple Wallet 通知自動補填實數',
+          classification_source: incoming.classification_source,
+          classification_confidence: incoming.classification_confidence,
+          classification_reason: incoming.classification_reason,
+          source_ref: placeholder.source_ref || incoming.source_ref || ''
+        }, false, { actor: 'automation', action: 'upgrade_octopus_placeholder', label: '復原八達通補填' });
         try {
           if (upgraded && upgraded.transaction) {
             notifyNewTransactionIfEnabled_(upgraded.transaction);
@@ -1504,13 +2212,16 @@ function processIncomingTransaction_(payload) {
 
     // 3. Standard deduplication check against recent rows
     const dup = findDuplicate_(incoming, recentRows);
+    if (dup && SharedCore.isDeletedTransaction(dup)) {
+      return { ok: true, action: 'skipped', skipped: true, id: dup.id, reason: '對應帳目已刪除，不會重新建立' };
+    }
     if (dup) {
       const mergedNote = appendNote_(dup.note, '已合併 ' + incoming.source);
       const updates = { note: mergedNote, status: dup.status };
       if ((!dup.merchant || dup.merchant.indexOf('HSBC') === 0 || isGenericOctopusMerchant_(dup.merchant)) && incoming.merchant && incoming.merchant.indexOf('HSBC') !== 0 && !isGenericOctopusMerchant_(incoming.merchant)) {
         updates.merchant = incoming.merchant;
       }
-      updateTransactionById_(dup.id, updates, false);
+      updateTransactionById_(dup.id, updates, false, { actor: 'automation', action: 'merge_duplicate', label: '復原合併' });
       return { ok: true, action: 'merged', id: dup.id };
     }
 
@@ -1521,6 +2232,26 @@ function processIncomingTransaction_(payload) {
 
     ensureColumns_(txSheet, TX_REQUIRED_HEADERS, '#0F172A');
     appendObject_(SHEETS.TX, incoming);
+    recordAuditEntries_([{
+      actor: 'automation',
+      action: 'create_transaction',
+      entity_type: 'transaction',
+      entity_id: incoming.id,
+      action_group_id: makeActionGroupId_(),
+      before: {},
+      after: {
+        merchant: incoming.merchant,
+        date: incoming.date,
+        category: incoming.category,
+        amount_hkd: incoming.amount_hkd,
+        source: incoming.source,
+        status: incoming.status,
+        classification_source: incoming.classification_source,
+        classification_confidence: incoming.classification_confidence,
+        classification_reason: incoming.classification_reason
+      },
+      details: { message: '自動入帳建立' }
+    }]);
     invalidateBootstrapCache_();
     try {
       notifyNewTransactionIfEnabled_(incoming);
@@ -1528,13 +2259,74 @@ function processIncomingTransaction_(payload) {
     } catch (notifyErr) {
       console.error('Telegram notification error:', notifyErr.message);
     }
-    return { ok: true, action: 'created', transaction: incoming };
+    return { ok: true, action: 'created', transaction: normalizeTransactionForOutput_(incoming) };
   } finally {
     lock.releaseLock();
   }
 }
 
-function addManualTransaction_(payload) {
+
+function automationSourceForIngest_(payload, result) {
+  const opts = payload || {};
+  if (opts.automation_source) return String(opts.automation_source);
+  if (opts.source === 'wallet_notification' || opts.notification_body !== undefined ||
+      (opts.body !== undefined && (opts.title !== undefined || opts.subtitle !== undefined))) {
+    return 'apple_wallet';
+  }
+  if (opts.raw_text || opts.sms || opts.text) return opts.sender ? 'gmail' : 'sms';
+  const txSource = result && result.transaction && result.transaction.source;
+  if (txSource === 'apple_pay' || txSource === 'octopus') return 'apple_wallet';
+  if (txSource === 'email' || txSource === 'fps' || txSource === 'payme') return 'gmail';
+  if (txSource === 'sms') return 'sms';
+  return 'apple_wallet';
+}
+
+function processIncomingTransaction_(payload) {
+  const startedAt = Date.now();
+  const opts = payload || {};
+  const initialSource = automationSourceForIngest_(opts, null);
+  recordAutomationEvent_({
+    source: initialSource,
+    event_type: 'received',
+    status: 'success',
+    source_ref: opts.source_ref || '',
+    details: { stage: 'ingest_received' }
+  });
+  try {
+    const result = processIncomingTransactionInternal_(opts);
+    const source = automationSourceForIngest_(opts, result);
+    let eventType = 'skipped';
+    if (result && result.action === 'created') eventType = 'created';
+    else if (result && result.action === 'merged') eventType = 'merged';
+    else if (result && result.action === 'upgraded') eventType = 'upgraded';
+    recordAutomationEvent_({
+      source: source,
+      event_type: eventType,
+      status: 'success',
+      tx_id: (result && (result.id || (result.transaction && result.transaction.id))) || '',
+      source_ref: opts.source_ref || (result && result.transaction && result.transaction.source_ref) || '',
+      added_count: eventType === 'created' ? 1 : 0,
+      merged_count: eventType === 'merged' || eventType === 'upgraded' ? 1 : 0,
+      skipped_count: eventType === 'skipped' ? 1 : 0,
+      duration_ms: Date.now() - startedAt,
+      details: { reason: (result && result.reason) || '', stage: 'ingest_' + eventType }
+    });
+    return result;
+  } catch (err) {
+    recordAutomationEvent_({
+      source: initialSource,
+      event_type: 'failed',
+      status: 'failed',
+      source_ref: opts.source_ref || '',
+      duration_ms: Date.now() - startedAt,
+      error_code: err.message || 'ingest_failed',
+      details: { stage: 'ingest_failed' }
+    });
+    throw err;
+  }
+}
+
+function addManualTransactionInternal_(payload) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   ensureColumns_(ss.getSheetByName(SHEETS.TX), TX_REQUIRED_HEADERS, '#0F172A');
   const fx = convertToHkd_(payload.amount_orig || 0, payload.currency || 'HKD');
@@ -1566,16 +2358,79 @@ function addManualTransaction_(payload) {
     split_with: String(payload.split_with || '').trim(),
     linked_tx_id: String(payload.linked_tx_id || '').trim(),
     tags: SharedCore.normalizeTagsString(payload.tags || ''),
-    split_expected_hkd: splitExpected
+    split_expected_hkd: splitExpected,
+    deleted_at: '',
+    deleted_by: '',
+    classification_source: payload.classification_source || (payload.source === 'recurring' ? 'recurring' : (payload.source === 'import' ? 'import' : 'manual')),
+    classification_confidence: payload.classification_confidence === undefined ? 1 : payload.classification_confidence,
+    classification_reason: payload.classification_reason || (payload.source === 'recurring' ? '每月固定排程自動入帳' : '用戶手動分類'),
+    created_at: nowHkt_(),
+    updated_at: nowHkt_(),
+    row_version: 1,
+    merged_into_id: '',
+    refund_of_tx_id: String(payload.refund_of_tx_id || ''),
+    category_allocations_json: String(payload.category_allocations_json || ''),
+    attachment_refs_json: String(payload.attachment_refs_json || ''),
+    client_mutation_id: String(payload.client_mutation_id || '')
   };
   appendObject_(SHEETS.TX, tx);
+  recordAuditEntries_([{
+    actor: tx.source === 'recurring' ? 'system' : 'user',
+    action: 'create_transaction',
+    entity_type: 'transaction',
+    entity_id: tx.id,
+    action_group_id: makeActionGroupId_(),
+    before: {},
+    after: {
+      merchant: tx.merchant,
+      date: tx.date,
+      category: tx.category,
+      amount_hkd: tx.amount_hkd,
+      source: tx.source,
+      status: tx.status,
+      classification_source: tx.classification_source,
+      classification_confidence: tx.classification_confidence,
+      classification_reason: tx.classification_reason
+    },
+    details: { message: tx.source === 'recurring' ? '固定排程建立' : '手動建立' }
+  }]);
   invalidateBootstrapCache_();
   try {
     checkAndNotifyBudgetAlert_(tx);
   } catch (notifyErr) {
     console.error('Telegram budget alert error:', notifyErr.message);
   }
-  return { ok: true, transaction: tx };
+  return { ok: true, transaction: normalizeTransactionForOutput_(tx) };
+}
+
+function addManualTransaction_(payload) {
+  const startedAt = Date.now();
+  const source = payload && payload.source === 'recurring' ? 'recurring' : 'manual';
+  try {
+    const result = addManualTransactionInternal_(payload || {});
+    recordAutomationEvent_({
+      source: source,
+      event_type: 'created',
+      status: 'success',
+      tx_id: result.transaction && result.transaction.id,
+      source_ref: (payload && payload.source_ref) || '',
+      added_count: 1,
+      duration_ms: Date.now() - startedAt,
+      details: { stage: source === 'recurring' ? 'recurring_created' : 'manual_created' }
+    });
+    return result;
+  } catch (err) {
+    recordAutomationEvent_({
+      source: source,
+      event_type: 'failed',
+      status: 'failed',
+      source_ref: (payload && payload.source_ref) || '',
+      duration_ms: Date.now() - startedAt,
+      error_code: err.message || 'manual_create_failed',
+      details: { stage: 'manual_create_failed' }
+    });
+    throw err;
+  }
 }
 
 function matchRuleOnly_(merchant, rawText) {
@@ -1587,18 +2442,35 @@ function matchRuleOnly_(merchant, rawText) {
     category: hit.category || '其他',
     normalized_name: hit.normalized_name || '',
     type: hit.type || 'expense',
-    confidence: 1.0
+    confidence: 1.0,
+    classification_source: 'merchant_rule',
+    classification_reason: '商戶規則：' + String(hit.pattern || merchant || '') + ' → ' + String(hit.category || '其他'),
+    reason: '商戶規則：' + String(hit.pattern || merchant || '') + ' → ' + String(hit.category || '其他'),
+    pattern: hit.pattern || ''
   };
 }
 
-function classifyTransaction_(merchant, rawText, amountHkd) {
-  const ruleHit = matchRuleOnly_(merchant, rawText);
+function classifyTransaction_(merchant, rawText, amountHkd, existingRuleHit) {
+  const ruleHit = existingRuleHit || matchRuleOnly_(merchant, rawText);
   if (ruleHit) return ruleHit;
 
   const aiRes = classifyWithGemini_(merchant, rawText, amountHkd);
-  if (aiRes) return aiRes;
+  if (aiRes) {
+    const conf = Number(aiRes.confidence);
+    aiRes.confidence = isNaN(conf) ? 0.7 : Math.max(0, Math.min(1, conf));
+    aiRes.classification_source = 'gemini';
+    aiRes.classification_reason = 'Gemini 信心度 ' + Math.round(aiRes.confidence * 100) + '%';
+    return aiRes;
+  }
 
-  return { category: '其他', normalized_name: '', type: 'expense', confidence: 0.4 };
+  return {
+    category: '其他',
+    normalized_name: '',
+    type: 'expense',
+    confidence: 0.4,
+    classification_source: 'fallback',
+    classification_reason: '未能識別，暫定其他'
+  };
 }
 
 /* ==================== HSBC / PayMe & Gmail Sync ==================== */
@@ -1629,7 +2501,8 @@ function extractCleanEmailText_(msg) {
 const GMAIL_SENDER_QUERY =
   'from:(no-reply-payme@notification.hsbc.com.hk OR HSBC_CNP@notification.hsbc.com.hk OR HSBC@notification.hsbc.com.hk OR @chbank.com OR @chbank.com.hk)';
 
-function syncHsbcPaymeEmails() {
+function syncHsbcPaymeEmailsInternal_() {
+  ensureTrustFoundation_();
   const labelName = 'AutoLedger/Processed';
   let label = GmailApp.getUserLabelByName(labelName);
   if (!label) label = GmailApp.createLabel(labelName);
@@ -1640,34 +2513,87 @@ function syncHsbcPaymeEmails() {
   let added = 0;
   let merged = 0;
   let skipped = 0;
+  let failed = 0;
 
   for (let i = 0; i < threads.length; i++) {
     const msgs = threads[i].getMessages();
+    let threadFailed = false;
     for (let j = 0; j < msgs.length; j++) {
       const m = msgs[j];
-      const msgId = m.getId();
-      const subject = m.getSubject() || '';
-      const sender = m.getFrom() || '';
-      const body = extractCleanEmailText_(m);
-      const dateIso = formatTimestampHkt_(m.getDate());
+      try {
+        const msgId = m.getId();
+        const subject = m.getSubject() || '';
+        const sender = m.getFrom() || '';
+        const body = extractCleanEmailText_(m);
+        const dateIso = formatTimestampHkt_(m.getDate());
 
-      const res = processIncomingTransaction_({
-        raw_text: body,
-        subject: subject,
-        sender: sender,
-        timestamp: dateIso,
-        source_ref: 'gmail_' + msgId
-      });
-      if (res && res.action === 'created') added++;
-      else if (res && res.action === 'merged') merged++;
-      else skipped++;
+        const res = processIncomingTransaction_({
+          raw_text: body,
+          subject: subject,
+          sender: sender,
+          timestamp: dateIso,
+          source_ref: 'gmail_' + msgId,
+          automation_source: 'gmail'
+        });
+        if (res && res.action === 'created') added++;
+        else if (res && (res.action === 'merged' || res.action === 'upgraded')) merged++;
+        else skipped++;
+      } catch (err) {
+        failed++;
+        threadFailed = true;
+        console.error('Gmail message processing failed:', err.message);
+      }
     }
-    threads[i].addLabel(label);
+    if (!threadFailed) threads[i].addLabel(label);
   }
 
-  setSetting_('last_gmail_sync', formatTimestampHkt_(new Date()));
+  if (failed === 0) {
+    setSetting_('last_gmail_sync', formatTimestampHkt_(new Date()));
+  }
   invalidateBootstrapCache_();
-  return { ok: true, added: added, merged: merged, skipped: skipped };
+  return { ok: true, added: added, merged: merged, skipped: skipped, failed: failed };
+}
+
+function syncHsbcPaymeEmails() {
+  const startedAt = Date.now();
+  recordAutomationEvent_({
+    source: 'gmail',
+    event_type: 'sync_started',
+    status: 'success',
+    details: { stage: 'gmail_sync_started' }
+  });
+  try {
+    const result = syncHsbcPaymeEmailsInternal_();
+    const failed = Number(result.failed) || 0;
+    recordAutomationEvent_({
+      source: 'gmail',
+      event_type: failed > 0 ? 'sync_failed' : 'sync_completed',
+      status: failed > 0 ? 'failed' : 'success',
+      added_count: result.added || 0,
+      merged_count: result.merged || 0,
+      skipped_count: result.skipped || 0,
+      duration_ms: Date.now() - startedAt,
+      error_code: failed > 0 ? failed + ' 封電郵處理失敗，將於下次同步重試' : '',
+      details: {
+        stage: failed > 0 ? 'gmail_sync_partial_failure' : 'gmail_sync_completed',
+        added: result.added || 0,
+        merged: result.merged || 0,
+        skipped: result.skipped || 0,
+        failed: failed
+      }
+    });
+    return result;
+  } catch (err) {
+    recordAutomationEvent_({
+      source: 'gmail',
+      event_type: 'sync_failed',
+      status: 'failed',
+      duration_ms: Date.now() - startedAt,
+      error_code: err.message || 'gmail_sync_failed',
+      details: { stage: 'gmail_sync_failed' }
+    });
+    throw err;
+  }
 }
 
 /**
@@ -1936,6 +2862,7 @@ function isRecurringAlreadyLogged_(rec, ym, existingTx) {
   for (let i = 0; i < existingTx.length; i++) {
     const tx = existingTx[i];
     if (recRef && tx.source_ref && String(tx.source_ref) === recRef) return true;
+    if (SharedCore.isDeletedTransaction(tx)) continue;
     if (
       tx.source === 'recurring' &&
       String(tx.date || '').indexOf(ym) === 0 &&
@@ -1948,7 +2875,7 @@ function isRecurringAlreadyLogged_(rec, ym, existingTx) {
   return false;
 }
 
-function runDailyRecurringCheck() {
+function runDailyRecurringCheckInternal_() {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
@@ -1960,12 +2887,15 @@ function runDailyRecurringCheck() {
     const m = Number(ym.slice(5, 7));
     const lastDayOfMonth = new Date(y, m, 0).getDate();
 
+    ensureTrustFoundation_();
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RECURRING);
-    if (!sheet || sheet.getLastRow() <= 1) return;
+    if (!sheet || sheet.getLastRow() <= 1) return { ok: true, added: 0, merged: 0, skipped: 0, failed: 0 };
     const rows = readObjects_(SHEETS.RECURRING);
     const existingTx = readObjects_(SHEETS.TX);
     const rawLastRuns = sheet.getRange(2, 10, sheet.getLastRow() - 1, 1).getValues();
     let touched = false;
+    let added = 0;
+    let skipped = 0;
 
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
@@ -1986,6 +2916,7 @@ function runDailyRecurringCheck() {
 
       const recRef = 'recurring_' + (r.id || i) + '_' + ym;
       if (isRecurringAlreadyLogged_(r, ym, existingTx)) {
+        skipped++;
         sheet.getRange(i + 2, 10).setNumberFormat('@').setValue(ym);
         touched = true;
         continue;
@@ -2006,6 +2937,7 @@ function runDailyRecurringCheck() {
       });
       if (created && created.transaction) {
         existingTx.push(created.transaction);
+        added++;
       }
       sheet.getRange(i + 2, 10).setNumberFormat('@').setValue(ym);
       touched = true;
@@ -2018,8 +2950,43 @@ function runDailyRecurringCheck() {
       }
     }
     if (touched) invalidateBootstrapCache_();
+    return { ok: true, added: added, merged: 0, skipped: skipped, failed: 0 };
   } finally {
     lock.releaseLock();
+  }
+}
+
+
+function runDailyRecurringCheck() {
+  const startedAt = Date.now();
+  recordAutomationEvent_({
+    source: 'recurring',
+    event_type: 'sync_started',
+    status: 'success',
+    details: { stage: 'recurring_check_started' }
+  });
+  try {
+    const result = runDailyRecurringCheckInternal_() || { added: 0, skipped: 0 };
+    recordAutomationEvent_({
+      source: 'recurring',
+      event_type: 'sync_completed',
+      status: 'success',
+      added_count: result.added || 0,
+      skipped_count: result.skipped || 0,
+      duration_ms: Date.now() - startedAt,
+      details: { stage: 'recurring_check_completed', added: result.added || 0, skipped: result.skipped || 0 }
+    });
+    return result;
+  } catch (err) {
+    recordAutomationEvent_({
+      source: 'recurring',
+      event_type: 'sync_failed',
+      status: 'failed',
+      duration_ms: Date.now() - startedAt,
+      error_code: err.message || 'recurring_check_failed',
+      details: { stage: 'recurring_check_failed' }
+    });
+    throw err;
   }
 }
 
@@ -2070,6 +3037,9 @@ function parseWithGeminiFallback_(rawText, subject) {
     if (!obj.is_transaction) return null;
     obj.source = 'email';
     obj.merchant_raw = cleanText.slice(0, 160);
+    obj.classification_source = 'gemini';
+    obj.classification_confidence = 0.65;
+    obj.classification_reason = 'Gemini 解析銀行通知，信心度 65%';
     return obj;
   } catch (e) {
     return null;
@@ -2146,7 +3116,7 @@ function callGeminiMultimodal_(apiKey, prompt, mimeType, base64Data) {
   return parts && parts[0] ? parts[0].text : null;
 }
 
-function parseReceiptImage_(payload) {
+function parseReceiptImageInternal_(payload) {
   const apiKey = String(PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY') || '').trim();
   if (!apiKey) {
     throw new Error('尚未於 Script Properties 設定 GEMINI_API_KEY，無法使用收據辨識');
@@ -2200,7 +3170,47 @@ function parseReceiptImage_(payload) {
   }
 
   const draft = SharedCore.normalizeOcrDraft(parsed, activeLabels);
+  draft.classification_source = 'gemini';
+  draft.classification_confidence = draft.confidence;
+  draft.classification_reason = 'Gemini 收據辨識信心度 ' + Math.round((Number(draft.confidence) || 0) * 100) + '%';
   return { ok: true, draft: draft };
+}
+
+
+
+function parseReceiptImage_(payload) {
+  const startedAt = Date.now();
+  recordAutomationEvent_({
+    source: 'receipt_ocr',
+    event_type: 'received',
+    status: 'success',
+    details: { stage: 'receipt_ocr_received' }
+  });
+  try {
+    const result = parseReceiptImageInternal_(payload || {});
+    recordAutomationEvent_({
+      source: 'receipt_ocr',
+      event_type: 'created',
+      status: 'success',
+      duration_ms: Date.now() - startedAt,
+      details: {
+        stage: 'receipt_ocr_completed',
+        category: result.draft && result.draft.category,
+        confidence: result.draft && result.draft.confidence
+      }
+    });
+    return result;
+  } catch (err) {
+    recordAutomationEvent_({
+      source: 'receipt_ocr',
+      event_type: 'failed',
+      status: 'failed',
+      duration_ms: Date.now() - startedAt,
+      error_code: err.message || 'receipt_ocr_failed',
+      details: { stage: 'receipt_ocr_failed' }
+    });
+    throw err;
+  }
 }
 
 /* ==================== FX, Dedup & Sheet Helpers ==================== */
@@ -2255,6 +3265,7 @@ function getCapabilities_() {
   return {
     hasGemini: Boolean(String(props.getProperty('GEMINI_API_KEY') || '').trim()),
     hasIngestToken: Boolean(String(props.getProperty('INGEST_TOKEN') || '').trim()),
+    trustFoundation: true,
     currencies: SharedCore.SUPPORTED_CURRENCY_CODES
   };
 }
@@ -2408,7 +3419,7 @@ function findRecentOctopusPlaceholder_(incoming, existingList) {
 
   for (let i = existingList.length - 1; i >= 0; i--) {
     const item = existingList[i];
-    if (item.source !== 'octopus') continue;
+    if (!item || SharedCore.isDeletedTransaction(item) || item.source !== 'octopus') continue;
     if (Number(item.amount_hkd) !== 0 || item.status !== 'needs_review') continue;
     const itemTime = new Date(item.timestamp).getTime();
     if (isNaN(itemTime)) continue;
@@ -2425,7 +3436,7 @@ function findRecentOctopusForZeroDraft_(incoming, existingList) {
 
   for (let i = existingList.length - 1; i >= 0; i--) {
     const item = existingList[i];
-    if (item.source !== 'octopus') continue;
+    if (!item || SharedCore.isDeletedTransaction(item) || item.source !== 'octopus') continue;
     const itemTime = new Date(item.timestamp).getTime();
     if (isNaN(itemTime)) continue;
     const diffMin = Math.abs(incTime - itemTime) / 60000;
@@ -2510,7 +3521,7 @@ function normalizeSheetCell_(header, val, ssTz) {
     if (header === 'date' && /^\d{4}-\d{2}-\d{2}T/.test(s)) {
       return formatDateHkt_(new Date(s));
     }
-    if ((header === 'timestamp' || header === 'updated_at') && /^\d{4}-\d{2}-\d{2}T/.test(s)) {
+    if ((header === 'timestamp' || header === 'updated_at' || header === 'created_at' || header === 'deleted_at' || header === 'occurred_at' || header === 'undo_expires_at' || header === 'reverted_at') && /^\d{4}-\d{2}-\d{2}T/.test(s)) {
       const parsed = new Date(s);
       if (!isNaN(parsed.getTime())) {
         return formatTimestampHkt_(parsed);
@@ -2553,7 +3564,7 @@ function appendObject_(sheetName, obj) {
   sheet.appendRow(row);
 }
 
-function updateTransactionById_(id, updates, learnRule) {
+function updateTransactionById_(id, updates, learnRule, options) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName(SHEETS.TX);
   const headers = ensureColumns_(sheet, TX_REQUIRED_HEADERS, '#0F172A');
@@ -2564,10 +3575,14 @@ function updateTransactionById_(id, updates, learnRule) {
 
   for (let r = 1; r < data.length; r++) {
     if (data[r][idCol] === id) {
-      const current = {};
+      const currentRaw = {};
       headers.forEach(function (h, idx) {
-        current[h] = normalizeSheetCell_(h, data[r][idx], ssTz);
+        currentRaw[h] = normalizeSheetCell_(h, data[r][idx], ssTz);
       });
+      const current = normalizeTransactionForOutput_(currentRaw);
+      if (SharedCore.isDeletedTransaction(current)) {
+        throw new Error('此帳目已在回收桶，請先還原再編輯');
+      }
       const nextStatus = (updates && updates.status !== undefined && updates.status !== '')
         ? updates.status
         : 'verified';
@@ -2590,6 +3605,15 @@ function updateTransactionById_(id, updates, learnRule) {
       merged.linked_tx_id = String(merged.linked_tx_id || '').trim();
       merged.tags = SharedCore.normalizeTagsString(merged.tags || '');
       merged.split_expected_hkd = Math.round(Math.max(0, Number(merged.split_expected_hkd) || 0) * 100) / 100;
+      const updateOptions = options || {};
+      if (
+        updateOptions.actor === 'user' &&
+        updates.classification_source === undefined &&
+        (merged.category !== current.category || merged.type !== current.type)
+      ) {
+        setClassification_(merged, 'manual', 1, '用戶手動修改分類');
+      }
+      touchTransactionMetadata_(current, merged);
 
       if (dateCol !== -1) {
         sheet.getRange(r + 1, dateCol + 1).setNumberFormat('@');
@@ -2607,26 +3631,375 @@ function updateTransactionById_(id, updates, learnRule) {
           normalized_name: merged.merchant
         });
       }
-      return { ok: true, transaction: merged, rules: readObjects_(SHEETS.RULES) };
+      const auditResult = auditTransactionPairs_(
+        [{ before: current, after: normalizeTransactionForOutput_(merged) }],
+        {
+          actor: updateOptions.actor || 'user',
+          action: updateOptions.action || 'update_transaction',
+          label: updateOptions.label || '復原修改'
+        }
+      );
+      return {
+        ok: true,
+        transaction: normalizeTransactionForOutput_(merged),
+        rules: readObjects_(SHEETS.RULES),
+        undo: auditResult.undo,
+        actionGroupId: auditResult.actionGroupId
+      };
     }
   }
   throw new Error('找不到帳目 ID: ' + id);
 }
 
-function deleteById_(sheetName, id) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
-  const data = sheet.getDataRange().getValues();
-  const idCol = data[0].indexOf('id');
-  for (let r = data.length - 1; r >= 1; r--) {
-    if (data[r][idCol] === id) {
-      sheet.deleteRow(r + 1);
-      invalidateBootstrapCache_();
-      return;
+function softDeleteTransactions_(ids, actor) {
+  const cleanIds = Array.from(new Set((Array.isArray(ids) ? ids : [ids]).map(function (id) {
+    return String(id || '').trim();
+  }).filter(Boolean)));
+  if (!cleanIds.length) {
+    return { ok: true, deletedCount: 0, transactions: [], undo: null };
+  }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    ensureTrustFoundation_();
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEETS.TX);
+    if (!sheet || sheet.getLastRow() <= 1) {
+      return { ok: true, deletedCount: 0, transactions: [], undo: null };
     }
+    const headers = ensureColumns_(sheet, TX_REQUIRED_HEADERS, '#0F172A');
+    const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
+    const data = sheet.getDataRange().getValues();
+    const idCol = headers.indexOf('id');
+    const idSet = {};
+    cleanIds.forEach(function (id) { idSet[id] = true; });
+    const deletedAt = nowHkt_();
+    const pairs = [];
+    const deletedTransactions = [];
+
+    for (let r = 1; r < data.length; r++) {
+      const rowId = String(data[r][idCol] || '');
+      if (!idSet[rowId]) continue;
+      const beforeRaw = {};
+      headers.forEach(function (header, idx) {
+        beforeRaw[header] = normalizeSheetCell_(header, data[r][idx], ssTz);
+      });
+      const before = normalizeTransactionForOutput_(beforeRaw);
+      if (SharedCore.isDeletedTransaction(before)) continue;
+      const after = Object.assign({}, before, {
+        deleted_at: deletedAt,
+        deleted_by: actor || 'user'
+      });
+      touchTransactionMetadata_(before, after, deletedAt);
+      const rowVals = headers.map(function (header) { return after[header] !== undefined ? after[header] : ''; });
+      sheet.getRange(r + 1, 1, 1, headers.length).setValues([rowVals]);
+      const normalizedAfter = normalizeTransactionForOutput_(after);
+      pairs.push({ before: before, after: normalizedAfter });
+      deletedTransactions.push(normalizedAfter);
+    }
+
+    if (pairs.length) invalidateBootstrapCache_();
+    const auditResult = auditTransactionPairs_(pairs, {
+      actor: actor || 'user',
+      action: pairs.length > 1 ? 'batch_delete_transactions' : 'delete_transaction',
+      label: pairs.length > 1 ? '復原批量刪除' : '復原刪除'
+    });
+    return {
+      ok: true,
+      deletedCount: pairs.length,
+      transactions: deletedTransactions,
+      undo: auditResult.undo,
+      actionGroupId: auditResult.actionGroupId
+    };
+  } finally {
+    lock.releaseLock();
   }
 }
 
-function batchUpdateTransactions_(ids, updates, learnRule) {
+function deleteTransaction_(id) {
+  return softDeleteTransactions_([id], 'user');
+}
+
+function restoreTransactions_(ids) {
+  const cleanIds = Array.from(new Set((Array.isArray(ids) ? ids : [ids]).map(function (id) {
+    return String(id || '').trim();
+  }).filter(Boolean)));
+  if (!cleanIds.length) return { ok: true, restoredCount: 0, transactions: [], undo: null };
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    ensureTrustFoundation_();
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEETS.TX);
+    if (!sheet || sheet.getLastRow() <= 1) {
+      return { ok: true, restoredCount: 0, transactions: [], undo: null };
+    }
+    const headers = ensureColumns_(sheet, TX_REQUIRED_HEADERS, '#0F172A');
+    const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
+    const data = sheet.getDataRange().getValues();
+    const idCol = headers.indexOf('id');
+    const idSet = {};
+    cleanIds.forEach(function (id) { idSet[id] = true; });
+    const pairs = [];
+    const restored = [];
+    for (let r = 1; r < data.length; r++) {
+      const rowId = String(data[r][idCol] || '');
+      if (!idSet[rowId]) continue;
+      const beforeRaw = {};
+      headers.forEach(function (header, idx) {
+        beforeRaw[header] = normalizeSheetCell_(header, data[r][idx], ssTz);
+      });
+      const before = normalizeTransactionForOutput_(beforeRaw);
+      if (!SharedCore.isDeletedTransaction(before)) continue;
+      const after = Object.assign({}, before, { deleted_at: '', deleted_by: '' });
+      touchTransactionMetadata_(before, after);
+      sheet.getRange(r + 1, 1, 1, headers.length).setValues([
+        headers.map(function (header) { return after[header] !== undefined ? after[header] : ''; })
+      ]);
+      const normalizedAfter = normalizeTransactionForOutput_(after);
+      pairs.push({ before: before, after: normalizedAfter });
+      restored.push(normalizedAfter);
+    }
+    if (pairs.length) invalidateBootstrapCache_();
+    const auditResult = auditTransactionPairs_(pairs, {
+      actor: 'user',
+      action: pairs.length > 1 ? 'batch_restore_transactions' : 'restore_transaction',
+      label: '復原還原'
+    });
+    return {
+      ok: true,
+      restoredCount: pairs.length,
+      transactions: restored,
+      undo: auditResult.undo,
+      actionGroupId: auditResult.actionGroupId
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function listTrash_(payload) {
+  ensureTrustFoundation_();
+  const limit = Math.max(1, Math.min(500, Number(payload && payload.limit) || 200));
+  const now = new Date();
+  const trash = readObjects_(SHEETS.TX)
+    .map(normalizeTransactionForOutput_)
+    .filter(function (tx) { return SharedCore.isDeletedTransaction(tx); })
+    .sort(function (a, b) { return String(b.deleted_at).localeCompare(String(a.deleted_at)); })
+    .slice(0, limit)
+    .map(function (tx) {
+      return Object.assign({}, tx, {
+        purge_eligible: SharedCore.isTrashPurgeEligible(tx, now, 30),
+        retention_days: 30
+      });
+    });
+  return { ok: true, transactions: trash, trashCount: trash.length, retentionDays: 30 };
+}
+
+function purgeTrash_(payload) {
+  const opts = payload || {};
+  if (opts.confirm !== true) {
+    throw new Error('永久清除需要明確確認');
+  }
+  const cleanIds = Array.from(new Set((Array.isArray(opts.ids) ? opts.ids : [opts.id]).map(function (id) {
+    return String(id || '').trim();
+  }).filter(Boolean)));
+  if (!cleanIds.length) return { ok: true, purgedCount: 0 };
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    ensureTrustFoundation_();
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEETS.TX);
+    if (!sheet || sheet.getLastRow() <= 1) return { ok: true, purgedCount: 0 };
+    const headers = ensureColumns_(sheet, TX_REQUIRED_HEADERS, '#0F172A');
+    const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
+    const data = sheet.getDataRange().getValues();
+    const idCol = headers.indexOf('id');
+    const idSet = {};
+    cleanIds.forEach(function (id) { idSet[id] = true; });
+    const rowsToPurge = [];
+    const auditEntries = [];
+    const groupId = makeActionGroupId_();
+    for (let r = 1; r < data.length; r++) {
+      const rowId = String(data[r][idCol] || '');
+      if (!idSet[rowId]) continue;
+      const raw = {};
+      headers.forEach(function (header, idx) {
+        raw[header] = normalizeSheetCell_(header, data[r][idx], ssTz);
+      });
+      const tx = normalizeTransactionForOutput_(raw);
+      if (!SharedCore.isDeletedTransaction(tx)) continue;
+      rowsToPurge.push(r + 1);
+      auditEntries.push({
+        actor: 'user',
+        action: 'purge_transaction',
+        entity_type: 'transaction',
+        entity_id: tx.id,
+        action_group_id: groupId,
+        diff: {
+          before: {
+            merchant: tx.merchant,
+            date: tx.date,
+            category: tx.category,
+            amount_hkd: tx.amount_hkd,
+            source: tx.source,
+            deleted_at: tx.deleted_at
+          },
+          after: { purged: true }
+        },
+        undo_expires_at: nowHkt_(),
+        details: { message: '用戶在回收桶明確確認永久清除' }
+      });
+    }
+    rowsToPurge.sort(function (a, b) { return b - a; }).forEach(function (rowNumber) {
+      sheet.deleteRow(rowNumber);
+    });
+    if (rowsToPurge.length) {
+      recordAuditEntries_(auditEntries);
+      invalidateBootstrapCache_();
+    }
+    return { ok: true, purgedCount: rowsToPurge.length, actionGroupId: groupId };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function listAuditLog_(payload) {
+  ensureTrustFoundation_();
+  const limit = Math.max(1, Math.min(200, Number(payload && payload.limit) || 100));
+  const entries = readRecentObjects_(SHEETS.AUDIT_LOG, limit)
+    .slice()
+    .reverse()
+    .map(function (entry) {
+      return {
+        id: entry.id,
+        occurred_at: entry.occurred_at,
+        actor: entry.actor,
+        action: entry.action,
+        entity_type: entry.entity_type,
+        entity_id: entry.entity_id,
+        action_group_id: entry.action_group_id,
+        before: parseJsonObject_(entry.before_json),
+        after: parseJsonObject_(entry.after_json),
+        undo_expires_at: entry.undo_expires_at,
+        reverted_at: entry.reverted_at,
+        details: parseJsonObject_(entry.details_json)
+      };
+    });
+  return { ok: true, entries: entries };
+}
+
+function revertActionGroup_(payload) {
+  const actionGroupId = String((payload && payload.actionGroupId) || '').trim();
+  if (!actionGroupId) throw new Error('缺少 Undo action group');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    ensureTrustFoundation_();
+    const auditSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.AUDIT_LOG);
+    const auditHeaders = ensureColumns_(auditSheet, AUDIT_LOG_HEADERS, '#713F12');
+    const auditData = auditSheet.getDataRange().getValues();
+    const auditIdx = {};
+    auditHeaders.forEach(function (header, idx) { auditIdx[header] = idx; });
+    const entries = [];
+    for (let r = 1; r < auditData.length; r++) {
+      if (String(auditData[r][auditIdx.action_group_id] || '') !== actionGroupId) continue;
+      if (String(auditData[r][auditIdx.reverted_at] || '').trim()) continue;
+      const expiresAt = auditData[r][auditIdx.undo_expires_at];
+      if (expiresAt && new Date(expiresAt).getTime() < Date.now()) {
+        throw new Error('此操作已超過可復原期限');
+      }
+      entries.push({
+        rowNumber: r + 1,
+        action: String(auditData[r][auditIdx.action] || ''),
+        entityId: String(auditData[r][auditIdx.entity_id] || ''),
+        before: parseJsonObject_(auditData[r][auditIdx.before_json]),
+        after: parseJsonObject_(auditData[r][auditIdx.after_json])
+      });
+    }
+    if (!entries.length) throw new Error('找不到可復原的操作，或已復原');
+    if (entries.some(function (entry) { return entry.action === 'purge_transaction'; })) {
+      throw new Error('永久清除不可復原');
+    }
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEETS.TX);
+    const headers = ensureColumns_(sheet, TX_REQUIRED_HEADERS, '#0F172A');
+    const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
+    const data = sheet.getDataRange().getValues();
+    const idCol = headers.indexOf('id');
+    const rowById = {};
+    for (let r = 1; r < data.length; r++) {
+      rowById[String(data[r][idCol] || '')] = r;
+    }
+
+    const pairs = [];
+    const revertedTransactions = [];
+    // Apply in reverse order so repeated edits to one row unwind correctly.
+    entries.slice().reverse().forEach(function (entry) {
+      const rowIdx = rowById[entry.entityId];
+      if (rowIdx === undefined) throw new Error('找不到要復原的帳目：' + entry.entityId);
+      const beforeRaw = {};
+      headers.forEach(function (header, idx) {
+        beforeRaw[header] = normalizeSheetCell_(header, data[rowIdx][idx], ssTz);
+      });
+      const current = normalizeTransactionForOutput_(beforeRaw);
+
+      Object.keys(entry.after).forEach(function (field) {
+        if (field === 'purged') return;
+        const currentValue = current[field] === undefined ? '' : current[field];
+        const afterValue = entry.after[field] === undefined ? '' : entry.after[field];
+        const equal = String(currentValue) === String(afterValue) ||
+          (Number(currentValue) === Number(afterValue) && currentValue !== '' && afterValue !== '');
+        if (!equal) {
+          throw new Error('帳目已有後續修改，未能安全復原：' + (current.merchant || entry.entityId));
+        }
+      });
+
+      let restored;
+      if (entry.action === 'create_transaction' && !Object.keys(entry.before).length) {
+        restored = Object.assign({}, current, {
+          deleted_at: nowHkt_(),
+          deleted_by: 'undo_create'
+        });
+      } else {
+        restored = Object.assign({}, current, entry.before);
+      }
+      touchTransactionMetadata_(current, restored);
+      const rowVals = headers.map(function (header) { return restored[header] !== undefined ? restored[header] : ''; });
+      data[rowIdx] = rowVals;
+      sheet.getRange(rowIdx + 1, 1, 1, headers.length).setValues([rowVals]);
+      const normalizedRestored = normalizeTransactionForOutput_(restored);
+      pairs.push({ before: current, after: normalizedRestored });
+      revertedTransactions.push(normalizedRestored);
+    });
+
+    const revertedAt = nowHkt_();
+    const revertedCol = auditIdx.reverted_at + 1;
+    entries.forEach(function (entry) {
+      auditSheet.getRange(entry.rowNumber, revertedCol).setValue(revertedAt);
+    });
+    invalidateBootstrapCache_();
+    const auditResult = auditTransactionPairs_(pairs, {
+      actor: 'user',
+      action: 'revert_action_group',
+      label: '再次套用',
+      details: { message: '復原操作群組 ' + actionGroupId }
+    });
+    return {
+      ok: true,
+      revertedCount: entries.length,
+      transactions: revertedTransactions,
+      undo: auditResult.undo,
+      actionGroupId: auditResult.actionGroupId
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function batchUpdateTransactions_(ids, updates, learnRule, options) {
   if (!Array.isArray(ids) || !ids.length) {
     return { ok: true, updatedCount: 0, transactions: [], rules: readObjects_(SHEETS.RULES) };
   }
@@ -2656,6 +4029,8 @@ function batchUpdateTransactions_(ids, updates, learnRule) {
     delete cleanUpd.addTag;
 
     const updatedList = [];
+    const auditPairs = [];
+    const updateOptions = options || {};
     for (let r = 1; r < data.length; r++) {
       if (dateCol !== -1) {
         data[r][dateCol] = normalizeSheetCell_('date', data[r][dateCol], ssTz);
@@ -2663,10 +4038,12 @@ function batchUpdateTransactions_(ids, updates, learnRule) {
       const rowId = String(data[r][idCol] || '');
       if (!idSet[rowId]) continue;
 
-      const current = {};
+      const currentRaw = {};
       for (let idx = 0; idx < headers.length; idx++) {
-        current[headers[idx]] = normalizeSheetCell_(headers[idx], data[r][idx], ssTz);
+        currentRaw[headers[idx]] = normalizeSheetCell_(headers[idx], data[r][idx], ssTz);
       }
+      const current = normalizeTransactionForOutput_(currentRaw);
+      if (SharedCore.isDeletedTransaction(current)) continue;
 
       const isZeroOctopus = current.source === 'octopus' && Number(current.amount_hkd) === 0;
       if (isZeroOctopus && isStrictStatusVerifyOnly) {
@@ -2730,8 +4107,18 @@ function batchUpdateTransactions_(ids, updates, learnRule) {
       }
       merged.split_expected_hkd = Math.round(Math.max(0, Number(merged.split_expected_hkd) || 0) * 100) / 100;
 
+      if (
+        updateOptions.actor === 'user' &&
+        upd.classification_source === undefined &&
+        (merged.category !== current.category || merged.type !== current.type)
+      ) {
+        setClassification_(merged, 'manual', 1, '用戶批量修改分類');
+      }
+      touchTransactionMetadata_(current, merged);
       data[r] = headers.map(function (h) { return merged[h] !== undefined ? merged[h] : ''; });
-      updatedList.push(merged);
+      const normalizedMerged = normalizeTransactionForOutput_(merged);
+      updatedList.push(normalizedMerged);
+      auditPairs.push({ before: current, after: normalizedMerged });
     }
 
     if (updatedList.length > 0) {
@@ -2761,61 +4148,26 @@ function batchUpdateTransactions_(ids, updates, learnRule) {
       }
     }
 
-    return { ok: true, updatedCount: updatedList.length, transactions: updatedList, rules: readObjects_(SHEETS.RULES) };
+    const auditResult = auditTransactionPairs_(auditPairs, {
+      actor: updateOptions.actor || 'user',
+      action: updateOptions.action || 'batch_update_transactions',
+      label: updateOptions.label || '復原批量修改'
+    });
+    return {
+      ok: true,
+      updatedCount: updatedList.length,
+      transactions: updatedList,
+      rules: readObjects_(SHEETS.RULES),
+      undo: auditResult.undo,
+      actionGroupId: auditResult.actionGroupId
+    };
   } finally {
     lock.releaseLock();
   }
 }
 
 function batchDeleteTransactions_(ids) {
-  if (!Array.isArray(ids) || !ids.length) {
-    return { ok: true, deletedCount: 0 };
-  }
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const sheet = ss.getSheetByName(SHEETS.TX);
-    if (!sheet || sheet.getLastRow() <= 1) {
-      return { ok: true, deletedCount: 0 };
-    }
-    const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
-    const data = sheet.getDataRange().getValues();
-    const headers = data[0];
-    const idCol = headers.indexOf('id');
-    const dateCol = headers.indexOf('date');
-
-    const idSet = {};
-    for (let i = 0; i < ids.length; i++) {
-      idSet[String(ids[i])] = true;
-    }
-
-    const keptRows = [];
-    for (let r = 1; r < data.length; r++) {
-      if (idSet[String(data[r][idCol] || '')]) continue;
-      if (dateCol !== -1) {
-        data[r][dateCol] = normalizeSheetCell_('date', data[r][dateCol], ssTz);
-      }
-      keptRows.push(data[r]);
-    }
-
-    const deletedCount = (data.length - 1) - keptRows.length;
-    if (deletedCount > 0) {
-      sheet.getRange(2, 1, data.length - 1, headers.length).clearContent();
-      if (keptRows.length > 0) {
-        if (dateCol !== -1) {
-          sheet.getRange(2, dateCol + 1, keptRows.length, 1).setNumberFormat('@');
-        }
-        sheet.getRange(2, 1, keptRows.length, headers.length).setValues(keptRows);
-        sheet.deleteRows(keptRows.length + 2, deletedCount);
-      }
-      invalidateBootstrapCache_();
-    }
-
-    return { ok: true, deletedCount: deletedCount };
-  } finally {
-    lock.releaseLock();
-  }
+  return softDeleteTransactions_(ids || [], 'user');
 }
 
 function replaceBudgets_(budgets) {
@@ -2999,7 +4351,7 @@ function settleSplit_(payload) {
       for (let c = 0; c < headers.length; c++) {
         obj[headers[c]] = normalizeSheetCell_(headers[c], data[rIdx][c], ssTz);
       }
-      return obj;
+      return normalizeTransactionForOutput_(obj);
     };
 
     let incomingObj = null;
@@ -3015,6 +4367,9 @@ function settleSplit_(payload) {
         throw new Error('找不到收款入帳紀錄: ' + incomingTxId);
       }
       incomingObj = readRowObj(incomingRowIdx);
+      if (SharedCore.isDeletedTransaction(incomingObj)) {
+        throw new Error('收款入帳已在回收桶，請先還原再結算');
+      }
       const maxIncoming = Number(incomingObj.amount_hkd) || 0;
       if (totalAllocated > maxIncoming + 0.01) {
         throw new Error('分配金額合計不可超過該筆收款金額 HK$' + maxIncoming.toFixed(2));
@@ -3022,13 +4377,18 @@ function settleSplit_(payload) {
     }
 
     const updatedTransactions = [];
+    const auditPairs = [];
     for (let i = 0; i < allocations.length; i++) {
       const alloc = allocations[i];
       const tIdx = rowIdxById[alloc.txId] !== undefined ? rowIdxById[alloc.txId] : -1;
       if (tIdx === -1) {
         throw new Error('找不到待結算帳目: ' + alloc.txId);
       }
-      const target = readRowObj(tIdx);
+      const targetBefore = readRowObj(tIdx);
+      if (SharedCore.isDeletedTransaction(targetBefore)) {
+        throw new Error('待結算帳目已在回收桶，請先還原再結算');
+      }
+      const target = Object.assign({}, targetBefore);
       const gross = Number(target.amount_hkd) || 0;
       const prevRec = Math.max(0, Number(target.recovered_hkd) || 0);
       const nextRec = Math.min(gross, Math.round((prevRec + alloc.amount) * 100) / 100);
@@ -3040,19 +4400,26 @@ function settleSplit_(payload) {
           existingTargetLinks.concat([{ txId: incomingTxId, amount: alloc.amount }])
         );
       }
+      touchTransactionMetadata_(targetBefore, target);
       data[tIdx] = headers.map(function (h) { return target[h] !== undefined ? target[h] : ''; });
-      updatedTransactions.push(target);
+      const normalizedTarget = normalizeTransactionForOutput_(target);
+      updatedTransactions.push(normalizedTarget);
+      auditPairs.push({ before: targetBefore, after: normalizedTarget });
     }
 
     if (incomingObj && incomingRowIdx !== -1) {
+      const incomingBefore = Object.assign({}, incomingObj);
       const existingIncLinks = SharedCore.parseLinkedAllocations(incomingObj.linked_tx_id);
       incomingObj.type = 'transfer';
       incomingObj.category = '內部轉帳';
       incomingObj.status = 'verified';
       incomingObj.linked_tx_id = SharedCore.formatLinkedAllocations(existingIncLinks.concat(allocations));
       incomingObj.note = appendNote_(incomingObj.note, '已結算 AA 拆帳');
+      touchTransactionMetadata_(incomingBefore, incomingObj);
       data[incomingRowIdx] = headers.map(function (h) { return incomingObj[h] !== undefined ? incomingObj[h] : ''; });
+      incomingObj = normalizeTransactionForOutput_(incomingObj);
       updatedTransactions.push(incomingObj);
+      auditPairs.push({ before: incomingBefore, after: incomingObj });
     }
 
     if (dateCol !== -1) {
@@ -3061,10 +4428,17 @@ function settleSplit_(payload) {
     sheet.getRange(2, 1, data.length - 1, headers.length).setValues(data.slice(1));
     invalidateBootstrapCache_();
 
+    const auditResult = auditTransactionPairs_(auditPairs, {
+      actor: 'user',
+      action: 'settle_split',
+      label: '復原 AA 結算'
+    });
     return {
       ok: true,
       updatedTransactions: updatedTransactions,
-      incomingTransaction: incomingObj
+      incomingTransaction: incomingObj,
+      undo: auditResult.undo,
+      actionGroupId: auditResult.actionGroupId
     };
   } finally {
     lock.releaseLock();
@@ -3294,11 +4668,12 @@ function testTelegramNotification_(payload) {
     '時間：' + escapeTelegramHtml_(nowStr) + ' (HKT)'
   ].join('\n');
 
-  sendTelegramMessage_(botToken, chatId, msg);
+  TELEGRAM_EVENT_CONTEXT_ = 'test_notification';
+  try { sendTelegramMessage_(botToken, chatId, msg); } finally { TELEGRAM_EVENT_CONTEXT_ = ''; }
   return { ok: true, message: '測試通知已發送至 Telegram！請檢查 iPhone 通知。' };
 }
 
-function sendTelegramMessage_(botToken, chatId, htmlText) {
+function sendTelegramMessageInternal_(botToken, chatId, htmlText) {
   const cleanToken = String(botToken || '').trim();
   const cleanChatId = String(chatId || '').trim();
   if (!/^\d+:[A-Za-z0-9_-]+$/.test(cleanToken)) {
@@ -3343,6 +4718,34 @@ function sendTelegramMessage_(botToken, chatId, htmlText) {
     throw new Error('Telegram 發送失敗：' + desc);
   }
   return data;
+}
+
+
+
+function sendTelegramMessage_(botToken, chatId, htmlText) {
+  const startedAt = Date.now();
+  const kind = TELEGRAM_EVENT_CONTEXT_ || 'telegram_message';
+  try {
+    const result = sendTelegramMessageInternal_(botToken, chatId, htmlText);
+    recordAutomationEvent_({
+      source: 'telegram',
+      event_type: 'created',
+      status: 'success',
+      duration_ms: Date.now() - startedAt,
+      details: { stage: 'telegram_sent', kind: kind }
+    });
+    return result;
+  } catch (err) {
+    recordAutomationEvent_({
+      source: 'telegram',
+      event_type: 'failed',
+      status: 'failed',
+      duration_ms: Date.now() - startedAt,
+      error_code: err.message || 'telegram_failed',
+      details: { stage: 'telegram_failed', kind: kind }
+    });
+    throw err;
+  }
 }
 
 function formatSourceLabel_(source) {
@@ -3414,7 +4817,8 @@ function notifyNewTransactionIfEnabled_(tx) {
     lines.push('備註：' + escapeTelegramHtml_(tx.note));
   }
 
-  sendTelegramMessage_(botToken, chatId, lines.join('\n'));
+  TELEGRAM_EVENT_CONTEXT_ = 'new_transaction';
+  try { sendTelegramMessage_(botToken, chatId, lines.join('\n')); } finally { TELEGRAM_EVENT_CONTEXT_ = ''; }
 }
 
 function checkAndNotifyBudgetAlert_(tx) {
@@ -3468,7 +4872,8 @@ function checkAndNotifyBudgetAlert_(tx) {
     '最新入帳：' + escapeTelegramHtml_(tx.merchant || '') + ' HK$' + SharedCore.personalNetHkd(tx).toFixed(2)
   ].join('\n');
 
-  sendTelegramMessage_(botToken, chatId, msg);
+  TELEGRAM_EVENT_CONTEXT_ = 'budget_alert';
+  try { sendTelegramMessage_(botToken, chatId, msg); } finally { TELEGRAM_EVENT_CONTEXT_ = ''; }
 
   monthSent[key] = true;
   if (level >= 100) {

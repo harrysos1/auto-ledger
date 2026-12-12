@@ -1,5 +1,11 @@
 import { CURRENCIES, formatHktDate, getCurrentHktYearMonth, getSourceMeta, normalizePaymentMethod } from './config.js';
 import {
+  activeTransactions,
+  buildAuditDiff,
+  computeAutomationHealth,
+  formatClassificationMeta,
+  isDeletedTransaction,
+  isTrashPurgeEligible,
   computePendingSplitHkd,
   extractCurrencyAmount,
   findDuplicateTransaction,
@@ -24,6 +30,12 @@ import {
 } from './shared-core.js';
 
 export {
+  activeTransactions,
+  buildAuditDiff,
+  computeAutomationHealth,
+  formatClassificationMeta,
+  isDeletedTransaction,
+  isTrashPurgeEligible,
   computePendingSplitHkd,
   extractCurrencyAmount,
   findDuplicateTransaction,
@@ -466,6 +478,7 @@ export function isRecurringAlreadyLogged(rec, yearMonth, existingTxList = []) {
 
   for (const tx of existingTxList) {
     if (recRef && tx.source_ref && String(tx.source_ref) === recRef) return true;
+    if (isDeletedTransaction(tx)) continue;
     if (
       tx.source === 'recurring' &&
       String(tx.date || '').startsWith(yearMonth) &&
@@ -671,7 +684,7 @@ export function findRecentOctopusPlaceholder(incoming, existingList = []) {
 
   for (let i = existingList.length - 1; i >= 0; i--) {
     const item = existingList[i];
-    if (item.source !== 'octopus') continue;
+    if (!item || isDeletedTransaction(item) || item.source !== 'octopus') continue;
     if (Number(item.amount_hkd) !== 0 || item.status !== 'needs_review') continue;
     const itemTime = new Date(item.timestamp).getTime();
     if (Number.isNaN(itemTime)) continue;
@@ -691,7 +704,7 @@ export function findRecentOctopusForZeroDraft(incoming, existingList = []) {
 
   for (let i = existingList.length - 1; i >= 0; i--) {
     const item = existingList[i];
-    if (item.source !== 'octopus') continue;
+    if (!item || isDeletedTransaction(item) || item.source !== 'octopus') continue;
     const itemTime = new Date(item.timestamp).getTime();
     if (Number.isNaN(itemTime)) continue;
     const diffMin = Math.abs(incTime - itemTime) / 60000;
@@ -932,7 +945,7 @@ function computeStatsForRows(rows = [], budgets = [], opts = {}) {
  * Compute comprehensive monthly statistics for Overview & Analytics.
  */
 export function computeMonthlyStats(transactions = [], budgets = [], yearMonth, taxReserve = null) {
-  const ymRows = transactions.filter((t) => (t.date || '').startsWith(yearMonth));
+  const ymRows = activeTransactions(transactions).filter((t) => (t.date || '').startsWith(yearMonth));
   return computeStatsForRows(ymRows, budgets, { yearMonth, taxReserve, activeMonths: 1 });
 }
 
@@ -940,7 +953,7 @@ export function computeMonthlyStats(transactions = [], budgets = [], yearMonth, 
  * Compute range-consistent statistics across any filtered transaction list (for Excel export & custom periods).
  */
 export function computeRangeStats(transactions = [], budgets = [], rangeLabel = '全部篩選區間', opts = {}) {
-  return computeStatsForRows(transactions, budgets, {
+  return computeStatsForRows(activeTransactions(transactions), budgets, {
     rangeLabel,
     taxReserve: opts.taxReserve,
     activeMonths: opts.activeMonths
@@ -1080,7 +1093,7 @@ export function computeAccountCycles(transactions = [], accounts = [], reference
     });
   }
 
-  for (const t of transactions) {
+  for (const t of activeTransactions(transactions)) {
     if (!t || (t.type !== 'expense' && t.type !== 'refund')) continue;
     const matched = matchAccountForTx(t, activeAccounts);
     if (!matched) continue;
@@ -1122,7 +1135,7 @@ export function computeSplitSummary(transactions = []) {
   let totalPending = 0;
   let totalRecovered = 0;
 
-  for (const t of transactions) {
+  for (const t of activeTransactions(transactions)) {
     if (!t || (t.type !== 'expense' && t.type !== 'refund')) continue;
     const recovered = Math.max(0, Number(t.recovered_hkd) || 0);
     const expected = Math.max(0, Number(t.split_expected_hkd) || 0);
@@ -1186,7 +1199,7 @@ export function computeSplitSummary(transactions = []) {
 export function computeTripRollups(transactions = []) {
   const tagMap = new Map();
 
-  for (const t of transactions) {
+  for (const t of activeTransactions(transactions)) {
     if (!t) continue;
     const tags = parseTagsList(t.tags);
     if (!tags.length) continue;
@@ -1379,7 +1392,7 @@ export function computePeriodAnalytics(transactions = [], budgets = [], period =
   const p = period || resolveAnalyticsPeriod('month');
   const round2 = (n) => Math.round(n * 100) / 100;
 
-  const periodTxs = (transactions || []).filter((t) => {
+  const periodTxs = activeTransactions(transactions || []).filter((t) => {
     if (!t) return false;
     const d = String(t.date || '').slice(0, 10);
     return d && d >= p.startDate && d <= p.endDate;

@@ -14,6 +14,8 @@ import {
   computePendingSplitHkd,
   computeSplitSummary,
   convertToHkd,
+  formatClassificationMeta,
+  isDeletedTransaction,
   isGenericPlaceholderMerchant,
   matchAccountForTx,
   normalizeTagsString,
@@ -136,7 +138,20 @@ let isConfirmBusy = false;
 export function openModal(html) {
   const backdrop = document.getElementById('modal-backdrop');
   const panel = document.getElementById('modal-panel');
-  panel.innerHTML = html;
+  if (html && typeof html === 'object') {
+    panel.innerHTML = `
+      <div class="modal-header">
+        <h3 class="modal-title">${escapeHtml(html.title || '')}</h3>
+        <button id="modal-close" class="icon-btn" type="button" aria-label="關閉">✕</button>
+      </div>
+      ${html.bodyHtml || ''}
+      ${html.footerHtml ? `<div class="modal-footer">${html.footerHtml}</div>` : ''}
+    `;
+    const closeBtn = document.getElementById('modal-close');
+    if (closeBtn) closeBtn.addEventListener('click', closeModal);
+  } else {
+    panel.innerHTML = html;
+  }
   backdrop.classList.add('open');
 }
 
@@ -289,6 +304,416 @@ export function openConfirmModal({
     }
   });
 }
+
+
+/* ==================== Milestone 6.1 Trust UI ==================== */
+
+export function formatRelativeTime(value) {
+  if (!value) return '未有紀錄';
+  const ms = new Date(value).getTime();
+  if (Number.isNaN(ms)) return '未有紀錄';
+  const diffMin = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (diffMin < 1) return '剛剛';
+  if (diffMin < 60) return `${diffMin} 分鐘前`;
+  const diffHours = Math.round(diffMin / 60);
+  if (diffHours < 48) return `${diffHours} 小時前`;
+  const diffDays = Math.round(diffHours / 24);
+  return `${diffDays} 日前`;
+}
+
+export function classificationHtml(tx) {
+  const meta = formatClassificationMeta(tx || {});
+  return `
+    <div class="classification-meta" title="分類來源">
+      <span class="classification-meta-label">分類來源</span>
+      <span>${escapeHtml(meta.display)}</span>
+    </div>
+  `;
+}
+
+export function applyReturnedTransactions(transactions = []) {
+  const list = Array.isArray(transactions) ? transactions : [];
+  for (const tx of list) {
+    if (!tx || !tx.id) continue;
+    const idx = state.transactions.findIndex((item) => item.id === tx.id);
+    if (isDeletedTransaction(tx)) {
+      if (idx !== -1) state.transactions.splice(idx, 1);
+    } else if (idx !== -1) {
+      state.transactions[idx] = tx;
+    } else {
+      state.transactions.unshift(tx);
+    }
+  }
+  state.transactions.sort((a, b) =>
+    String(b.timestamp || b.date || '').localeCompare(String(a.timestamp || a.date || ''))
+  );
+}
+
+export async function refreshAutomationHealthState() {
+  try {
+    const res = await LedgerApi.getAutomationHealth();
+    if (res.automationHealth) state.automationHealth = res.automationHealth;
+    if (res.trashCount !== undefined) state.trashCount = Number(res.trashCount) || 0;
+    if (res.lastSync !== undefined) state.lastSync = res.lastSync || '';
+    return res;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function showUndoToast(message, undo, onAfter = null) {
+  if (!undo || !undo.actionGroupId) {
+    showToast(message);
+    return;
+  }
+  showToast(message, 'success', {
+    actionLabel: 'Undo 復原',
+    duration: 10000,
+    onAction: async () => {
+      const res = await LedgerApi.revertActionGroup(undo.actionGroupId);
+      applyReturnedTransactions(res.transactions || []);
+      await refreshAutomationHealthState();
+      updateTopbarChrome();
+      renderCurrentView();
+      if (typeof onAfter === 'function') await onAfter(res);
+      showToast('已復原上一步操作');
+    }
+  });
+}
+
+function healthStatusLabel(status) {
+  return {
+    healthy: '正常',
+    warning: '需要注意',
+    error: '異常',
+    idle: '閒置',
+    unknown: '未有紀錄'
+  }[status] || status || '未知';
+}
+
+export async function openAutomationHealthModal() {
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">自動入帳健康中心</h3>
+      <button id="modal-close" class="icon-btn" type="button" aria-label="關閉">✕</button>
+    </div>
+    <div class="empty-state" style="padding:24px 0;">正在讀取自動化狀態...</div>
+  `);
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+
+  const render = async () => {
+    const res = await refreshAutomationHealthState();
+    const health = (res && res.automationHealth) || state.automationHealth;
+    if (!health) {
+      openModal(`
+        <div class="modal-header">
+          <h3 class="modal-title">自動入帳健康中心</h3>
+          <button id="modal-close" class="icon-btn" type="button" aria-label="關閉">✕</button>
+        </div>
+        <div class="empty-state" style="padding:24px 0;">暫時未能讀取健康狀態，請稍後再試。</div>
+      `);
+      document.getElementById('modal-close').addEventListener('click', closeModal);
+      return;
+    }
+
+    const needsAction = Number(health.needsReviewCount) || 0;
+    const pendingOctopus = Number(health.pendingOctopusCount) || 0;
+    openModal(`
+      <div class="modal-header">
+        <h3 class="modal-title">自動入帳健康中心</h3>
+        <button id="modal-close" class="icon-btn" type="button" aria-label="關閉">✕</button>
+      </div>
+      <div class="health-summary health-${escapeHtml(health.overallStatus || 'unknown')}">
+        <strong>${health.overallStatus === 'healthy' ? '自動入帳正常' : health.overallStatus === 'error' ? '自動入帳有異常' : health.overallStatus === 'warning' ? '自動入帳需要注意' : '自動入帳狀態未明'}</strong>
+        <span>Gmail ${escapeHtml(formatRelativeTime(health.lastGmailSync))}同步 · 上一筆交易 ${escapeHtml(formatRelativeTime(health.lastTransactionAt))}${needsAction ? ` · ${needsAction} 筆待核對` : ''}${pendingOctopus ? ` · ${pendingOctopus} 筆八達通待補金額` : ''}</span>
+      </div>
+      <div class="health-source-list">
+        ${(health.sources || []).map((source) => `
+          <section class="health-source-card">
+            <div class="health-source-head">
+              <div>
+                <strong>${escapeHtml(source.label || source.source)}</strong>
+                <div class="health-source-expected">預期：${escapeHtml(source.expected || '')}</div>
+              </div>
+              <span class="health-status-pill health-${escapeHtml(source.status)}">${escapeHtml(healthStatusLabel(source.status))}</span>
+            </div>
+            <p class="health-source-message">${escapeHtml(source.message || '')}</p>
+            <div class="health-source-grid">
+              <span>最後成功<br><strong>${escapeHtml(formatRelativeTime(source.lastSuccessAt))}</strong></span>
+              <span>最後交易<br><strong>${escapeHtml(formatRelativeTime(source.lastTransactionAt))}</strong></span>
+              <span>24 小時<br><strong class="num">新增 ${source.created24h || 0} · 合併 ${source.merged24h || 0}</strong></span>
+              <span>略過／失敗<br><strong class="num">${source.skipped24h || 0} / ${source.failed24h || 0}</strong></span>
+            </div>
+            ${source.lastFailure ? `<div class="health-failure">最近失敗（${escapeHtml(formatRelativeTime(source.lastFailureAt))}）：${escapeHtml(source.lastFailure)}</div>` : ''}
+            <div class="health-action-text">建議：${escapeHtml(source.action || '')}</div>
+          </section>
+        `).join('')}
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;">
+        <button id="btn-health-refresh" class="btn" style="flex:1;" type="button">重新檢查</button>
+        <button id="btn-health-sync-gmail" class="btn btn-primary" style="flex:1;" type="button">立即同步 Gmail</button>
+      </div>
+    `);
+    document.getElementById('modal-close').addEventListener('click', closeModal);
+    document.getElementById('btn-health-refresh').addEventListener('click', render);
+    document.getElementById('btn-health-sync-gmail').addEventListener('click', async (event) => {
+      const btn = event.currentTarget;
+      btn.disabled = true;
+      btn.textContent = '同步中...';
+      try {
+        const syncRes = await LedgerApi.syncGmail();
+        await render();
+        renderCurrentView();
+        showToast(`Gmail 同步完成：新增 ${syncRes.added || 0}、合併 ${syncRes.merged || 0}、略過 ${syncRes.skipped || 0}${syncRes.failed ? `、失敗 ${syncRes.failed}` : ''}`);
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = '立即同步 Gmail';
+        showToast(err.message || 'Gmail 同步失敗', 'error');
+      }
+    });
+  };
+
+  await render();
+}
+
+export async function openTrashModal() {
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">回收桶</h3>
+      <button id="modal-close" class="icon-btn" type="button" aria-label="關閉">✕</button>
+    </div>
+    <div class="empty-state" style="padding:24px 0;">正在讀取回收桶...</div>
+  `);
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+
+  const render = async () => {
+    let res;
+    try {
+      res = await LedgerApi.listTrash(200);
+    } catch (err) {
+      showToast(err.message || '讀取回收桶失敗', 'error');
+      return;
+    }
+    const trash = res.transactions || [];
+    state.trashCount = Number(res.trashCount ?? trash.length) || 0;
+    openModal(`
+      <div class="modal-header">
+        <h3 class="modal-title">回收桶（${trash.length} 筆）</h3>
+        <button id="modal-close" class="icon-btn" type="button" aria-label="關閉">✕</button>
+      </div>
+      <p class="trust-modal-note">刪除的帳目會保留至少 30 日供還原。超過 30 日只會標示「可永久清除」，系統不會自動永久刪除。</p>
+      ${trash.length ? `
+        <div class="trust-toolbar">
+          <label class="check-row"><input id="trash-select-all" type="checkbox" /> <span>全選</span></label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="btn-trash-restore-selected" class="btn btn-sm btn-primary" type="button">還原所選</button>
+            <button id="btn-trash-purge-selected" class="btn btn-sm btn-danger" type="button">永久清除所選</button>
+          </div>
+        </div>
+        <div class="trash-list">
+          ${trash.map((tx) => `
+            <div class="trash-row">
+              <label class="trash-row-main">
+                <input type="checkbox" data-trash-select="${escapeHtml(tx.id)}" />
+                <span>
+                  <strong>${escapeHtml(tx.merchant || '未知商戶')}</strong>
+                  <small>${escapeHtml(tx.date || '')} · ${escapeHtml(tx.category || '其他')} · 刪除於 ${escapeHtml(formatRelativeTime(tx.deleted_at))}${tx.purge_eligible ? ' · 可永久清除' : ''}</small>
+                </span>
+              </label>
+              <div class="trash-row-actions">
+                <strong class="num">${formatHKD(tx.amount_hkd || 0)}</strong>
+                <button class="btn btn-sm" data-trash-restore="${escapeHtml(tx.id)}" type="button">還原</button>
+                <button class="btn btn-sm btn-danger" data-trash-purge="${escapeHtml(tx.id)}" type="button">永久清除</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      ` : '<div class="empty-state" style="padding:24px 0;">回收桶暫時無帳目。</div>'}
+    `);
+    document.getElementById('modal-close').addEventListener('click', closeModal);
+    if (!trash.length) return;
+
+    const selectedIds = () => Array.from(document.querySelectorAll('[data-trash-select]:checked'))
+      .map((input) => input.dataset.trashSelect);
+
+    document.getElementById('trash-select-all').addEventListener('change', (event) => {
+      document.querySelectorAll('[data-trash-select]').forEach((input) => {
+        input.checked = event.currentTarget.checked;
+      });
+    });
+
+    const restoreIds = async (ids) => {
+      if (!ids.length) {
+        showToast('請先選擇要還原的帳目', 'error');
+        return;
+      }
+      const restoreRes = await LedgerApi.restoreTransactions(ids);
+      applyReturnedTransactions(restoreRes.transactions || []);
+      await refreshAutomationHealthState();
+      updateTopbarChrome();
+      renderCurrentView();
+      showUndoToast(`已還原 ${restoreRes.restoredCount ?? ids.length} 筆帳目`, restoreRes.undo, render);
+      await render();
+    };
+
+    const purgeIds = (ids) => {
+      if (!ids.length) {
+        showToast('請先選擇要永久清除的帳目', 'error');
+        return;
+      }
+      const targets = trash.filter((tx) => ids.includes(tx.id));
+      openConfirmModal({
+        title: `永久清除 ${ids.length} 筆帳目？`,
+        message: '此操作不能復原。只有在你明確確認後，系統才會永久刪除回收桶內的所選帳目。',
+        detailsHtml: targets.slice(0, 5).map((tx) => `
+          <div class="confirm-summary-row"><span class="confirm-summary-label">${escapeHtml(tx.date || '')}</span><span class="confirm-summary-val">${escapeHtml(tx.merchant || '未知商戶')} · ${formatHKD(tx.amount_hkd || 0)}</span></div>
+        `).join(''),
+        confirmLabel: '確認永久清除',
+        onConfirm: async () => {
+          const purgeRes = await LedgerApi.purgeTrash(ids);
+          await refreshAutomationHealthState();
+          renderCurrentView();
+          showToast(`已永久清除 ${purgeRes.purgedCount ?? ids.length} 筆帳目`);
+          await render();
+        }
+      });
+    };
+
+    document.getElementById('btn-trash-restore-selected').addEventListener('click', () => {
+      restoreIds(selectedIds()).catch((err) => showToast(err.message || '還原失敗', 'error'));
+    });
+    document.getElementById('btn-trash-purge-selected').addEventListener('click', () => purgeIds(selectedIds()));
+    document.querySelectorAll('[data-trash-restore]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        restoreIds([btn.dataset.trashRestore]).catch((err) => showToast(err.message || '還原失敗', 'error'));
+      });
+    });
+    document.querySelectorAll('[data-trash-purge]').forEach((btn) => {
+      btn.addEventListener('click', () => purgeIds([btn.dataset.trashPurge]));
+    });
+  };
+
+  await render();
+}
+
+function auditActionLabel(action) {
+  return {
+    create_transaction: '建立帳目',
+    update_transaction: '修改帳目',
+    batch_update_transactions: '批量修改',
+    verify_transaction: '核對帳目',
+    batch_verify_transactions: '批量核對',
+    categorize_transaction: '修改分類',
+    batch_categorize_transactions: '批量改分類',
+    triage_confirm: 'Triage 確認',
+    triage_aa_split: 'Triage AA 拆帳',
+    delete_transaction: '刪除帳目',
+    batch_delete_transactions: '批量刪除',
+    restore_transaction: '還原帳目',
+    batch_restore_transactions: '批量還原',
+    purge_transaction: '永久清除',
+    settle_split: 'AA 結算',
+    merge_duplicate: '合併重複通知',
+    upgrade_octopus_placeholder: '八達通補填實數',
+    revert_action_group: '復原操作'
+  }[action] || action || '操作';
+}
+
+function auditFieldLabel(field) {
+  return {
+    merchant: '商戶', date: '日期', category: '分類', type: '類型', status: '狀態',
+    amount_hkd: '港幣金額', amount_orig: '原幣金額', currency: '幣別',
+    recovered_hkd: '已收 AA', split_expected_hkd: '待收 AA', split_with: '拆帳對象',
+    payment_method: '付款工具', note: '備註', tags: '標籤', deleted_at: '刪除時間',
+    deleted_by: '刪除者', classification_source: '分類來源',
+    classification_confidence: '分類信心度', classification_reason: '分類原因',
+    linked_tx_id: '關聯帳目', source: '來源', purged: '永久清除'
+  }[field] || field;
+}
+
+function auditValueText(value) {
+  if (value === '' || value === null || value === undefined) return '（空白）';
+  if (typeof value === 'boolean') return value ? '是' : '否';
+  return String(value);
+}
+
+export async function openAuditLogModal() {
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">操作紀錄／Audit Log</h3>
+      <button id="modal-close" class="icon-btn" type="button" aria-label="關閉">✕</button>
+    </div>
+    <div class="empty-state" style="padding:24px 0;">正在讀取操作紀錄...</div>
+  `);
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+
+  const render = async () => {
+    let res;
+    try {
+      res = await LedgerApi.listAuditLog(100);
+    } catch (err) {
+      showToast(err.message || '讀取操作紀錄失敗', 'error');
+      return;
+    }
+    const entries = res.entries || [];
+    openModal(`
+      <div class="modal-header">
+        <h3 class="modal-title">操作紀錄／Audit Log</h3>
+        <button id="modal-close" class="icon-btn" type="button" aria-label="關閉">✕</button>
+      </div>
+      <p class="trust-modal-note">只顯示被修改欄位、操作者同時間，不包含完整電郵、SMS、Token 或銀行帳戶秘密。</p>
+      ${entries.length ? `<div class="audit-list">${entries.map((entry) => {
+        const fields = Array.from(new Set([
+          ...Object.keys(entry.before || {}),
+          ...Object.keys(entry.after || {})
+        ]));
+        const canRevert = entry.action_group_id && !entry.reverted_at &&
+          entry.action !== 'purge_transaction' &&
+          (!entry.undo_expires_at || new Date(entry.undo_expires_at).getTime() >= Date.now());
+        return `
+          <section class="audit-entry">
+            <div class="audit-entry-head">
+              <div>
+                <strong>${escapeHtml(auditActionLabel(entry.action))}</strong>
+                <small>${escapeHtml(formatRelativeTime(entry.occurred_at))} · ${escapeHtml(entry.actor || 'user')} · ${escapeHtml(entry.entity_id || '')}</small>
+              </div>
+              ${entry.reverted_at ? '<span class="tag">已復原</span>' : canRevert ? `<button class="btn btn-sm" data-audit-revert="${escapeHtml(entry.action_group_id)}" type="button">Undo</button>` : ''}
+            </div>
+            ${fields.length ? `<div class="audit-diff-list">${fields.map((field) => `
+              <div class="audit-diff-row">
+                <span>${escapeHtml(auditFieldLabel(field))}</span>
+                <span>${escapeHtml(auditValueText(entry.before ? entry.before[field] : ''))} → <strong>${escapeHtml(auditValueText(entry.after ? entry.after[field] : ''))}</strong></span>
+              </div>
+            `).join('')}</div>` : '<div class="audit-diff-row"><span>無欄位變更摘要</span></div>'}
+          </section>
+        `;
+      }).join('')}</div>` : '<div class="empty-state" style="padding:24px 0;">暫時無操作紀錄。</div>'}
+    `);
+    document.getElementById('modal-close').addEventListener('click', closeModal);
+    document.querySelectorAll('[data-audit-revert]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = '復原中...';
+        try {
+          const revertRes = await LedgerApi.revertActionGroup(btn.dataset.auditRevert);
+          applyReturnedTransactions(revertRes.transactions || []);
+          await refreshAutomationHealthState();
+          updateTopbarChrome();
+          renderCurrentView();
+          showToast(`已復原 ${revertRes.revertedCount || 0} 項操作`);
+          await render();
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = 'Undo';
+          showToast(err.message || '復原失敗', 'error');
+        }
+      });
+    });
+  };
+
+  await render();
+}
+
 
 export function openEditModal(tx) {
   const activeCats = getActiveCategories();
@@ -444,6 +869,8 @@ export function openEditModal(tx) {
         <input id="edit-note" class="input" value="${escapeHtml(tx.note || '')}" placeholder="例如：3人晚餐、已收 PayMe" />
       </div>
     </div>
+
+    ${classificationHtml(tx)}
 
     ${
       tx.source || tx.payment_method || tx.merchant_raw || tx.linked_tx_id
@@ -634,7 +1061,11 @@ export function openEditModal(tx) {
         note: cleanedNote
       };
       const learnRule = selectedType !== 'income' && document.getElementById('edit-learn-rule').checked;
-      const res = await LedgerApi.updateTransaction(tx.id, updates, learnRule, state.fxRates);
+      const res = await LedgerApi.updateTransaction(tx.id, updates, {
+        learnRule,
+        auditAction: updates.category !== tx.category ? 'categorize_transaction' : 'update_transaction',
+        undoLabel: '復原修改'
+      }, state.fxRates);
       const idx = state.transactions.findIndex((item) => item.id === tx.id);
       if (idx !== -1 && res.transaction) state.transactions[idx] = res.transaction;
       if (res.rules) state.rules = res.rules;
@@ -642,7 +1073,7 @@ export function openEditModal(tx) {
       closeModal();
       updateTopbarChrome();
       renderCurrentView();
-      showToast(learnRule ? '已儲存帳目並學習商戶規則' : '已更新帳目');
+      showUndoToast(learnRule ? '已儲存帳目並學習商戶規則' : '已更新帳目', res.undo);
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -651,21 +1082,22 @@ export function openEditModal(tx) {
   document.getElementById('btn-delete-tx').addEventListener('click', () => {
     const net = tx.my_share_hkd ?? calculateNetShare(tx.amount_hkd, tx.recovered_hkd);
     openConfirmModal({
-      title: '確認刪除此筆帳目？',
-      message: '刪除後將會從帳本與統計報表中永久移除，無法復原。',
+      title: '將此筆帳目移至回收桶？',
+      message: '帳目會即時從帳本與統計中移除，但會保留在回收桶至少 30 日，可隨時還原；系統不會自動永久刪除。',
       detailsHtml: `
         <div class="confirm-summary-row"><span class="confirm-summary-label">商戶 / 項目</span><span class="confirm-summary-val">${escapeHtml(tx.merchant || '未知商戶')}</span></div>
         <div class="confirm-summary-row"><span class="confirm-summary-label">日期 / 分類</span><span class="confirm-summary-val">${escapeHtml(tx.date || '')} · ${escapeHtml(tx.category || '其他')}</span></div>
         <div class="confirm-summary-row"><span class="confirm-summary-label">金額</span><span class="confirm-summary-val num">${formatHKD(net)}</span></div>
       `,
-      confirmLabel: '確認永久刪除',
+      confirmLabel: '移至回收桶',
       onConfirm: async () => {
-        await LedgerApi.deleteTransaction(tx.id);
+        const res = await LedgerApi.deleteTransaction(tx.id);
         state.transactions = state.transactions.filter((item) => item.id !== tx.id);
+        state.trashCount = (Number(state.trashCount) || 0) + (Number(res.deletedCount) || 0);
         closeModal();
         updateTopbarChrome();
         renderCurrentView();
-        showToast('已刪除帳目');
+        showUndoToast('已移至回收桶', res.undo);
       }
     });
   });
@@ -681,6 +1113,7 @@ export function openQuickAddModal() {
   const counterparties = getRecentCounterparties(state.transactions);
   const recentTags = getRecentTags(state.transactions, state.defaultTripTag);
   const canUseOcr = state.mode === 'live' && Boolean(state.capabilities && state.capabilities.hasGemini);
+  let ocrClassification = null;
 
   openModal(`
     <div class="modal-header">
@@ -864,6 +1297,11 @@ export function openQuickAddModal() {
           mimeType: compressed.mimeType
         });
         const draft = normalizeOcrDraft(rawDraft, activeCats.map((c) => c.label));
+        ocrClassification = {
+          classification_source: rawDraft.classification_source || 'gemini',
+          classification_confidence: rawDraft.classification_confidence ?? draft.confidence,
+          classification_reason: rawDraft.classification_reason || `Gemini 收據辨識信心度 ${Math.round((Number(draft.confidence) || 0) * 100)}%`
+        };
 
         if (draft.amount_orig > 0) {
           document.getElementById('add-amount').value = draft.amount_orig;
@@ -966,6 +1404,7 @@ export function openQuickAddModal() {
         date: dateVal,
         timestamp: `${dateVal}T${nowTime}+08:00`,
         source: 'manual',
+        ...(ocrClassification || {}),
         note: document.getElementById('add-note').value.trim()
       }, state.fxRates);
       state.transactions.unshift(created);
@@ -1231,7 +1670,7 @@ export function openRuleModal(existingRule = null) {
 
 export function openTriageModal(startTxId = null) {
   const queue = state.transactions
-    .filter((t) => t.status === 'needs_review')
+    .filter((t) => !isDeletedTransaction(t) && t.status === 'needs_review')
     .sort((a, b) => (b.timestamp || b.date || '').localeCompare(a.timestamp || a.date || ''));
 
   if (!queue.length) {
@@ -1266,6 +1705,7 @@ export function openTriageModal(startTxId = null) {
             <span class="triage-date">${escapeHtml(tx.date || '')} ${escapeHtml(formatHktTime(tx.timestamp || ''))}</span>
           </div>
           <div class="triage-merchant">${escapeHtml(tx.merchant || '未命名商戶')}</div>
+          ${classificationHtml(tx)}
           ${tx.note ? `<div class="triage-note">${escapeHtml(tx.note)}</div>` : ''}
 
           <div class="form-field" style="margin-top:12px;">
@@ -1310,7 +1750,7 @@ export function openTriageModal(startTxId = null) {
       setTimeout(() => amtInput?.focus(), 40);
     }
 
-    async function commitAndNext(patch) {
+    async function commitAndNext(patch, auditAction = 'triage_confirm') {
       const nextAmt = readMathValue('triage-amount', currentAmt);
       if (!Number.isFinite(nextAmt) || nextAmt <= 0) {
         showToast('請輸入有效金額', 'error');
@@ -1325,9 +1765,15 @@ export function openTriageModal(startTxId = null) {
         ...patch
       };
       try {
-        const updated = await LedgerApi.updateTransaction(tx.id, finalPatch, { learnRule });
+        const res = await LedgerApi.updateTransaction(tx.id, finalPatch, {
+          learnRule,
+          auditAction,
+          undoLabel: '復原 Triage 操作'
+        });
+        const updated = res.transaction || res;
         const i = state.transactions.findIndex((x) => x.id === tx.id);
         if (i !== -1) state.transactions[i] = updated || { ...tx, ...finalPatch };
+        showUndoToast('已確認此筆帳目', res.undo);
         idx += 1;
         renderCard();
       } catch (err) {
@@ -1357,7 +1803,7 @@ export function openTriageModal(startTxId = null) {
         category: tx.category || '其他',
         split_expected_hkd: half,
         recovered_hkd: 0
-      });
+      }, 'triage_aa_split');
     });
 
     document.getElementById('triage-skip').addEventListener('click', () => {
@@ -1367,8 +1813,10 @@ export function openTriageModal(startTxId = null) {
 
     document.getElementById('triage-delete').addEventListener('click', async () => {
       try {
-        await LedgerApi.deleteTransaction(tx.id);
+        const res = await LedgerApi.deleteTransaction(tx.id);
         state.transactions = state.transactions.filter((x) => x.id !== tx.id);
+        state.trashCount = (Number(state.trashCount) || 0) + (Number(res.deletedCount) || 0);
+        showUndoToast('已移至回收桶', res.undo);
         idx += 1;
         renderCard();
       } catch (err) {

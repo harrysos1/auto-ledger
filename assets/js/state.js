@@ -38,6 +38,9 @@ export const state = {
   fxRates: getDefaultFxRates(),
   notifications: getDefaultNotificationSettings(),
   capabilities: { hasGemini: false },
+  automationHealth: null,
+  trashCount: 0,
+  lastSync: '',
   liveInsights: null,
   paymentChartMode: 'method',
   loadedSince: '',
@@ -73,17 +76,50 @@ export function exitBatchMode() {
   document.body.classList.remove('batch-mode-active');
 }
 
-export function showToast(msg, type = 'success') {
+export function showToast(msg, type = 'success', options = {}) {
   const box = document.getElementById('toast-container');
+  if (!box) return null;
   const el = document.createElement('div');
-  el.className = `toast ${type}`;
-  el.textContent = msg;
-  box.appendChild(el);
-  setTimeout(() => {
+  el.className = `toast ${type}${options.actionLabel ? ' has-action' : ''}`;
+  const text = document.createElement('span');
+  text.className = 'toast-message';
+  text.textContent = msg;
+  el.appendChild(text);
+
+  let dismissed = false;
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
     el.style.opacity = '0';
     el.style.transition = 'opacity 0.2s';
     setTimeout(() => el.remove(), 220);
-  }, 3000);
+  };
+
+  if (options.actionLabel && typeof options.onAction === 'function') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-action-btn';
+    btn.textContent = options.actionLabel;
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.textContent = '處理中...';
+      try {
+        await options.onAction();
+        dismiss();
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = options.actionLabel;
+        showToast(err.message || '復原失敗', 'error');
+      }
+    });
+    el.appendChild(btn);
+  }
+
+  box.appendChild(el);
+  const duration = Number(options.duration) || (options.actionLabel ? 10000 : 3000);
+  setTimeout(dismiss, duration);
+  return el;
 }
 
 export function updateTopbarChrome() {
@@ -94,7 +130,7 @@ export function updateTopbarChrome() {
   txt.textContent = state.mode === 'live' ? 'Live Google Sheets' : 'Demo 預覽';
 
   const reviewCount = state.transactions.filter(
-    (t) => (t.date || '').startsWith(state.yearMonth) && t.status === 'needs_review'
+    (t) => !t.deleted_at && (t.date || '').startsWith(state.yearMonth) && t.status === 'needs_review'
   ).length;
   const badgeText = reviewCount > 99 ? '99+' : String(reviewCount);
   ['sidebar-review-badge', 'mobile-review-badge'].forEach((elId) => {

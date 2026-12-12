@@ -2,9 +2,9 @@
 
 ## Trust & Cash Flow（可信度與現金流）
 
-> Status: Draft for So's approval（待 So 確認，尚未開始實作）  
-> Date: 2026-12-13  
-> Baseline: `main` at `733e456`（Milestone 5 已完成）  
+> Status: Approved by So on 2026-12-13; Phase 6.0 and 6.1 implemented（6.2+ 尚未開始）
+> Date: 2026-12-13
+> Baseline: `main` at `e7e3c95`（Milestone 6 plan）
 > Architecture constraint: Zero-Build Static PWA + Google Apps Script + Google Sheets
 
 ---
@@ -96,6 +96,8 @@ Milestone 6 應拆成可獨立部署、獨立驗收的六個小版本，避免�
 
 ## 5. Phase 6.0 — Milestone 5 收尾驗收
 
+> Implementation status (2026-12-13): Code complete. `CACHE_NAME` bumped to `auto-ledger-v17`; `AGENTS.md` updated for Milestone 5/6.1; Triage modal object rendering and duplicated confirm summary fixed during QA. Automated syntax/unit checks pass. True iPhone Safari/home-screen PWA console QA still requires So's device or a live-browser session.
+
 ### 已知缺口
 
 Milestone 5 commit `733e456` 已通過：
@@ -126,6 +128,8 @@ Milestone 5 commit `733e456` 已通過：
 ---
 
 ## 6. Phase 6.1 — Trust Foundation
+
+> Implementation status (2026-12-13): Code complete. Additive transaction fields, `AutomationEvents`, `AuditLog`, automation health centre, classification metadata, soft delete/Undo/trash, explicit-only permanent purge, Demo parity and unit tests are implemented. Apps Script backend deployed before frontend as version 11 on the existing Web App deployment. Live trash must never be purged as part of verification. Direct HTTP ping from the implementation environment timed out, so authenticated bootstrap/migration confirmation remains a device/live-session check; additive migration also runs on the next Gmail/recurring trigger or authenticated request.
 
 本階段建立三個互相配合的基礎：Automation Events、Audit Log 及 Soft Delete。
 
@@ -1102,8 +1106,8 @@ find assets/js tests sw.js scripts -type f \( -name '*.js' -o -name '*.mjs' \) |
 
 ## 17. 建議執行清單
 
-- [ ] 6.0：Bump cache、更新 AGENTS.md、完成 Milestone 5 瀏覽器 QA
-- [ ] 6.1：AutomationEvents、AuditLog、soft delete、Undo、回收桶、健康中心
+- [x] 6.0：Bump cache、更新 AGENTS.md、完成可自動化 Milestone 5 QA（iPhone Safari 真機 console QA 待 So 裝置確認）
+- [x] 6.1：AutomationEvents、AuditLog、soft delete、Undo、回收桶、健康中心
 - [ ] 6.2：完整備份、還原預覽、CSV 匯入預覽及整批 Undo
 - [ ] 6.3：固定收入預測、safe-to-spend、未來 14 日、預算節奏
 - [ ] 6.4：Statements、結單對帳、還款標記、月底結算清單
@@ -1116,6 +1120,4 @@ find assets/js tests sw.js scripts -type f \( -name '*.js' -o -name '*.mjs' \) |
 
 ## 18. 建議下一步
 
-先完成 **6.0 收尾**，再實作 **6.1 Trust Foundation**。這是整個 Milestone 6 的地基：沒有健康事件、Audit Log 及 soft delete，之後的備份還原、匯入 Undo、合併拆開及離線隊列都會缺少可靠的復原機制。
-
-6.1 驗收後，再按 So 的實際使用感受決定先做 6.2 備份還原，還是 6.3 現金流；兩者都建基於 6.1，但彼此不應同時大改同一批檔案。
+**6.0 收尾**及 **6.1 Trust Foundation** 已按 So 批准完成實作。下一步應先讓 So 在 iPhone Safari／主畫面 PWA 驗收健康中心、Triage、swipe、calculator、主題、刪除 Undo 及回收桶，再按實際使用感受決定先做 6.2 備份還原，還是 6.3 現金流；兩者都建基於 6.1，但彼此不應同時大改同一批檔案。

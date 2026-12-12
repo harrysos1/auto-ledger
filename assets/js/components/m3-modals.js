@@ -17,7 +17,7 @@ import {
   state,
   updateTopbarChrome
 } from '../state.js';
-import { closeModal, openModal } from './modals.js';
+import { closeModal, openModal, showUndoToast } from './modals.js';
 
 const SWATCH_COLORS = [
   '#EF4444', '#F97316', '#F59E0B', '#10B981', '#14B8A6',
@@ -331,6 +331,7 @@ export function openSettleSplitModal(incomingTx = null, prefilterPerson = '') {
   // Incoming income/payme/fps candidates eligible to mark as AA settlement transfer
   const candidates = state.transactions.filter(
     (t) =>
+      !t.deleted_at &&
       t.type === 'income' &&
       (Number(t.amount_hkd) || 0) > 0 &&
       (t.source === 'payme' || t.source === 'fps' || t.status === 'needs_review' || String(t.merchant || '').toLowerCase().includes('payme'))
@@ -540,7 +541,7 @@ export function openSettleSplitModal(incomingTx = null, prefilterPerson = '') {
       closeModal();
       updateTopbarChrome();
       renderCurrentView();
-      showToast(`已完成 ${allocList.length} 筆 AA 拆帳結算！`);
+      showUndoToast(`已完成 ${allocList.length} 筆 AA 拆帳結算！`, res.undo);
     } catch (err) {
       btn.disabled = false;
       btn.textContent = '確認結算並扣減待收';

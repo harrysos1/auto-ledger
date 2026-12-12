@@ -273,6 +273,7 @@ export function findDuplicateTransaction(incoming, existingList, options) {
     if (!item) continue;
 
     if (incoming.source_ref && item.source_ref && incoming.source_ref === item.source_ref) return item;
+    if (isDeletedTransaction(item)) continue;
     if (isNaN(incTime) || isNaN(incAmt)) continue;
 
     const itemAmt = Number(item.amount_hkd);
@@ -327,7 +328,7 @@ export function personalNetHkd(t) {
 
 /** Signed contribution to consumption spend: expense = +net, refund = -net, others = 0. */
 export function spendContributionHkd(t) {
-  if (!t) return 0;
+  if (!t || isDeletedTransaction(t)) return 0;
   if (t.type === 'expense') return personalNetHkd(t);
   if (t.type === 'refund') return -personalNetHkd(t);
   return 0;
@@ -343,7 +344,7 @@ export function summarizeNetSpend(transactions, yearMonth, category) {
   let total = 0;
   for (let i = 0; i < list.length; i++) {
     const t = list[i];
-    if (!t || String(t.date || '').indexOf(yearMonth) !== 0) continue;
+    if (!t || isDeletedTransaction(t) || String(t.date || '').indexOf(yearMonth) !== 0) continue;
     if (category && t.category !== category) continue;
     const delta = spendContributionHkd(t);
     if (!delta) continue;
@@ -695,4 +696,312 @@ export function evaluateSimpleMath(raw) {
 }
 
 
+
+
+/* ==================== Milestone 6.1 Trust Foundation ==================== */
+
+export function isDeletedTransaction(tx) {
+  return Boolean(tx && String(tx.deleted_at || '').trim());
+}
+
+export function activeTransactions(transactions) {
+  return (Array.isArray(transactions) ? transactions : []).filter(function (tx) {
+    return tx && !isDeletedTransaction(tx);
+  });
+}
+
+export function isTrashPurgeEligible(tx, now, retentionDays) {
+  if (!isDeletedTransaction(tx)) return false;
+  var deletedMs = new Date(tx.deleted_at).getTime();
+  var nowMs = now ? new Date(now).getTime() : Date.now();
+  var days = retentionDays === undefined || retentionDays === null ? 30 : Number(retentionDays);
+  if (isNaN(deletedMs) || isNaN(nowMs) || !(days >= 0)) return false;
+  return nowMs - deletedMs >= days * 86400000;
+}
+
+export function formatClassificationMeta(tx) {
+  var source = String((tx && tx.classification_source) || '').trim();
+  var labels = {
+    merchant_rule: '商戶規則',
+    gemini: 'Gemini AI',
+    fallback: '未識別／兜底分類',
+    manual: '手動分類',
+    shortcut_hint: '捷徑提示',
+    recurring: '固定排程',
+    import: '匯入資料'
+  };
+  var rawConfidence = tx ? tx.classification_confidence : '';
+  var confidence = rawConfidence === '' || rawConfidence === null || rawConfidence === undefined
+    ? null
+    : Number(rawConfidence);
+  if (confidence !== null && (isNaN(confidence) || !isFinite(confidence))) confidence = null;
+  if (confidence !== null) confidence = Math.max(0, Math.min(1, confidence));
+  var reason = String((tx && tx.classification_reason) || '').trim();
+  var label = source ? (labels[source] || source) : '舊紀錄／未記錄';
+  var parts = [label];
+  if (confidence !== null) parts.push('信心度 ' + Math.round(confidence * 100) + '%');
+  if (reason) parts.push(reason);
+  return {
+    source: source,
+    label: label,
+    confidence: confidence,
+    reason: reason,
+    display: parts.join(' · ')
+  };
+}
+
+var AUDIT_SENSITIVE_KEYS_ = {
+  token: 1, api_token: 1, ingest_token: 1, bot_token: 1, chat_id: 1,
+  password: 1, pin: 1, pin_hash: 1, api_key: 1, gemini_api_key: 1,
+  imagebase64: 1, image_base64: 1, raw_text: 1, sms: 1, body: 1
+};
+
+function auditValueEqual_(a, b) {
+  if (a === b) return true;
+  var aEmpty = a === '' || a === null || a === undefined;
+  var bEmpty = b === '' || b === null || b === undefined;
+  if (aEmpty && bEmpty) return true;
+  if (typeof a === 'number' || typeof b === 'number') {
+    var na = Number(a);
+    var nb = Number(b);
+    if (!isNaN(na) && !isNaN(nb) && na === nb) return true;
+  }
+  return String(a) === String(b);
+}
+
+export function buildAuditDiff(before, after, fields) {
+  var beforeObj = before || {};
+  var afterObj = after || {};
+  var keys = Array.isArray(fields) && fields.length ? fields.slice() : [];
+  if (!keys.length) {
+    var seen = {};
+    Object.keys(beforeObj).concat(Object.keys(afterObj)).forEach(function (key) {
+      if (!seen[key]) { seen[key] = 1; keys.push(key); }
+    });
+  }
+  var beforeDiff = {};
+  var afterDiff = {};
+  var changedFields = [];
+  keys.forEach(function (key) {
+    if (AUDIT_SENSITIVE_KEYS_[String(key).toLowerCase()]) return;
+    if (key === 'updated_at' || key === 'row_version') return;
+    if (!auditValueEqual_(beforeObj[key], afterObj[key])) {
+      beforeDiff[key] = beforeObj[key] === undefined ? '' : beforeObj[key];
+      afterDiff[key] = afterObj[key] === undefined ? '' : afterObj[key];
+      changedFields.push(key);
+    }
+  });
+  return { before: beforeDiff, after: afterDiff, changedFields: changedFields };
+}
+
+function automationSourceKey_(source) {
+  var s = String(source || '').trim().toLowerCase();
+  if (s === 'gmail' || s === 'email' || s === 'fps' || s === 'payme') return 'gmail';
+  if (s === 'apple_wallet' || s === 'wallet_notification' || s === 'apple_pay' || s === 'octopus' || s === 'shortcut') return 'apple_wallet';
+  if (s === 'sms' || s === 'raw_text' || s === 'raw') return 'sms';
+  if (s === 'recurring') return 'recurring';
+  if (s === 'manual') return 'manual';
+  if (s === 'receipt_ocr' || s === 'ocr') return 'receipt_ocr';
+  if (s === 'telegram') return 'telegram';
+  return s || 'unknown';
+}
+
+function automationTxSourceKey_(tx) {
+  var s = String((tx && tx.source) || '').trim().toLowerCase();
+  if (s === 'email' || s === 'fps' || s === 'payme') return 'gmail';
+  if (s === 'apple_pay' || s === 'octopus') return 'apple_wallet';
+  if (s === 'sms') return 'sms';
+  if (s === 'recurring') return 'recurring';
+  if (s === 'manual') return 'manual';
+  return '';
+}
+
+function parseAutomationTime_(value) {
+  if (!value) return 0;
+  var ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  return isNaN(ms) ? 0 : ms;
+}
+
+function automationIso_(ms) {
+  return ms > 0 ? new Date(ms).toISOString() : '';
+}
+
+export function computeAutomationHealth(input) {
+  var opts = input || {};
+  var events = Array.isArray(opts.events) ? opts.events : [];
+  var transactions = activeTransactions(opts.transactions || []);
+  var nowMs = parseAutomationTime_(opts.now) || Date.now();
+  var dayAgo = nowMs - 86400000;
+  var defs = [
+    { source: 'gmail', label: 'Gmail 銀行電郵', expected: '每 10 分鐘', action: '重新同步 Gmail；如持續失敗，檢查 Apps Script trigger 同 Gmail 授權。' },
+    { source: 'apple_wallet', label: 'Apple Wallet／捷徑', expected: '有消費時', action: '檢查 iPhone 捷徑自動化是否仍然啟用；長時間無消費不代表故障。' },
+    { source: 'sms', label: 'SMS／原始文字', expected: '有通知時', action: '檢查 iPhone 訊息捷徑；長時間無通知不代表故障。' },
+    { source: 'recurring', label: '每月固定排程', expected: '每日檢查', action: '檢查 Apps Script 每日 trigger 同固定排程設定。' },
+    { source: 'manual', label: '手動記帳', expected: '手動', action: '可直接用快速補記新增帳目。' },
+    { source: 'receipt_ocr', label: '收據 OCR', expected: '手動掃描時', action: '檢查 Gemini 設定，或改用手動輸入。' },
+    { source: 'telegram', label: 'Telegram 通知', expected: '有新帳目時', action: '檢查 Telegram Bot Token、Chat ID 同通知開關。' }
+  ];
+  var bySource = {};
+  defs.forEach(function (def) {
+    bySource[def.source] = {
+      source: def.source,
+      label: def.label,
+      expected: def.expected,
+      status: 'unknown',
+      lastSeenAt: '',
+      lastSuccessAt: '',
+      lastTransactionAt: '',
+      lastFailureAt: '',
+      lastFailure: '',
+      created24h: 0,
+      merged24h: 0,
+      skipped24h: 0,
+      failed24h: 0,
+      message: '',
+      action: def.action,
+      _lastSeenMs: 0,
+      _lastSuccessMs: 0,
+      _lastTxMs: 0,
+      _lastFailureMs: 0
+    };
+  });
+
+  events.forEach(function (event) {
+    if (!event) return;
+    var key = automationSourceKey_(event.source);
+    var bucket = bySource[key];
+    if (!bucket) return;
+    var occurredMs = parseAutomationTime_(event.occurred_at || event.created_at || event.timestamp);
+    if (!occurredMs) return;
+    var type = String(event.event_type || '').trim().toLowerCase();
+    var status = String(event.status || '').trim().toLowerCase();
+    var isFailure = status === 'failed' || status === 'error' || type === 'failed' || type === 'sync_failed';
+    var isSuccess = !isFailure && (
+      status === 'success' || status === 'completed' || status === 'ok' ||
+      type === 'created' || type === 'merged' || type === 'upgraded' ||
+      type === 'skipped' || type === 'sync_completed' || type === 'received'
+    );
+    if (occurredMs > bucket._lastSeenMs) bucket._lastSeenMs = occurredMs;
+    if (isSuccess && occurredMs > bucket._lastSuccessMs) bucket._lastSuccessMs = occurredMs;
+    if ((type === 'created' || type === 'upgraded' || event.tx_id) && occurredMs > bucket._lastTxMs) {
+      bucket._lastTxMs = occurredMs;
+    }
+    if (isFailure && occurredMs >= bucket._lastFailureMs) {
+      bucket._lastFailureMs = occurredMs;
+      var details = event.details_json || event.details || '';
+      var detailText = '';
+      if (details && typeof details === 'object') {
+        detailText = String(details.message || details.reason || details.stage || '');
+      } else if (typeof details === 'string' && details) {
+        try {
+          var parsedDetails = JSON.parse(details);
+          detailText = String(parsedDetails.message || parsedDetails.reason || parsedDetails.stage || '');
+        } catch (e) {
+          detailText = details.slice(0, 160);
+        }
+      }
+      bucket.lastFailure = String(event.error_code || detailText || '最近一次處理失敗').slice(0, 200);
+    }
+    if (occurredMs >= dayAgo) {
+      if (type === 'created' || type === 'upgraded') bucket.created24h += 1;
+      else if (type === 'merged') bucket.merged24h += 1;
+      else if (type === 'skipped') bucket.skipped24h += 1;
+      if (isFailure) bucket.failed24h += 1;
+    }
+  });
+
+  var lastTransactionMs = 0;
+  var needsReviewCount = 0;
+  var pendingOctopusCount = 0;
+  transactions.forEach(function (tx) {
+    if (tx.status === 'needs_review') needsReviewCount += 1;
+    if (tx.source === 'octopus' && Number(tx.amount_hkd) === 0 && tx.status === 'needs_review') {
+      pendingOctopusCount += 1;
+    }
+    var txMs = parseAutomationTime_(tx.created_at || tx.timestamp || tx.date);
+    if (txMs > lastTransactionMs) lastTransactionMs = txMs;
+    var key = automationTxSourceKey_(tx);
+    if (key && bySource[key] && txMs > bySource[key]._lastTxMs) {
+      bySource[key]._lastTxMs = txMs;
+      if (txMs > bySource[key]._lastSeenMs) bySource[key]._lastSeenMs = txMs;
+    }
+  });
+
+  var gmailSyncMs = parseAutomationTime_(opts.lastGmailSync);
+  if (gmailSyncMs > bySource.gmail._lastSuccessMs) bySource.gmail._lastSuccessMs = gmailSyncMs;
+  if (gmailSyncMs > bySource.gmail._lastSeenMs) bySource.gmail._lastSeenMs = gmailSyncMs;
+
+  defs.forEach(function (def) {
+    var b = bySource[def.source];
+    var successAgeMin = b._lastSuccessMs ? (nowMs - b._lastSuccessMs) / 60000 : Infinity;
+    var seenAgeMin = b._lastSeenMs ? (nowMs - b._lastSeenMs) / 60000 : Infinity;
+    var failedAfterSuccess = b._lastFailureMs > 0 && b._lastFailureMs > b._lastSuccessMs;
+
+    if (def.source === 'gmail') {
+      if (!b._lastSuccessMs) {
+        b.status = b._lastFailureMs ? 'error' : 'unknown';
+        b.message = b._lastFailureMs ? 'Gmail 同步曾失敗，尚未有成功紀錄' : '尚未有 Gmail 成功同步紀錄';
+      } else if (successAgeMin > 120) {
+        b.status = 'error';
+        b.message = 'Gmail 已超過 2 小時未成功同步';
+      } else if (successAgeMin > 30 || failedAfterSuccess) {
+        b.status = 'warning';
+        b.message = failedAfterSuccess ? 'Gmail 最近一次同步失敗' : 'Gmail 已超過 30 分鐘未成功同步';
+      } else {
+        b.status = 'healthy';
+        b.message = 'Gmail 同步正常';
+      }
+    } else if (def.source === 'recurring') {
+      if (!b._lastSuccessMs) {
+        b.status = b._lastFailureMs ? 'warning' : 'unknown';
+        b.message = b._lastFailureMs ? '固定排程檢查曾失敗' : '尚未有固定排程成功檢查紀錄';
+      } else if (successAgeMin > 36 * 60 || failedAfterSuccess) {
+        b.status = 'warning';
+        b.message = failedAfterSuccess ? '固定排程最近一次檢查失敗' : '固定排程已超過 36 小時未成功檢查';
+      } else {
+        b.status = 'healthy';
+        b.message = '固定排程檢查正常';
+      }
+    } else if (failedAfterSuccess) {
+      b.status = 'warning';
+      b.message = def.label + '最近一次處理失敗';
+    } else if (!b._lastSeenMs) {
+      b.status = 'unknown';
+      b.message = '尚未收到' + def.label + '事件';
+    } else if (seenAgeMin > 7 * 24 * 60) {
+      b.status = 'idle';
+      b.message = def.label + '一段時間無新事件；無交易時屬正常';
+    } else {
+      b.status = 'healthy';
+      b.message = def.label + '最近運作正常';
+    }
+
+    b.lastSeenAt = automationIso_(b._lastSeenMs);
+    b.lastSuccessAt = automationIso_(b._lastSuccessMs);
+    b.lastTransactionAt = automationIso_(b._lastTxMs);
+    b.lastFailureAt = automationIso_(b._lastFailureMs);
+    delete b._lastSeenMs;
+    delete b._lastSuccessMs;
+    delete b._lastTxMs;
+    delete b._lastFailureMs;
+  });
+
+  var sources = defs.map(function (def) { return bySource[def.source]; });
+  var overallStatus = 'healthy';
+  if (sources.some(function (s) { return s.status === 'error'; })) overallStatus = 'error';
+  else if (sources.some(function (s) { return s.status === 'warning'; })) overallStatus = 'warning';
+  else if (bySource.gmail.status === 'unknown' || bySource.recurring.status === 'unknown') overallStatus = 'unknown';
+
+  return {
+    generatedAt: automationIso_(nowMs),
+    mode: String(opts.mode || ''),
+    overallStatus: overallStatus,
+    sources: sources,
+    needsReviewCount: needsReviewCount,
+    pendingOctopusCount: pendingOctopusCount,
+    needsActionCount: needsReviewCount,
+    lastTransactionAt: automationIso_(lastTransactionMs),
+    lastGmailSync: automationIso_(gmailSyncMs)
+  };
+}
 

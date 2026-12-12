@@ -11,6 +11,7 @@ import {
   calculateNetShare,
   computePendingSplitHkd,
   computeSplitSummary,
+  isDeletedTransaction,
   normalizeTagsString,
   parseTagsList
 } from '../parser-core.js';
@@ -28,12 +29,14 @@ import {
   closeModal,
   openConfirmModal,
   openEditModal,
-  openModal
+  openModal,
+  showUndoToast
 } from '../components/modals.js';
 
 function getAllDistinctTags(transactions = []) {
   const tagsSet = new Set();
   for (const t of transactions) {
+    if (!t || isDeletedTransaction(t)) continue;
     for (const tg of parseTagsList(t && t.tags)) {
       tagsSet.add(tg);
     }
@@ -47,6 +50,7 @@ function getFilteredTransactions() {
   const q = qRaw.replace(/^#+/, '');
 
   return state.transactions.filter((t) => {
+    if (isDeletedTransaction(t)) return false;
     if ((!f.tag || f.tag === 'all') && !(t.date || '').startsWith(state.yearMonth)) return false;
     if (!f.showTransfers && t.type === 'transfer') return false;
     if (f.onlyReview && t.status !== 'needs_review') return false;
@@ -518,12 +522,12 @@ function bindTxRowClicks(root = document.getElementById('view-root')) {
       const id = btn.dataset.quickApprove;
       btn.disabled = true;
       try {
-        const res = await LedgerApi.updateTransaction(id, { status: 'verified' }, false, state.fxRates);
+        const res = await LedgerApi.updateTransaction(id, { status: 'verified' }, { learnRule: false, auditAction: 'verify_transaction', undoLabel: '復原核對' }, state.fxRates);
         const idx = state.transactions.findIndex((item) => item.id === id);
         if (idx !== -1 && res.transaction) state.transactions[idx] = res.transaction;
         updateTopbarChrome();
         renderCurrentView();
-        showToast('已確認核對該筆帳目');
+        showUndoToast('已確認核對該筆帳目', res.undo);
       } catch (err) {
         btn.disabled = false;
         showToast(err.message || '確認失敗', 'error');
@@ -602,12 +606,13 @@ function bindTxRowClicks(root = document.getElementById('view-root')) {
       if (finalDx > 64) {
         if (tx.status === 'needs_review' && !isPendingOctopusAmount(tx)) {
           try {
-            const updated = await LedgerApi.updateTransaction(tx.id, { status: 'verified' }, { learnRule: false });
+            const res = await LedgerApi.updateTransaction(tx.id, { status: 'verified' }, { learnRule: false, auditAction: 'verify_transaction', undoLabel: '復原核對' });
+            const updated = res.transaction || res;
             const i = state.transactions.findIndex((x) => x.id === tx.id);
             if (i !== -1) state.transactions[i] = updated || { ...tx, status: 'verified' };
             updateTopbarChrome();
             renderCurrentView();
-            showToast('已快速確認');
+            showUndoToast('已快速確認', res.undo);
           } catch (err) {
             showToast(err.message || '確認失敗', 'error');
           }
@@ -680,14 +685,14 @@ function openBatchApproveModal(ids) {
     goBtn.textContent = '處理中...';
     try {
       const learnRule = document.getElementById('batch-approve-learn').checked;
-      const res = await LedgerApi.batchUpdateTransactions(approvableIds, { status: 'verified' }, learnRule);
+      const res = await LedgerApi.batchUpdateTransactions(approvableIds, { status: 'verified' }, { learnRule, auditAction: 'batch_verify_transactions', undoLabel: '復原批量核對' });
       mergeBatchUpdatedTransactions(res.transactions);
       if (res.rules) state.rules = res.rules;
       exitBatchMode();
       closeModal();
       updateTopbarChrome();
       renderCurrentView();
-      showToast(`已批量確認 ${res.updatedCount ?? approvableIds.length} 筆帳目`);
+      showUndoToast(`已批量確認 ${res.updatedCount ?? approvableIds.length} 筆帳目`, res.undo);
     } catch (err) {
       goBtn.disabled = false;
       goBtn.textContent = '確認標記已核對';
@@ -787,14 +792,14 @@ function openBatchCategorizeModal(ids) {
         updates.status = 'verified';
       }
       const learnRule = document.getElementById('batch-cat-learn').checked;
-      const res = await LedgerApi.batchUpdateTransactions(ids, updates, learnRule);
+      const res = await LedgerApi.batchUpdateTransactions(ids, updates, { learnRule, auditAction: 'batch_categorize_transactions', undoLabel: '復原批量改分類' });
       mergeBatchUpdatedTransactions(res.transactions);
       if (res.rules) state.rules = res.rules;
       exitBatchMode();
       closeModal();
       updateTopbarChrome();
       renderCurrentView();
-      showToast(`已批量更新 ${res.updatedCount ?? ids.length} 筆帳目`);
+      showUndoToast(`已批量更新 ${res.updatedCount ?? ids.length} 筆帳目`, res.undo);
     } catch (err) {
       goBtn.disabled = false;
       goBtn.textContent = `套用至 ${ids.length} 筆`;
@@ -813,14 +818,14 @@ function confirmBatchDelete(ids) {
     .join('、') + (targets.length > 3 ? ` 等 ${targets.length} 筆` : '');
 
   openConfirmModal({
-    title: `確認批量刪除 ${ids.length} 筆帳目？`,
-    message: '刪除後將會從帳本與統計報表中永久移除，無法復原。',
+    title: `將 ${ids.length} 筆帳目移至回收桶？`,
+    message: '帳目會即時從帳本與統計中移除，但會保留在回收桶至少 30 日，可一次全部還原；系統不會自動永久刪除。',
     detailsHtml: `
       <div class="confirm-summary-row"><span class="confirm-summary-label">筆數</span><span class="confirm-summary-val num">${ids.length} 筆</span></div>
       <div class="confirm-summary-row"><span class="confirm-summary-label">包含項目</span><span class="confirm-summary-val">${escapeHtml(sampleNames)}</span></div>
       <div class="confirm-summary-row"><span class="confirm-summary-label">合計金額</span><span class="confirm-summary-val num">${formatHKD(totalHkd)}</span></div>
     `,
-    confirmLabel: `確認刪除 (${ids.length} 筆)`,
+    confirmLabel: `移至回收桶 (${ids.length} 筆)`,
     onConfirm: async () => {
       const res = await LedgerApi.batchDeleteTransactions(ids);
       const idSet = new Set(ids);
@@ -828,7 +833,8 @@ function confirmBatchDelete(ids) {
       exitBatchMode();
       updateTopbarChrome();
       renderCurrentView();
-      showToast(`已批量刪除 ${res.deletedCount ?? ids.length} 筆帳目`);
+      state.trashCount = (Number(state.trashCount) || 0) + (Number(res.deletedCount) || 0);
+      showUndoToast(`已將 ${res.deletedCount ?? ids.length} 筆帳目移至回收桶`, res.undo);
     }
   });
 }

@@ -92,6 +92,20 @@ export function buildDemoLedger(referenceDate = new Date()) {
     const d = clampDay(ym, day);
     const amountHkd = partial.amount_hkd ?? partial.amount_orig;
     const recovered = partial.recovered_hkd || 0;
+    const demoSource = partial.source || 'apple_pay';
+    const demoClassification = partial.classification_source
+      ? {
+          classification_source: partial.classification_source,
+          classification_confidence: partial.classification_confidence ?? '',
+          classification_reason: partial.classification_reason || ''
+        }
+      : demoSource === 'recurring'
+        ? { classification_source: 'recurring', classification_confidence: 1, classification_reason: '每月固定排程自動入帳' }
+        : demoSource === 'manual'
+          ? { classification_source: 'manual', classification_confidence: 1, classification_reason: '用戶手動分類' }
+          : partial.status === 'needs_review'
+            ? { classification_source: 'gemini', classification_confidence: 0.68, classification_reason: 'Gemini 信心度 68%' }
+            : { classification_source: 'merchant_rule', classification_confidence: 1, classification_reason: `商戶規則：${partial.merchant || '商戶'} → ${partial.category || '其他'}` };
     tx.push({
       id: `demo_${seq++}`,
       date: d,
@@ -114,6 +128,17 @@ export function buildDemoLedger(referenceDate = new Date()) {
       linked_tx_id: partial.linked_tx_id || '',
       tags: partial.tags || '',
       split_expected_hkd: partial.split_expected_hkd || 0,
+      deleted_at: '',
+      deleted_by: '',
+      ...demoClassification,
+      created_at: `${d}T${time}:00+08:00`,
+      updated_at: `${d}T${time}:00+08:00`,
+      row_version: 1,
+      merged_into_id: '',
+      refund_of_tx_id: '',
+      category_allocations_json: '',
+      attachment_refs_json: '',
+      client_mutation_id: '',
       ...partial
     });
   };
@@ -195,8 +220,52 @@ export function buildDemoLedger(referenceDate = new Date()) {
     pushTx(h.ym, 25, '08:00', { source: 'recurring', merchant: '固定訂閱與會籍', category: '訂閱服務', amount_orig: h.sub, payment_method: 'HSBC 信用卡' });
   }
 
+  const nowMs = referenceDate.getTime();
+  const isoMinutesAgo = (minutes) => new Date(nowMs - minutes * 60000).toISOString();
+  pushTx(ym0, Math.min(curDay, 8), '12:20', {
+    source: 'apple_pay',
+    merchant: '已刪除示範帳目',
+    category: '餐飲',
+    amount_orig: 88,
+    payment_method: 'Apple Pay (HSBC Red)',
+    status: 'verified',
+    note: 'Demo 回收桶示範，可還原或明確確認永久清除',
+    deleted_at: isoMinutesAgo(60 * 26),
+    deleted_by: 'user'
+  });
+
+  const automationEvents = [
+    { id: 'demo_evt_gmail_sync', occurred_at: isoMinutesAgo(8), source: 'gmail', event_type: 'sync_completed', status: 'success', tx_id: '', source_ref_hash: '', added_count: 1, merged_count: 1, skipped_count: 2, duration_ms: 1840, error_code: '', details_json: JSON.stringify({ stage: 'gmail_sync_completed' }) },
+    { id: 'demo_evt_gmail_created', occurred_at: isoMinutesAgo(9), source: 'gmail', event_type: 'created', status: 'success', tx_id: '', source_ref_hash: 'demo', added_count: 1, merged_count: 0, skipped_count: 0, duration_ms: 320, error_code: '', details_json: '{}' },
+    { id: 'demo_evt_wallet_created', occurred_at: isoMinutesAgo(42), source: 'apple_wallet', event_type: 'created', status: 'success', tx_id: '', source_ref_hash: 'demo', added_count: 1, merged_count: 0, skipped_count: 0, duration_ms: 210, error_code: '', details_json: '{}' },
+    { id: 'demo_evt_sms_skipped', occurred_at: isoMinutesAgo(180), source: 'sms', event_type: 'skipped', status: 'success', tx_id: '', source_ref_hash: 'demo', added_count: 0, merged_count: 0, skipped_count: 1, duration_ms: 90, error_code: '', details_json: JSON.stringify({ reason: '非交易通知' }) },
+    { id: 'demo_evt_recurring', occurred_at: isoMinutesAgo(125), source: 'recurring', event_type: 'sync_completed', status: 'success', tx_id: '', source_ref_hash: '', added_count: 0, merged_count: 0, skipped_count: 3, duration_ms: 640, error_code: '', details_json: JSON.stringify({ stage: 'recurring_check_completed' }) },
+    { id: 'demo_evt_telegram_ok', occurred_at: isoMinutesAgo(50), source: 'telegram', event_type: 'created', status: 'success', tx_id: '', source_ref_hash: '', added_count: 0, merged_count: 0, skipped_count: 0, duration_ms: 280, error_code: '', details_json: JSON.stringify({ kind: 'new_transaction' }) },
+    { id: 'demo_evt_telegram_failed', occurred_at: isoMinutesAgo(35), source: 'telegram', event_type: 'failed', status: 'failed', tx_id: '', source_ref_hash: '', added_count: 0, merged_count: 0, skipped_count: 0, duration_ms: 900, error_code: 'Demo：Telegram 最近一次通知失敗', details_json: JSON.stringify({ kind: 'budget_alert' }) },
+    { id: 'demo_evt_ocr', occurred_at: isoMinutesAgo(1440), source: 'receipt_ocr', event_type: 'created', status: 'success', tx_id: '', source_ref_hash: '', added_count: 0, merged_count: 0, skipped_count: 0, duration_ms: 2400, error_code: '', details_json: JSON.stringify({ category: '餐飲', confidence: 0.92 }) }
+  ];
+  const auditLog = [
+    {
+      id: 'demo_aud_delete',
+      occurred_at: isoMinutesAgo(60 * 26),
+      actor: 'user',
+      action: 'delete_transaction',
+      entity_type: 'transaction',
+      entity_id: tx[tx.length - 1].id,
+      action_group_id: 'demo_act_delete',
+      before_json: JSON.stringify({ deleted_at: '', deleted_by: '' }),
+      after_json: JSON.stringify({ deleted_at: isoMinutesAgo(60 * 26), deleted_by: 'user' }),
+      undo_expires_at: new Date(nowMs + 29 * 86400000).toISOString(),
+      reverted_at: '',
+      details_json: JSON.stringify({ message: 'Demo 軟刪除示範' })
+    }
+  ];
+
   return {
     transactions: tx.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)),
+    automationEvents,
+    auditLog,
+    lastGmailSync: isoMinutesAgo(8),
     rules: structuredClone(DEFAULT_MERCHANT_RULES),
     budgets: structuredClone(DEFAULT_BUDGETS),
     recurring: structuredClone(DEFAULT_RECURRING),

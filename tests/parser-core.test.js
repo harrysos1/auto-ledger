@@ -1,4 +1,10 @@
 import {
+  activeTransactions,
+  buildAuditDiff,
+  computeAutomationHealth,
+  formatClassificationMeta,
+  isDeletedTransaction,
+  isTrashPurgeEligible,
   parseWalletNotification,
   calculateNetShare,
   computeAccountCycles,
@@ -45,6 +51,7 @@ import {
 import { computeResizeDimensions } from '../assets/js/ocr.js';
 import { LedgerApi, resetDemoState } from '../assets/js/api.js';
 import { buildCsvContent } from '../assets/js/exporter.js';
+import { buildDemoLedger } from '../assets/js/demo-data.js';
 
 const results = [];
 
@@ -1188,6 +1195,249 @@ test('evaluateSimpleMath evaluates valid expressions, precedence, and rejects in
   assertEqual(evaluateSimpleMath('1+2;process.exit()'), null);
   assertEqual(evaluateSimpleMath('1..2+3'), null);
 });
+
+
+// 58. M6.1: automation health stale Gmail, recurring warning, idle Apple Wallet
+test('computeAutomationHealth flags stale Gmail/recurring without treating idle Apple Wallet as failure', () => {
+  const now = new Date('2026-12-13T12:00:00+08:00');
+  const health = computeAutomationHealth({
+    now,
+    mode: 'live',
+    lastGmailSync: '2026-12-13T09:30:00+08:00',
+    events: [
+      { source: 'recurring', event_type: 'sync_completed', status: 'success', occurred_at: '2026-12-11T20:00:00+08:00' },
+      { source: 'apple_wallet', event_type: 'created', status: 'success', occurred_at: '2026-12-01T12:00:00+08:00', tx_id: 'tx_old' },
+      { source: 'telegram', event_type: 'failed', status: 'failed', occurred_at: '2026-12-13T11:00:00+08:00', error_code: 'chat not found' },
+      { source: 'telegram', event_type: 'created', status: 'success', occurred_at: '2026-12-13T11:30:00+08:00' }
+    ],
+    transactions: [
+      { id: 'tx_review', source: 'payme', status: 'needs_review', timestamp: '2026-12-13T11:00:00+08:00', amount_hkd: 10 },
+      { id: 'tx_oct', source: 'octopus', status: 'needs_review', timestamp: '2026-12-01T11:05:00+08:00', amount_hkd: 0 },
+      { id: 'tx_deleted', source: 'apple_pay', status: 'needs_review', timestamp: '2026-12-13T11:10:00+08:00', amount_hkd: 99, deleted_at: '2026-12-13T11:20:00+08:00' }
+    ]
+  });
+  const bySource = Object.fromEntries(health.sources.map((source) => [source.source, source]));
+  assertEqual(bySource.gmail.status, 'error');
+  assertEqual(bySource.recurring.status, 'warning');
+  assertEqual(bySource.apple_wallet.status, 'idle');
+  assertEqual(bySource.telegram.status, 'healthy');
+  assertEqual(bySource.telegram.failed24h, 1);
+  assertEqual(health.needsReviewCount, 2);
+  assertEqual(health.pendingOctopusCount, 1);
+  assertEqual(health.overallStatus, 'error');
+});
+
+// 59. M6.1: soft-deleted rows excluded from stats/search helpers/export but exact source_ref still idempotent
+test('soft-deleted transactions are excluded from stats/export and fuzzy dedup, while exact source_ref is retained', () => {
+  const deleted = {
+    id: 'tx_deleted',
+    date: '2026-12-10',
+    timestamp: '2026-12-10T12:00:00+08:00',
+    source: 'email',
+    type: 'expense',
+    merchant: 'Deleted Cafe',
+    category: '餐飲',
+    amount_hkd: 100,
+    my_share_hkd: 100,
+    status: 'needs_review',
+    source_ref: 'gmail_deleted_1',
+    deleted_at: '2026-12-11T12:00:00+08:00'
+  };
+  const active = {
+    id: 'tx_active',
+    date: '2026-12-10',
+    timestamp: '2026-12-10T13:00:00+08:00',
+    source: 'apple_pay',
+    type: 'expense',
+    merchant: 'Active Cafe',
+    category: '餐飲',
+    amount_hkd: 50,
+    my_share_hkd: 50,
+    status: 'verified'
+  };
+  assertTrue(isDeletedTransaction(deleted));
+  assertEqual(activeTransactions([deleted, active]).length, 1);
+  const stats = computeMonthlyStats([deleted, active], [], '2026-12');
+  assertEqual(stats.totalExpense, 50);
+  assertEqual(stats.needsReviewCount, 0);
+  assertEqual(summarizeNetSpend([deleted, active], '2026-12').total, 50);
+  const csv = buildCsvContent([deleted, active]);
+  assertTrue(csv.includes('Active Cafe'));
+  assertTrue(!csv.includes('Deleted Cafe'));
+
+  const exact = findDuplicateTransaction(
+    { source: 'email', merchant: 'Deleted Cafe', amount_hkd: 100, timestamp: deleted.timestamp, source_ref: 'gmail_deleted_1' },
+    [deleted]
+  );
+  assertEqual(exact.id, 'tx_deleted');
+  const fuzzy = findDuplicateTransaction(
+    { source: 'apple_pay', merchant: 'Deleted Cafe', amount_hkd: 100, timestamp: '2026-12-10T12:05:00+08:00' },
+    [deleted]
+  );
+  assertEqual(fuzzy, null);
+  assertTrue(isTrashPurgeEligible(deleted, new Date('2027-01-15T12:00:00+08:00'), 30));
+  assertTrue(!isTrashPurgeEligible(deleted, new Date('2026-12-20T12:00:00+08:00'), 30));
+});
+
+// 60. M6.1: classification metadata defaults and audit diff sanitization
+test('formatClassificationMeta and buildAuditDiff preserve unknown legacy data without leaking secrets', () => {
+  assertEqual(formatClassificationMeta({}).display, '舊紀錄／未記錄');
+  const meta = formatClassificationMeta({
+    classification_source: 'gemini',
+    classification_confidence: 0.68,
+    classification_reason: 'Gemini 信心度 68%'
+  });
+  assertEqual(meta.label, 'Gemini AI');
+  assertEqual(meta.confidence, 0.68);
+  assertTrue(meta.display.includes('68%'));
+
+  const diff = buildAuditDiff(
+    { category: '其他', status: 'needs_review', api_token: 'secret-old', row_version: 1 },
+    { category: '餐飲', status: 'verified', api_token: 'secret-new', row_version: 2 }
+  );
+  assertEqual(diff.changedFields.join(','), 'category,status');
+  assertTrue(!JSON.stringify(diff).includes('secret'));
+});
+
+// 61. M6.1: Demo seed contains health warning, needs-action, classification and trash sample
+test('buildDemoLedger seeds automation health, classification metadata and one trash item', () => {
+  const demo = buildDemoLedger(new Date('2026-12-13T12:00:00+08:00'));
+  assertTrue(demo.automationEvents.length >= 7);
+  assertEqual(demo.transactions.filter((tx) => tx.deleted_at).length, 1);
+  assertTrue(demo.transactions.some((tx) => tx.classification_source === 'gemini'));
+  assertTrue(demo.transactions.some((tx) => tx.classification_source === 'merchant_rule'));
+  const health = computeAutomationHealth({
+    events: demo.automationEvents,
+    transactions: demo.transactions,
+    lastGmailSync: demo.lastGmailSync,
+    now: new Date('2026-12-13T12:00:00+08:00'),
+    mode: 'demo'
+  });
+  const telegram = health.sources.find((source) => source.source === 'telegram');
+  assertEqual(telegram.status, 'warning');
+  assertTrue(health.needsReviewCount > 0);
+});
+
+// 62. M6.1: Demo soft delete, batch delete, Undo, trash restore and audit log
+await asyncTest('Demo LedgerApi soft delete and batch delete can be undone and restored from trash', async () => {
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const mem = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+      removeItem: (k) => mem.delete(k)
+    }
+  });
+  try {
+    resetDemoState();
+    const initial = await LedgerApi.bootstrap();
+    assertTrue(initial.automationHealth);
+    assertEqual(initial.trashCount, 1);
+    assertTrue(initial.transactions.every((tx) => !tx.deleted_at));
+
+    const target = initial.transactions.find((tx) => tx.type === 'expense' && Number(tx.amount_hkd) > 0);
+    const deleted = await LedgerApi.deleteTransaction(target.id);
+    assertEqual(deleted.deletedCount, 1);
+    assertTrue(Boolean(deleted.undo && deleted.undo.actionGroupId));
+    let afterDelete = await LedgerApi.bootstrap();
+    assertTrue(!afterDelete.transactions.some((tx) => tx.id === target.id));
+    assertEqual(afterDelete.trashCount, 2);
+
+    const reverted = await LedgerApi.revertActionGroup(deleted.undo.actionGroupId);
+    assertEqual(reverted.revertedCount, 1);
+    afterDelete = await LedgerApi.bootstrap();
+    assertTrue(afterDelete.transactions.some((tx) => tx.id === target.id));
+    assertEqual(afterDelete.trashCount, 1);
+
+    const batchTargets = afterDelete.transactions
+      .filter((tx) => tx.type === 'expense')
+      .slice(0, 2)
+      .map((tx) => tx.id);
+    const batchDeleted = await LedgerApi.batchDeleteTransactions(batchTargets);
+    assertEqual(batchDeleted.deletedCount, 2);
+    let trash = await LedgerApi.listTrash();
+    assertTrue(batchTargets.every((id) => trash.transactions.some((tx) => tx.id === id)));
+
+    const restored = await LedgerApi.restoreTransactions(batchTargets);
+    assertEqual(restored.restoredCount, 2);
+    trash = await LedgerApi.listTrash();
+    assertTrue(batchTargets.every((id) => !trash.transactions.some((tx) => tx.id === id)));
+
+    const audit = await LedgerApi.listAuditLog(20);
+    assertTrue(audit.entries.some((entry) => entry.action === 'batch_delete_transactions'));
+    assertTrue(audit.entries.some((entry) => entry.action === 'batch_restore_transactions'));
+    assertTrue(!JSON.stringify(audit.entries).includes('API_TOKEN'));
+  } finally {
+    if (prevDescriptor) {
+      Object.defineProperty(globalThis, 'localStorage', prevDescriptor);
+    } else {
+      delete globalThis.localStorage;
+    }
+  }
+});
+
+// 63. M6.1: Demo verify/category/AA settlement return Undo and revert from audit snapshots
+await asyncTest('Demo verify, category change and AA settlement expose audit-backed Undo', async () => {
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const mem = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+      removeItem: (k) => mem.delete(k)
+    }
+  });
+  try {
+    resetDemoState();
+    const initial = await LedgerApi.bootstrap();
+    const review = initial.transactions.find((tx) => tx.type === 'expense' && tx.status === 'needs_review' && Number(tx.amount_hkd) > 0);
+    const verified = await LedgerApi.updateTransaction(review.id, { status: 'verified' }, {
+      learnRule: false,
+      auditAction: 'verify_transaction'
+    });
+    assertTrue(Boolean(verified.undo));
+    await LedgerApi.revertActionGroup(verified.undo.actionGroupId);
+    let current = (await LedgerApi.bootstrap()).transactions.find((tx) => tx.id === review.id);
+    assertEqual(current.status, 'needs_review');
+
+    const categorized = await LedgerApi.updateTransaction(review.id, { category: '交通', status: 'verified' }, {
+      learnRule: false,
+      auditAction: 'categorize_transaction'
+    });
+    assertEqual(categorized.transaction.classification_source, 'manual');
+    await LedgerApi.revertActionGroup(categorized.undo.actionGroupId);
+    current = (await LedgerApi.bootstrap()).transactions.find((tx) => tx.id === review.id);
+    assertEqual(current.category, review.category);
+    assertEqual(current.classification_source, review.classification_source);
+
+    const beforeSettle = await LedgerApi.bootstrap();
+    const summary = computeSplitSummary(beforeSettle.transactions);
+    const allocations = summary.pendingTransactions.map((tx) => ({
+      txId: tx.id,
+      amount: computePendingSplitHkd(tx)
+    }));
+    const incoming = beforeSettle.transactions.find(
+      (tx) => tx.type === 'income' && String(tx.merchant || '').includes('Abbie')
+    );
+    const settled = await LedgerApi.settleSplit({ incomingTxId: incoming.id, allocations });
+    assertTrue(Boolean(settled.undo));
+    assertEqual(computeSplitSummary((await LedgerApi.bootstrap()).transactions).totalPending, 0);
+    await LedgerApi.revertActionGroup(settled.undo.actionGroupId);
+    const afterUndo = await LedgerApi.bootstrap();
+    assertEqual(computeSplitSummary(afterUndo.transactions).totalPending, summary.totalPending);
+    assertEqual(afterUndo.transactions.find((tx) => tx.id === incoming.id).type, 'income');
+  } finally {
+    if (prevDescriptor) {
+      Object.defineProperty(globalThis, 'localStorage', prevDescriptor);
+    } else {
+      delete globalThis.localStorage;
+    }
+  }
+});
+
 
 import { evaluateSimpleMath } from '../assets/js/shared-core.js';
 
