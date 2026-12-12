@@ -9,7 +9,10 @@ import {
   saveStoredConfig
 } from './api.js';
 import {
+  applyPrivacyMode,
+  loadPrivacyPreferences,
   registerAppHandlers,
+  savePrivacyPreferences,
   setView,
   shiftMonth,
   showToast,
@@ -51,8 +54,20 @@ async function loadInitialData() {
     state.lastSync = data.lastSync || '';
     state.loadedSince = data.loadedSince || '';
     state.hasOlderTransactions = Boolean(data.hasOlderTransactions);
+    state.statements = data.statements || [];
+    state.lastBackupAt = data.lastBackupAt || '';
+    state.savedViews = data.savedViews || [];
+    state.monthCloseChecks = data.monthCloseChecks || {};
+    state.outbox = data.outbox || [];
     updateTopbarChrome();
     renderCurrentView();
+    if (state.outbox.length && navigator.onLine) {
+      LedgerApi.flushOutbox().then(async (res) => {
+        state.outbox = res.outbox || [];
+        if (res.synced) { showToast(`已同步 ${res.synced} 項離線操作`); await loadInitialData(); }
+        else if (state.outbox.some((item) => item.status === 'conflict')) showToast('離線操作有衝突，請到設定處理', 'error');
+      }).catch(() => {});
+    }
     if (data.offlineFallback) {
       showToast(`離線中，顯示本機快取資料 (${data.error})`, 'error');
     }
@@ -107,6 +122,11 @@ async function handleManualSync() {
   });
 
   try {
+    if (state.outbox && state.outbox.length) {
+      const outboxRes = await LedgerApi.flushOutbox();
+      state.outbox = outboxRes.outbox || [];
+      if (state.outbox.some((item) => item.status === 'conflict')) showToast('離線操作有衝突，請到設定處理', 'error');
+    }
     if (state.mode === 'live') {
       showToast('正在同步 Gmail 銀行通知...');
       const res = await LedgerApi.syncGmail();
@@ -128,7 +148,11 @@ async function handleManualSync() {
   }
 }
 
-function initPinGate() {
+let isPinLocked = false;
+let lastActivityAt = Date.now();
+let hiddenAt = 0;
+function initPinGate(force = false) {
+  if (isPinLocked && !force) return Promise.resolve();
   const cfg = getStoredConfig();
   if (!cfg.pinHash) return Promise.resolve();
 
@@ -139,6 +163,7 @@ function initPinGate() {
   errEl.textContent = '';
   input.value = '';
   overlay.classList.add('open');
+  isPinLocked = true;
   setTimeout(() => input.focus(), 40);
 
   return new Promise((resolve) => {
@@ -148,6 +173,8 @@ function initPinGate() {
         unlockBtn.removeEventListener('click', attemptUnlock);
         input.removeEventListener('keydown', onKeyDown);
         overlay.classList.remove('open');
+        isPinLocked = false;
+        lastActivityAt = Date.now();
         errEl.textContent = '';
         resolve();
       } else {
@@ -193,6 +220,7 @@ function applyHashSetup() {
 
 document.addEventListener('DOMContentLoaded', async () => {
   registerServiceWorker();
+  loadPrivacyPreferences();
   await initPinGate();
   const hashSetup = applyHashSetup();
 
@@ -216,6 +244,38 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   document.getElementById('btn-mode-pill').addEventListener('click', () => setView('settings'));
+  document.getElementById('btn-privacy-toggle')?.addEventListener('click', () => {
+    state.privacyMode = !state.privacyMode;
+    savePrivacyPreferences();
+    applyPrivacyMode();
+    showToast(state.privacyMode ? '已隱藏金額與商戶' : '已顯示金額');
+  });
+  ['pointerdown', 'keydown', 'touchstart'].forEach((eventName) => document.addEventListener(eventName, () => { lastActivityAt = Date.now(); }, { passive: true }));
+  setInterval(() => {
+    if (!state.autoLockMinutes || isPinLocked || !getStoredConfig().pinHash) return;
+    if (Date.now() - lastActivityAt >= state.autoLockMinutes * 60000) initPinGate(true);
+  }, 15000);
+  document.addEventListener('visibilitychange', async () => {
+    const overlay = document.getElementById('privacy-blur-overlay');
+    if (document.hidden) {
+      hiddenAt = Date.now();
+      if (overlay) overlay.classList.add('open');
+      return;
+    }
+    if (overlay) overlay.classList.remove('open');
+    const awayMs = hiddenAt ? Date.now() - hiddenAt : 0;
+    if (state.autoLockMinutes && getStoredConfig().pinHash && awayMs >= state.autoLockMinutes * 60000) await initPinGate(true);
+    lastActivityAt = Date.now();
+  });
+  window.addEventListener('online', async () => {
+    if (!state.outbox || !state.outbox.length) return;
+    try {
+      const res = await LedgerApi.flushOutbox();
+      state.outbox = res.outbox || [];
+      if (res.synced) { showToast(`已同步 ${res.synced} 項離線操作`); await loadInitialData(); }
+      else if (state.outbox.some((item) => item.status === 'conflict')) showToast('離線操作有衝突，請到設定處理', 'error');
+    } catch (_) {}
+  });
   document.getElementById('btn-quick-add-top').addEventListener('click', openQuickAddModal);
   document.getElementById('fab-add').addEventListener('click', openQuickAddModal);
 

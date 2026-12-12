@@ -1,62 +1,108 @@
 import { CURRENCIES, formatHktDate, getCurrentHktYearMonth, getSourceMeta, normalizePaymentMethod } from './config.js';
 import {
-  activeTransactions,
-  buildAuditDiff,
-  computeAutomationHealth,
-  formatClassificationMeta,
-  isDeletedTransaction,
-  isTrashPurgeEligible,
-  computePendingSplitHkd,
+  parseAmountValue,
   extractCurrencyAmount,
-  findDuplicateTransaction,
-  formatEmailMerchantRaw,
-  formatLinkedAllocations,
-  getStatementCycleWindow,
   isAmountOnlyText,
   isGenericOctopusMerchant,
   isGenericPlaceholderMerchant,
-  matchAccountForTx,
+  isGenericDedupMerchant,
+  merchantTokens,
+  merchantsLikelySame,
+  stripEmailBoilerplate,
+  formatEmailMerchantRaw,
   matchMerchantRule,
-  normalizeOcrDraft,
-  normalizeTagsString,
-  normalizeTaxReserveConfig,
-  parseAmountValue,
-  parseLinkedAllocations,
-  parseTagsList,
+  findDuplicateTransaction,
   personalNetHkd,
   spendContributionHkd,
-  stripEmailBoilerplate,
-  summarizeNetSpend
+  summarizeNetSpend,
+  parseLinkedAllocations,
+  formatLinkedAllocations,
+  parseTagsList,
+  normalizeTagsString,
+  getStatementCycleWindow,
+  matchAccountForTx,
+  computePendingSplitHkd,
+  normalizeOcrDraft,
+  normalizeTaxReserveConfig,
+  evaluateSimpleMath,
+  isDeletedTransaction,
+  activeTransactions,
+  isTrashPurgeEligible,
+  formatClassificationMeta,
+  buildAuditDiff,
+  computeAutomationHealth,
+  parseCategoryAllocations,
+  normalizeCategoryAllocations,
+  categoryContributionBreakdown,
+  filterTransactions,
+  summarizeFilteredTransactions,
+  refundSummaryForTransaction,
+  backupChecksum,
+  sanitizeBackupValue,
+  buildBackupPayload,
+  validateBackupPayload,
+  planRestore,
+  parseCsvText,
+  detectCsvMapping,
+  planCsvImport,
+  computeBudgetPace,
+  computeCashFlowForecast,
+  generateStatementCycles,
+  computeStatementSummary,
+  computeMonthCloseChecklist
 } from './shared-core.js';
 
 export {
-  activeTransactions,
-  buildAuditDiff,
-  computeAutomationHealth,
-  formatClassificationMeta,
-  isDeletedTransaction,
-  isTrashPurgeEligible,
-  computePendingSplitHkd,
+  parseAmountValue,
   extractCurrencyAmount,
-  findDuplicateTransaction,
-  formatEmailMerchantRaw,
-  formatLinkedAllocations,
-  getStatementCycleWindow,
   isAmountOnlyText,
   isGenericOctopusMerchant,
   isGenericPlaceholderMerchant,
-  matchAccountForTx,
+  isGenericDedupMerchant,
+  merchantTokens,
+  merchantsLikelySame,
+  stripEmailBoilerplate,
+  formatEmailMerchantRaw,
   matchMerchantRule,
-  normalizeOcrDraft,
-  normalizeTagsString,
-  normalizeTaxReserveConfig,
-  parseAmountValue,
-  parseLinkedAllocations,
-  parseTagsList,
+  findDuplicateTransaction,
   personalNetHkd,
   spendContributionHkd,
-  stripEmailBoilerplate,
-  summarizeNetSpend
+  summarizeNetSpend,
+  parseLinkedAllocations,
+  formatLinkedAllocations,
+  parseTagsList,
+  normalizeTagsString,
+  getStatementCycleWindow,
+  matchAccountForTx,
+  computePendingSplitHkd,
+  normalizeOcrDraft,
+  normalizeTaxReserveConfig,
+  evaluateSimpleMath,
+  isDeletedTransaction,
+  activeTransactions,
+  isTrashPurgeEligible,
+  formatClassificationMeta,
+  buildAuditDiff,
+  computeAutomationHealth,
+  parseCategoryAllocations,
+  normalizeCategoryAllocations,
+  categoryContributionBreakdown,
+  filterTransactions,
+  summarizeFilteredTransactions,
+  refundSummaryForTransaction,
+  backupChecksum,
+  sanitizeBackupValue,
+  buildBackupPayload,
+  validateBackupPayload,
+  planRestore,
+  parseCsvText,
+  detectCsvMapping,
+  planCsvImport,
+  computeBudgetPace,
+  computeCashFlowForecast,
+  generateStatementCycles,
+  computeStatementSummary,
+  computeMonthCloseChecklist
 };
 
 /**
@@ -781,7 +827,9 @@ function computeStatsForRows(rows = [], budgets = [], opts = {}) {
     if (t.type === 'refund') {
       totalExpense -= net;
       const cat = t.category || '其他';
-      categoryMap.set(cat, (categoryMap.get(cat) || 0) - net);
+      for (const alloc of categoryContributionBreakdown(t)) {
+        categoryMap.set(alloc.category, (categoryMap.get(alloc.category) || 0) + alloc.amount_hkd);
+      }
 
       const src = t.source || 'manual';
       sourceMap.set(src, (sourceMap.get(src) || 0) - net);
@@ -807,7 +855,9 @@ function computeStatsForRows(rows = [], budgets = [], opts = {}) {
     totalRecovered += recovered;
 
     const cat = t.category || '其他';
-    categoryMap.set(cat, (categoryMap.get(cat) || 0) + net);
+    for (const alloc of categoryContributionBreakdown(t)) {
+      categoryMap.set(alloc.category, (categoryMap.get(alloc.category) || 0) + alloc.amount_hkd);
+    }
 
     const src = t.source || 'manual';
     sourceMap.set(src, (sourceMap.get(src) || 0) + net);
@@ -1504,12 +1554,15 @@ export function computeRecurringSchedule(recurring = [], fxRates = null, referen
 
   let monthlyExpenseHkd = 0;
   let monthlyInvestmentHkd = 0;
+  let monthlyIncomeHkd = 0;
   const upcoming = [];
 
   for (const r of activeItems) {
     const amountHkd = round2(convertToHkd(r.amount, r.currency || 'HKD', fxRates).amount_hkd);
     if (r.type === 'investment') {
       monthlyInvestmentHkd += amountHkd;
+    } else if (r.type === 'income') {
+      monthlyIncomeHkd += amountHkd;
     } else {
       monthlyExpenseHkd += amountHkd;
     }
@@ -1546,6 +1599,7 @@ export function computeRecurringSchedule(recurring = [], fxRates = null, referen
 
   monthlyExpenseHkd = round2(monthlyExpenseHkd);
   monthlyInvestmentHkd = round2(monthlyInvestmentHkd);
+  monthlyIncomeHkd = round2(monthlyIncomeHkd);
   const annualExpenseHkd = round2(monthlyExpenseHkd * 12);
   const annualInvestmentHkd = round2(monthlyInvestmentHkd * 12);
 
@@ -1554,6 +1608,8 @@ export function computeRecurringSchedule(recurring = [], fxRates = null, referen
     annualExpenseHkd,
     monthlyInvestmentHkd,
     annualInvestmentHkd,
+    monthlyIncomeHkd,
+    annualIncomeHkd: round2(monthlyIncomeHkd * 12),
     totalAnnualCommitHkd: round2(annualExpenseHkd + annualInvestmentHkd),
     upcoming
   };

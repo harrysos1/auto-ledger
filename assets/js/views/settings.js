@@ -1,5 +1,5 @@
 import { getActiveCategories, getAllCategories, renderIconByKey, setRuntimeCategories } from '../config.js';
-import { computeRangeStats, isDeletedTransaction, normalizeTagsString, normalizeTaxReserveConfig } from '../parser-core.js';
+import { computeRangeStats, detectCsvMapping, isDeletedTransaction, normalizeTagsString, normalizeTaxReserveConfig, parseCsvText } from '../parser-core.js';
 import {
   LedgerApi,
   getDefaultNotificationSettings,
@@ -10,23 +10,27 @@ import {
 } from '../api.js';
 import { exportCsv, exportExcel, exportJson } from '../exporter.js';
 import {
+  applyPrivacyMode,
   applyThemePreference,
   ensureHistoryLoaded,
   escapeHtml,
   getThemePreference,
   loadInitialData,
   renderCurrentView,
+  savePrivacyPreferences,
   showToast,
   state,
   updateTopbarChrome
 } from '../state.js';
 import {
+  applyReturnedTransactions,
   formatRelativeTime,
   openAuditLogModal,
   openAutomationHealthModal,
   openConfirmModal,
   openRuleModal,
-  openTrashModal
+  openTrashModal,
+  showUndoToast
 } from '../components/modals.js';
 import { openAccountModal, openCategoryModal } from '../components/m3-modals.js';
 
@@ -54,8 +58,15 @@ export function renderSettings(root) {
   const accounts = state.accounts || [];
   const hasTaxCat = allCats.some((c) => c.label === '稅務');
   const accTypeLabels = { credit_card: '信用卡', wallet: '電子錢包', cash: '現金 / 銀行' };
+  const lastBackupMs = state.lastBackupAt ? new Date(state.lastBackupAt).getTime() : 0;
+  const backupAgeDays = lastBackupMs ? Math.floor((Date.now() - lastBackupMs) / 86400000) : null;
+  const backupStale = !lastBackupMs || backupAgeDays > 30;
+  const outbox = state.outbox || [];
 
   root.innerHTML = `
+    <nav class="settings-subnav" aria-label="設定分組">
+      ${[['finance','財務設定'],['automation','自動化'],['data','資料與備份'],['appearance','外觀與私隱']].map(([id,label]) => `<button type="button" class="settings-subnav-btn ${(state.settingsGroup || 'finance') === id ? 'active' : ''}" data-settings-group="${id}" aria-pressed="${(state.settingsGroup || 'finance') === id}">${label}</button>`).join('')}
+    </nav>
     <div class="grid-2">
       <!-- Export Center -->
       <div class="card">
@@ -91,7 +102,7 @@ export function renderSettings(root) {
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           <button id="btn-export-xlsx" class="btn btn-primary" type="button">匯出 Excel (.xlsx)</button>
           <button id="btn-export-csv" class="btn" type="button">匯出 CSV (UTF-8)</button>
-          <button id="btn-export-json" class="btn" type="button">匯出 JSON 備份</button>
+          <button id="btn-export-json" class="btn" type="button">匯出篩選 JSON</button>
         </div>
       </div>
 
@@ -148,6 +159,44 @@ export function renderSettings(root) {
       </div>
     </div>
 
+
+    <div class="card data-safety-card" style="margin-top:18px;" id="settings-data-safety">
+      <div class="card-header"><div><h3 class="card-title">資料安全中心：完整備份、還原與匯入</h3><span class="card-subtitle">完整備份 schema v2 包含全部交易（含回收桶）、規則、預算、固定項目、帳戶、分類、月結單、已儲存檢視及非秘密設定；唔包含 Token、API key、PIN hash 或 Telegram 憑證。</span></div><span class="tag ${backupStale ? 'review' : 'aa'}">${state.lastBackupAt ? `上次備份 ${escapeHtml(formatRelativeTime(state.lastBackupAt))}` : '未有備份紀錄'}</span></div>
+      ${backupStale ? '<div class="backup-warning">備份已超過 30 日或未曾備份，建議即刻下載一份完整備份。</div>' : ''}
+      <div class="data-safety-grid">
+        <section>
+          <h4>完整備份</h4>
+          <label class="check-row"><input id="backup-include-trash" type="checkbox" checked /> 包含回收桶</label>
+          <label class="check-row"><input id="backup-include-audit" type="checkbox" /> 包含 Audit Log（檔案會較大）</label>
+          <button id="btn-full-backup" class="btn btn-primary" type="button">下載完整備份 JSON</button>
+        </section>
+        <section>
+          <h4>還原備份</h4>
+          <input id="restore-file" class="input" type="file" accept="application/json,.json" aria-label="選擇備份 JSON" />
+          <div class="seg-tabs restore-mode-tabs"><button class="seg-tab active" data-restore-mode="merge" type="button">合併還原（預設）</button><button class="seg-tab" data-restore-mode="replace" type="button">取代還原（進階）</button></div>
+          <div id="restore-preview" class="data-preview">選擇備份後會先預覽，唔會即刻改資料。</div>
+          <div id="restore-replace-guards" hidden>
+            <label class="check-row"><input id="restore-current-downloaded" type="checkbox" /> 我已下載目前資料嘅完整備份</label>
+            <input id="restore-confirm-text" class="input" placeholder="輸入「取代還原」確認" aria-label="取代還原確認文字" />
+          </div>
+          <button id="btn-apply-restore" class="btn" type="button" disabled>套用還原</button>
+        </section>
+        <section>
+          <h4>CSV 匯入</h4>
+          <input id="import-file" class="input" type="file" accept="text/csv,.csv" aria-label="選擇 CSV" />
+          <div id="import-mapping" class="import-mapping"></div>
+          <label class="check-row"><input id="import-trust-status" type="checkbox" /> 信任 Auto Ledger CSV 狀態（否則全部待核對）</label>
+          <div id="import-preview" class="data-preview">支援 Auto Ledger CSV 及一般銀行／信用卡 CSV；匯入前會預覽重複同無效行，唔會自動建立商戶規則。</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="btn-preview-import" class="btn" type="button" disabled>預覽匯入</button><button id="btn-apply-import" class="btn btn-primary" type="button" disabled>確認匯入</button></div>
+        </section>
+        <section>
+          <h4>離線待同步 Outbox（${outbox.length}）</h4>
+          <div id="outbox-list" class="outbox-list">${outbox.length ? outbox.map((item) => `<div class="outbox-row"><span><strong>${escapeHtml(item.operation || '操作')}</strong><small>${escapeHtml(item.status || 'pending')} · ${escapeHtml(formatRelativeTime(item.created_at))}${item.error ? ` · ${escapeHtml(item.error)}` : ''}</small></span>${item.status === 'conflict' ? `<span class="outbox-actions"><button class="btn btn-sm" data-outbox-keep="${escapeHtml(item.mutationId)}" type="button">保留本機</button><button class="btn btn-sm" data-outbox-discard="${escapeHtml(item.mutationId)}" type="button">放棄本機</button></span>` : ''}</div>`).join('') : '<div class="empty-state">無待同步操作</div>'}</div>
+          <button id="btn-flush-outbox" class="btn" type="button" ${outbox.length ? '' : 'disabled'}>立即重試同步</button>
+        </section>
+      </div>
+    </div>
+
     <!-- Theme Switcher -->
     <div class="card" style="margin-top:18px;">
       <div class="card-header">
@@ -160,6 +209,11 @@ export function renderSettings(root) {
           <button type="button" class="period-pill ${themePref === 'light' ? 'active' : ''}" data-theme-pref="light">淺色</button>
           <button type="button" class="period-pill ${themePref === 'system' ? 'active' : ''}" data-theme-pref="system">跟隨系統</button>
         </div>
+      </div>
+      <div class="privacy-controls">
+        <label class="check-row"><input id="privacy-hide-amounts" type="checkbox" ${state.privacyMode ? 'checked' : ''} /> 隱藏金額與商戶（私隱模式）</label>
+        <label>自動鎖定 <select id="privacy-auto-lock" class="input"><option value="0" ${Number(state.autoLockMinutes) === 0 ? 'selected' : ''}>關閉</option><option value="1" ${Number(state.autoLockMinutes) === 1 ? 'selected' : ''}>1 分鐘</option><option value="5" ${Number(state.autoLockMinutes) === 5 ? 'selected' : ''}>5 分鐘</option><option value="15" ${Number(state.autoLockMinutes) === 15 ? 'selected' : ''}>15 分鐘</option></select></label>
+        <p>切去背景時會模糊畫面；如已設定 PIN，返嚟時可按自動鎖定時間重新上鎖。網頁無法保證阻止截圖。</p>
       </div>
     </div>
 
@@ -205,6 +259,10 @@ export function renderSettings(root) {
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);cursor:pointer;">
               <input id="tg-budget-alert" type="checkbox" ${notif.budgetAlertEnabled ? 'checked' : ''} />
               啟用分類預算達自訂預警線（預設 80%）/ 100% 時發送超支提醒（每月每級只提一次）
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);cursor:pointer;">
+              <input id="tg-statement-reminder" type="checkbox" ${notif.statementReminderEnabled ? 'checked' : ''} />
+              信用卡月結單到期 Telegram 提醒（預設關閉；到期前 3 日及到期日）
             </label>
           </div>
         </div>
@@ -455,6 +513,153 @@ export function renderSettings(root) {
   document.getElementById('btn-open-trash').addEventListener('click', () => openTrashModal());
   document.getElementById('btn-open-audit').addEventListener('click', () => openAuditLogModal());
 
+
+  const applySettingsGroup = () => {
+    const group = state.settingsGroup || 'finance';
+    root.querySelectorAll('[data-settings-group]').forEach((btn) => {
+      const active = btn.dataset.settingsGroup === group;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    const titleGroup = (title) => {
+      if (/預算|稅項|行程|帳戶|分類與圖示/.test(title)) return 'finance';
+      if (/自動入帳健康|Telegram|商戶自動分類/.test(title)) return 'automation';
+      if (/匯出|資料安全/.test(title)) return 'data';
+      if (/外觀|連線與安全/.test(title)) return 'appearance';
+      return 'finance';
+    };
+    root.querySelectorAll('.card').forEach((card) => {
+      const title = card.querySelector('.card-title')?.textContent || '';
+      const cardGroup = card.id === 'settings-data-safety' ? 'data' : titleGroup(title);
+      card.dataset.settingsGroupCard = cardGroup;
+      card.style.display = cardGroup === group ? '' : 'none';
+    });
+    root.querySelectorAll('.grid-2').forEach((grid) => {
+      const anyVisible = Array.from(grid.querySelectorAll(':scope > .card')).some((card) => card.style.display !== 'none');
+      grid.style.display = anyVisible ? '' : 'none';
+    });
+  };
+  root.querySelectorAll('[data-settings-group]').forEach((btn) => btn.addEventListener('click', () => {
+    state.settingsGroup = btn.dataset.settingsGroup;
+    applySettingsGroup();
+  }));
+  applySettingsGroup();
+
+  const downloadJson = (payload, filename) => {
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  let restoreBackup = null;
+  let restoreMode = 'merge';
+  let importPayload = null;
+  const renderRestorePreview = async () => {
+    const box = document.getElementById('restore-preview');
+    const applyBtn = document.getElementById('btn-apply-restore');
+    document.getElementById('restore-replace-guards').hidden = restoreMode !== 'replace';
+    if (!restoreBackup) { applyBtn.disabled = true; return; }
+    box.textContent = '正在預覽還原...';
+    try {
+      const res = await LedgerApi.previewRestore(restoreBackup, restoreMode);
+      const p = res.preview || {};
+      const counts = p.counts || {};
+      box.innerHTML = `<strong>${restoreMode === 'replace' ? '取代' : '合併'}預覽</strong><br>新增 ${counts.add || 0} · 相同 ${counts.same || 0} · 衝突 ${counts.conflict || 0} · 無效 ${counts.invalid || 0} · 取代會移除 ${counts.remove || 0}<br>未知分類：${escapeHtml((p.unknownCategories || []).join('、') || '無')}；未知帳戶：${escapeHtml((p.unknownAccounts || []).join('、') || '無')}<br>設定覆寫：${escapeHtml((p.settingsToOverwrite || []).join('、') || '無')}`;
+      applyBtn.disabled = false;
+    } catch (err) { box.textContent = err.message || '預覽還原失敗'; applyBtn.disabled = true; }
+  };
+  document.getElementById('btn-full-backup')?.addEventListener('click', async (event) => {
+    const btn = event.currentTarget; btn.disabled = true;
+    try {
+      const res = await LedgerApi.exportBackup({ includeTrash: document.getElementById('backup-include-trash').checked, includeAuditLog: document.getElementById('backup-include-audit').checked, savedViews: state.savedViews || [] });
+      downloadJson(res.backup, `auto-ledger-full-backup-${new Date().toISOString().slice(0, 10)}.json`);
+      state.lastBackupAt = res.lastBackupAt || new Date().toISOString();
+      showToast('完整備份已下載');
+      renderSettings(root);
+    } catch (err) { btn.disabled = false; showToast(err.message || '完整備份失敗', 'error'); }
+  });
+  document.getElementById('restore-file')?.addEventListener('change', async (event) => {
+    const file = event.target.files && event.target.files[0];
+    if (!file) return;
+    try { restoreBackup = JSON.parse(await file.text()); await renderRestorePreview(); }
+    catch (err) { restoreBackup = null; document.getElementById('restore-preview').textContent = `備份檔無效：${err.message}`; }
+  });
+  root.querySelectorAll('[data-restore-mode]').forEach((btn) => btn.addEventListener('click', async () => {
+    restoreMode = btn.dataset.restoreMode;
+    root.querySelectorAll('[data-restore-mode]').forEach((b) => b.classList.toggle('active', b === btn));
+    await renderRestorePreview();
+  }));
+  document.getElementById('btn-apply-restore')?.addEventListener('click', async (event) => {
+    if (!restoreBackup) return;
+    const btn = event.currentTarget; btn.disabled = true; btn.textContent = '還原中...';
+    try {
+      const res = await LedgerApi.applyRestore(restoreBackup, {
+        mode: restoreMode,
+        currentBackupDownloaded: document.getElementById('restore-current-downloaded')?.checked,
+        confirmText: document.getElementById('restore-confirm-text')?.value || ''
+      });
+      const result = res.result || res || {};
+      showToast(result.partial ? `還原部分完成，失敗：${(result.failedCollections || (result.failed || []).map((item) => item.collection || item)).join('、')}` : '還原完成', result.partial ? 'error' : 'success');
+      await loadInitialData();
+    } catch (err) { btn.disabled = false; btn.textContent = '套用還原'; showToast(err.message || '還原失敗', 'error'); }
+  });
+
+  const mappingFields = [['date','日期'],['merchant','商戶'],['amount','金額'],['currency','幣別'],['category','分類'],['type','類型'],['status','狀態'],['payment_method','付款方式'],['note','備註'],['tags','標籤'],['source_ref','來源編號'],['id','交易ID'],['category_allocations','分類分配']];
+  const currentImportPayload = () => {
+    if (!importPayload) return null;
+    const mapping = {};
+    root.querySelectorAll('[data-import-map]').forEach((sel) => { if (sel.value) mapping[sel.dataset.importMap] = sel.value; });
+    return { ...importPayload, mapping, trustStatus: document.getElementById('import-trust-status').checked, dateFormat: document.getElementById('import-date-format')?.value || '' };
+  };
+  document.getElementById('import-file')?.addEventListener('change', async (event) => {
+    const file = event.target.files && event.target.files[0];
+    if (!file) return;
+    const parsed = parseCsvText(await file.text());
+    importPayload = { headers: parsed.headers, records: parsed.records };
+    const detected = detectCsvMapping(parsed.headers);
+    document.getElementById('import-mapping').innerHTML = mappingFields.map(([field, label]) => `<label>${label}<select class="input" data-import-map="${field}"><option value="">未對應</option>${parsed.headers.map((h) => `<option value="${escapeHtml(h)}" ${detected[field] === h ? 'selected' : ''}>${escapeHtml(h)}</option>`).join('')}</select></label>`).join('') + '<label>日期格式<select id="import-date-format" class="input"><option value="">自動（年/月/日優先）</option><option value="ymd">年/月/日</option><option value="dmy">日/月/年</option><option value="mdy">月/日/年</option></select></label>';
+    document.getElementById('btn-preview-import').disabled = false;
+    document.getElementById('btn-apply-import').disabled = true;
+    document.getElementById('import-preview').textContent = `已讀取 ${parsed.records.length} 行，請確認欄位對應後預覽。`;
+  });
+  document.getElementById('btn-preview-import')?.addEventListener('click', async () => {
+    try {
+      const res = await LedgerApi.previewImport(currentImportPayload());
+      const p = res.preview || {};
+      document.getElementById('import-preview').innerHTML = `<strong>匯入預覽</strong><br>建立 ${p.createCount || 0} · 略過重複 ${p.duplicateCount || 0} · 無效 ${p.invalidCount || 0}<br>${(p.rows || []).slice(0, 12).map((row) => `第 ${row.rowNumber} 行：${escapeHtml(row.action)}${row.reason ? `（${escapeHtml(row.reason)}）` : ''}`).join('<br>')}`;
+      document.getElementById('btn-apply-import').disabled = !(p.createCount > 0);
+    } catch (err) { showToast(err.message || '匯入預覽失敗', 'error'); }
+  });
+  document.getElementById('btn-apply-import')?.addEventListener('click', async (event) => {
+    const btn = event.currentTarget; btn.disabled = true;
+    try {
+      const res = await LedgerApi.applyImport(currentImportPayload());
+      applyReturnedTransactions(res.transactions || []);
+      updateTopbarChrome(); renderCurrentView();
+      showUndoToast(`已匯入 ${res.createdCount || 0} 筆，略過 ${res.duplicateCount ?? res.skippedCount ?? 0} 筆重複`, res.undo);
+    } catch (err) { btn.disabled = false; showToast(err.message || 'CSV 匯入失敗', 'error'); }
+  });
+  document.getElementById('btn-flush-outbox')?.addEventListener('click', async () => {
+    try { const res = await LedgerApi.flushOutbox(); state.outbox = res.outbox || []; showToast(`Outbox 同步完成：成功 ${res.synced || 0}，待處理 ${state.outbox.length}`); await loadInitialData(); }
+    catch (err) { showToast(err.message || 'Outbox 同步失敗', 'error'); }
+  });
+  root.querySelectorAll('[data-outbox-keep],[data-outbox-discard]').forEach((btn) => btn.addEventListener('click', async () => {
+    const keep = btn.hasAttribute('data-outbox-keep');
+    const id = keep ? btn.dataset.outboxKeep : btn.dataset.outboxDiscard;
+    try { const res = await LedgerApi.resolveOutboxConflict(id, keep); state.outbox = res.outbox || []; showToast(keep ? '已保留本機修改並重試' : '已放棄本機修改'); await loadInitialData(); }
+    catch (err) { showToast(err.message || '處理衝突失敗', 'error'); }
+  }));
+  document.getElementById('privacy-hide-amounts')?.addEventListener('change', (event) => {
+    state.privacyMode = event.target.checked;
+    savePrivacyPreferences(); applyPrivacyMode();
+  });
+  document.getElementById('privacy-auto-lock')?.addEventListener('change', (event) => {
+    state.autoLockMinutes = Number(event.target.value) || 0;
+    savePrivacyPreferences();
+    showToast(state.autoLockMinutes ? `已設定 ${state.autoLockMinutes} 分鐘自動鎖定` : '已關閉自動鎖定');
+  });
+
   // Export range listeners
   const syncExportCount = () => {
     const count = getExportFilteredRows().length;
@@ -508,7 +713,7 @@ export function renderSettings(root) {
     try {
       const rows = await prepareExportRows();
       exportJson({ exportedAt: new Date().toISOString(), transactions: rows, rules: state.rules, budgets: state.budgets }, `auto-ledger-backup.json`);
-      showToast('已匯出 JSON 完整備份');
+      showToast('已匯出篩選 JSON（完整備份請用資料安全中心）');
     } catch (err) {
       showToast(err.message || 'JSON 備份失敗', 'error');
     }
@@ -606,11 +811,12 @@ export function renderSettings(root) {
       scope: tgScope,
       skipTransfers: document.getElementById('tg-skip-transfers').checked,
       budgetAlertEnabled: document.getElementById('tg-budget-alert').checked,
+      statementReminderEnabled: document.getElementById('tg-statement-reminder').checked,
       botToken: document.getElementById('tg-bot-token').value.trim(),
       chatId: document.getElementById('tg-chat-id').value.trim()
     };
 
-    if ((payload.enabled || payload.budgetAlertEnabled) && !notif.configured && (!payload.botToken || !payload.chatId)) {
+    if ((payload.enabled || payload.budgetAlertEnabled || payload.statementReminderEnabled) && !notif.configured && (!payload.botToken || !payload.chatId)) {
       showToast('請先填入 Telegram Bot Token 同 Chat ID', 'error');
       return;
     }

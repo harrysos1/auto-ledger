@@ -2,7 +2,7 @@
 
 ## Trust & Cash Flow（可信度與現金流）
 
-> Status: Approved by So on 2026-12-13; Phase 6.0 and 6.1 implemented（6.2+ 尚未開始）
+> Status: Approved by So on 2026-12-13; Phase 6.0–6.5 implemented in coordinated releases. Receipt Drive attachment remains intentionally disabled pending So confirming Drive folder, permissions and retention. Live/iPhone acceptance remains pending.
 > Date: 2026-12-13
 > Baseline: `main` at `e7e3c95`（Milestone 6 plan）
 > Architecture constraint: Zero-Build Static PWA + Google Apps Script + Google Sheets
@@ -1108,16 +1108,16 @@ find assets/js tests sw.js scripts -type f \( -name '*.js' -o -name '*.mjs' \) |
 
 - [x] 6.0：Bump cache、更新 AGENTS.md、完成可自動化 Milestone 5 QA（iPhone Safari 真機 console QA 待 So 裝置確認）
 - [x] 6.1：AutomationEvents、AuditLog、soft delete、Undo、回收桶、健康中心
-- [ ] 6.2：完整備份、還原預覽、CSV 匯入預覽及整批 Undo
-- [ ] 6.3：固定收入預測、safe-to-spend、未來 14 日、預算節奏
-- [ ] 6.4：Statements、結單對帳、還款標記、月底結算清單
-- [ ] 6.5：全域搜尋、儲存檢視、多分類、合併／拆開、退款連結
-- [ ] 6.5：設定頁重組、觸控／無障礙、私隱模式、離線隊列
-- [ ] 每個 phase：unit tests、syntax check、Demo QA、Live QA、文件更新
-- [ ] Milestone 6 完成後：更新 README、SETUP_GUIDE 及 AGENTS.md
+- [x] 6.2：完整備份、還原預覽、CSV 匯入預覽及整批 Undo
+- [x] 6.3：固定收入預測、safe-to-spend、未來 14 日、預算節奏
+- [x] 6.4：Statements、結單對帳、還款標記、月底結算清單
+- [x] 6.5：全域搜尋、儲存檢視、多分類、合併／拆開、退款連結
+- [x] 6.5：設定頁重組、觸控／無障礙、私隱模式、離線隊列
+- [x] 每個 phase：unit tests、syntax check、Demo QA、文件更新（Live/iPhone QA 待 So 裝置驗收）
+- [x] Milestone 6 完成後：更新 README、SETUP_GUIDE 及 AGENTS.md
 
 ---
 
 ## 18. 建議下一步
 
-**6.0 收尾**及 **6.1 Trust Foundation** 已按 So 批准完成實作。下一步應先讓 So 在 iPhone Safari／主畫面 PWA 驗收健康中心、Triage、swipe、calculator、主題、刪除 Undo 及回收桶，再按實際使用感受決定先做 6.2 備份還原，還是 6.3 現金流；兩者都建基於 6.1，但彼此不應同時大改同一批檔案。
+**6.0–6.5** 已按 So 批准完成實作及自動化驗證。下一步由 So 在 iPhone Safari／主畫面 PWA 驗收現金流、備份／匯入預覽、月結單對帳、全域篩選、多分類、合併／退款、私隱及離線隊列。唯一刻意例外係 Google Drive 收據附件：未確認資料夾、權限及保留期前保持停用。

@@ -1,5 +1,5 @@
 import { formatHktDate, formatHktTime } from './config.js';
-import { activeTransactions, computePendingSplitHkd } from './shared-core.js';
+import { activeTransactions, computePendingSplitHkd, parseCategoryAllocations } from './shared-core.js';
 
 function csvEscape(val) {
   const s = val === null || val === undefined ? '' : String(val);
@@ -31,7 +31,11 @@ const CSV_HEADERS = [
   '關聯帳目',
   '分類來源',
   '分類信心度',
-  '分類原因'
+  '分類原因',
+  '分類分配',
+  '退款連結原交易',
+  '合併至交易',
+  '交易ID'
 ];
 
 function mapTxToRow(t) {
@@ -67,7 +71,11 @@ function mapTxToRow(t) {
     t.linked_tx_id || '',
     t.classification_source || '',
     t.classification_confidence ?? '',
-    t.classification_reason || ''
+    t.classification_reason || '',
+    parseCategoryAllocations(t).map((item) => `${item.category}:${item.amount_hkd.toFixed(2)}`).join(';'),
+    t.refund_of_tx_id || '',
+    t.merged_into_id || '',
+    t.id || ''
   ];
 }
 
@@ -186,6 +194,15 @@ export async function exportExcel(transactions, stats, filename = 'auto-ledger.x
   ];
   const wsCat = XLSX.utils.aoa_to_sheet(catRows);
   XLSX.utils.book_append_sheet(wb, wsCat, '分類統計');
+
+  const allocationRows = [['交易ID', '日期', '商戶', '分類', '分配總額(HKD)', '交易總額(HKD)', '類型']];
+  for (const t of activeTransactions(transactions)) {
+    for (const alloc of parseCategoryAllocations(t)) {
+      allocationRows.push([t.id || '', formatHktDate(t.date || t.timestamp), t.merchant || '', alloc.category, alloc.amount_hkd, t.amount_hkd ?? 0, t.type || '']);
+    }
+  }
+  const wsAlloc = XLSX.utils.aoa_to_sheet(allocationRows);
+  XLSX.utils.book_append_sheet(wb, wsAlloc, '分類分配');
 
   XLSX.writeFile(wb, filename);
 }

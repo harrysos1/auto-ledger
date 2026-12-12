@@ -67,6 +67,7 @@ export const DEFAULT_RECURRING = [
   { id: 'rec_3', name: 'Netflix 標準方案', day_of_month: 12, amount: 88, currency: 'HKD', category: '訂閱服務', type: 'expense', payment_method: 'HSBC 信用卡', active: true },
   { id: 'rec_4', name: 'Apple iCloud+ 200GB', day_of_month: 15, amount: 23, currency: 'HKD', category: '訂閱服務', type: 'expense', payment_method: 'Apple Pay', active: true },
   { id: 'rec_5', name: '24/7 Fitness 會籍', day_of_month: 20, amount: 520, currency: 'HKD', category: '醫療健康', type: 'expense', payment_method: 'HSBC 信用卡', active: true },
+  { id: 'rec_salary', name: '公司出糧', day_of_month: 6, amount: 36500, currency: 'HKD', category: '收入', type: 'income', payment_method: 'HSBC FPS', active: true },
   { id: 'rec_6', name: '月供投資 ETF', day_of_month: 5, amount: 3000, currency: 'HKD', category: '投資儲蓄', type: 'investment', payment_method: 'HSBC FPS', active: true }
 ];
 
@@ -220,6 +221,29 @@ export function buildDemoLedger(referenceDate = new Date()) {
     pushTx(h.ym, 25, '08:00', { source: 'recurring', merchant: '固定訂閱與會籍', category: '訂閱服務', amount_orig: h.sub, payment_method: 'HSBC 信用卡' });
   }
 
+  pushTx(ym0, Math.min(curDay, 8), '18:40', {
+    source: 'apple_pay', merchant: '超市及晚餐混合消費', merchant_raw: 'WELLCOME + CAFE', category: '餐飲',
+    amount_orig: 600, recovered_hkd: 200, split_with: 'Abbie', split_expected_hkd: 200,
+    payment_method: 'Apple Pay (HSBC Red)', status: 'verified',
+    note: 'Demo 一筆多分類：餐飲 HK$420、日用品 HK$180',
+    category_allocations_json: JSON.stringify([
+      { category: '餐飲', amount_hkd: 420 },
+      { category: '日用品', amount_hkd: 180 }
+    ]),
+    classification_source: 'manual', classification_confidence: 1, classification_reason: '用戶手動拆分分類'
+  });
+  const refundOriginal = tx[tx.length - 1];
+  pushTx(ym0, Math.min(curDay, 9), '10:15', {
+    source: 'email', type: 'refund', merchant: '超市及晚餐混合消費退款', merchant_raw: 'WELLCOME REFUND', category: '餐飲',
+    amount_orig: 60, payment_method: 'Apple Pay (HSBC Red)', status: 'verified',
+    note: 'Demo 退款已連結原消費', refund_of_tx_id: refundOriginal.id,
+    category_allocations_json: JSON.stringify([
+      { category: '餐飲', amount_hkd: 42 },
+      { category: '日用品', amount_hkd: 18 }
+    ]),
+    classification_source: 'manual', classification_confidence: 1, classification_reason: '用戶連結退款'
+  });
+
   const nowMs = referenceDate.getTime();
   const isoMinutesAgo = (minutes) => new Date(nowMs - minutes * 60000).toISOString();
   pushTx(ym0, Math.min(curDay, 8), '12:20', {
@@ -271,6 +295,13 @@ export function buildDemoLedger(referenceDate = new Date()) {
     recurring: structuredClone(DEFAULT_RECURRING),
     accounts: structuredClone(DEFAULT_ACCOUNTS),
     categories: structuredClone(DEFAULT_CATEGORIES),
+    statements: [],
+    savedViews: [
+      { id: 'demo_view_review', name: '待核對', filters: { scope: 'all', onlyReview: true, showTransfers: true } },
+      { id: 'demo_view_large', name: '大額消費', filters: { scope: 'all', type: 'expense', minAmountHkd: 1000, showTransfers: false } }
+    ],
+    lastBackupAt: new Date(nowMs - 6 * 86400000).toISOString(),
+    monthCloseChecks: {},
     defaultTripTag: ''
   };
 }

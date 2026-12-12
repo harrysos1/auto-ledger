@@ -1,5 +1,5 @@
-import { formatHKD, getActiveCategories, getCategoryMeta, renderCategoryIcon } from '../config.js';
-import { computeMonthlyStats, computeSplitSummary, generateLocalInsights } from '../parser-core.js';
+import { formatHKD, formatHktDate, getActiveCategories, getCategoryMeta, renderCategoryIcon } from '../config.js';
+import { computeBudgetPace, computeCashFlowForecast, computeMonthlyStats, computeSplitSummary, generateLocalInsights } from '../parser-core.js';
 import { LedgerApi } from '../api.js';
 import { renderCategoryDonut, renderDailyTrendChart } from '../charts.js';
 import { escapeHtml, renderCurrentView, setView, shiftMonth, showToast, state } from '../state.js';
@@ -33,6 +33,18 @@ export function renderOverview(root) {
   const stats = computeMonthlyStats(state.transactions, state.budgets, state.yearMonth, state.taxReserve);
   const prevStats = computeMonthlyStats(state.transactions, state.budgets, prevYm, state.taxReserve);
   const splitSummary = computeSplitSummary(state.transactions);
+  const forecast = computeCashFlowForecast({
+    transactions: state.transactions,
+    budgets: state.budgets,
+    recurring: state.recurring,
+    accounts: state.accounts,
+    statements: state.statements,
+    taxReserve: state.taxReserve,
+    referenceDate: formatHktDate(),
+    yearMonth: state.yearMonth
+  });
+  const budgetPace = computeBudgetPace(state.transactions, state.budgets, formatHktDate());
+  const paceByCategory = new Map(budgetPace.map((item) => [item.category, item]));
 
   let momHtml = `<span class="mom-badge neutral">暫無上月對比</span>`;
   if (prevStats.totalExpense > 0) {
@@ -89,7 +101,7 @@ export function renderOverview(root) {
         .map((c) => {
           const meta = getCategoryMeta(c.category);
           return `
-          <div class="legend-row" data-cat-jump="${escapeHtml(c.category)}">
+          <button class="legend-row" data-cat-jump="${escapeHtml(c.category)}" type="button" aria-label="篩選 ${escapeHtml(c.category)} 明細">
             <div class="legend-left">
               <span class="legend-dot" style="background:${meta.color}"></span>
               <span>${escapeHtml(c.category)}</span>
@@ -98,7 +110,7 @@ export function renderOverview(root) {
               <strong style="color:var(--text-primary);">${formatHKD(c.amount, { decimals: 0 })}</strong>
               <span style="margin-left:6px;font-size:11px;">${c.pctOfExpense}%</span>
             </div>
-          </div>
+          </button>
         `;
         })
         .join('')
@@ -112,14 +124,59 @@ export function renderOverview(root) {
     const spent = found ? found.amount : 0;
     const pct = limit > 0 ? Math.min(100, Math.round((spent / limit) * 100)) : 0;
     const realPct = limit > 0 ? Math.round((spent / limit) * 100) : 0;
-    return { cat, limit, spent, pct, realPct };
+    return { cat, limit, spent, pct, realPct, pace: paceByCategory.get(cat.id) };
   })
     .filter((r) => r.limit > 0 || r.spent > 0)
     .sort((a, b) => b.realPct - a.realPct);
 
+
+  const cashFlowHtml = `
+    <section class="cashflow-grid" aria-label="現金流預測">
+      <div class="card cashflow-main">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">仲可以安全使幾多（估算）</h3>
+            <span class="card-subtitle">${forecast.safeToSpendBasis === 'budget' ? '以分類預算餘額為主' : '未有足夠預算，改以收入及目標儲蓄率估算'} · 信心 ${forecast.confidenceScore}%（${forecast.confidence === 'high' ? '高' : forecast.confidence === 'medium' ? '中' : '低'}）</span>
+          </div>
+          <span class="tag ${forecast.safeToSpendTotal < 0 ? 'review' : 'aa'}">估算</span>
+        </div>
+        <div class="cashflow-safe num">${formatHKD(forecast.safeToSpendTotal, { signed: true, decimals: 0 })}</div>
+        <div class="cashflow-sub num">平均每日 ${formatHKD(forecast.safeToSpendPerDay, { signed: true, decimals: 0 })} · 尚餘 ${forecast.remainingDays} 日</div>
+        ${forecast.overdueIncomeHkd > 0 ? `<div class="cashflow-warning">固定收入有 ${formatHKD(forecast.overdueIncomeHkd, { decimals: 0 })} 已過預計日期但未入帳，未計入實際收入。</div>` : ''}
+        <details class="cashflow-details">
+          <summary>查看估算組成與假設</summary>
+          <ul>
+            <li>已入帳收入 ${formatHKD(forecast.incomeReceivedHkd, { decimals: 0 })}；尚待固定收入 ${formatHKD(forecast.expectedIncomeRemainingHkd, { decimals: 0 })}（只作預測）</li>
+            <li>本月已支出／投資 ${formatHKD(forecast.expenseMtdHkd + forecast.investmentMtdHkd, { decimals: 0 })}；尚餘固定承擔 ${formatHKD(forecast.remainingRecurringExpenseHkd + forecast.remainingRecurringInvestmentHkd, { decimals: 0 })}</li>
+            <li>預算總額 ${formatHKD(forecast.budgetTotalHkd, { decimals: 0 })}；預算餘額 ${formatHKD(forecast.budgetHeadroomHkd, { signed: true, decimals: 0 })}</li>
+            ${forecast.assumptions.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}
+          </ul>
+        </details>
+      </div>
+      <div class="card cashflow-projection">
+        <div class="card-header"><div><h3 class="card-title">預計月尾淨結餘</h3><span class="card-subtitle">中位估算及可能範圍</span></div></div>
+        <div class="cashflow-projection-value num">${formatHKD(forecast.projectedMonthEndNetHkd, { signed: true, decimals: 0 })}</div>
+        <div class="cashflow-sub num">範圍 ${formatHKD(forecast.projectedRangeLowHkd, { signed: true, decimals: 0 })} 至 ${formatHKD(forecast.projectedRangeHighHkd, { signed: true, decimals: 0 })}</div>
+        <div class="cashflow-sub">信用卡還款屬現金流安排，唔會同已入帳消費重複扣減。</div>
+      </div>
+      <div class="card cashflow-timeline-card">
+        <div class="card-header"><div><h3 class="card-title">未來 14 日現金流</h3><span class="card-subtitle">固定收入／支出、月結單、AA 同稅務預留</span></div></div>
+        <div class="cashflow-timeline">
+          ${forecast.timeline.length ? forecast.timeline.map((event) => `
+            <button class="cashflow-event" type="button" data-cashflow-kind="${escapeHtml(event.kind)}">
+              <span class="cashflow-event-date num">${escapeHtml(event.date.slice(5))}</span>
+              <span class="cashflow-event-main"><strong>${escapeHtml(event.title)}</strong><small>${escapeHtml(event.note || '')}</small></span>
+              <span class="cashflow-event-amount num ${event.direction === 'in' ? 'positive' : event.direction === 'out' ? 'negative' : ''}">${event.amountHkd ? formatHKD(event.direction === 'out' ? -event.amountHkd : event.amountHkd, { signed: true, decimals: 0 }) : '—'}</span>
+            </button>`).join('') : '<div class="empty-state">未來 14 日未有已知現金流事件</div>'}
+        </div>
+      </div>
+    </section>
+  `;
+
   root.innerHTML = `
     ${healthStrip}
     ${reviewBanner}
+    ${cashFlowHtml}
     <div class="bento-hero">
       <div class="card hero-card">
         <div class="hero-top">
@@ -139,18 +196,8 @@ export function renderOverview(root) {
                   : ''
               }
               ${
-                stats.totalRecovered > 0
-                  ? `<span class="tag aa">已扣減 AA 代付 ${formatHKD(stats.totalRecovered, { decimals: 0 })}</span>`
-                  : ''
-              }
-              ${
                 stats.hasTaxReserve
                   ? `<span class="tag aa">稅後儲蓄口徑（已預扣 ${formatHKD(stats.estimatedTax, { decimals: 0 })}）</span>`
-                  : ''
-              }
-              ${
-                state.defaultTripTag
-                  ? `<span class="tag fx">預設行程 #${escapeHtml(state.defaultTripTag)}</span>`
                   : ''
               }
             </div>
@@ -222,11 +269,11 @@ export function renderOverview(root) {
     <div class="card">
       <div class="card-header">
         <h3 class="card-title">分類預算進度</h3>
-        <button id="btn-edit-budgets" class="btn btn-sm" type="button">調整預算</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="btn-toggle-budgets" class="btn btn-sm" type="button" aria-expanded="${state.budgetExpanded ? 'true' : 'false'}">${state.budgetExpanded ? '收起' : '顯示全部'}</button><button id="btn-edit-budgets" class="btn btn-sm" type="button">調整預算</button></div>
       </div>
       <div class="budget-grid">
-        ${budgetRows
-          .map(({ cat, limit, spent, pct, realPct }) => {
+        ${(state.budgetExpanded ? budgetRows : budgetRows.slice(0, 3))
+          .map(({ cat, limit, spent, pct, realPct, pace }) => {
             const cls = realPct >= 100 ? 'over' : realPct >= (state.budgets.find((b) => b.category === cat.id)?.alert_threshold_pct || 80) ? 'warn' : 'safe';
             return `
             <div class="budget-item">
@@ -244,6 +291,7 @@ export function renderOverview(root) {
                 <span>已用 ${formatHKD(spent, { decimals: 0 })}</span>
                 <span>${limit > 0 ? `上限 ${formatHKD(limit, { decimals: 0 })}` : '點擊調整'}</span>
               </div>
+              ${pace && limit > 0 ? `<div class="budget-pace num ${pace.status}">${pace.status === 'over' ? '已超支' : pace.status === 'fast' ? '用得較快' : pace.status === 'on_track' ? '接近時間進度' : '進度健康'} · 按現速預計 ${formatHKD(pace.projectedSpendHkd, { decimals: 0 })} · 每日尚可 ${formatHKD(pace.dailyAllowanceHkd, { signed: true, decimals: 0 })}</div>` : ''}
             </div>
           `;
           })
@@ -251,6 +299,15 @@ export function renderOverview(root) {
       </div>
     </div>
   `;
+
+  root.querySelectorAll('[data-cashflow-kind]').forEach((btn) => btn.addEventListener('click', () => {
+    const kind = btn.dataset.cashflowKind;
+    if (kind === 'statement_due' || kind === 'statement_close' || kind.startsWith('recurring')) setView('analytics');
+    else if (kind === 'aa_pending') { state.filters.aa = 'pending'; state.filters.scope = 'all'; setView('ledger'); }
+    else setView('settings');
+  }));
+  const toggleBudgets = document.getElementById('btn-toggle-budgets');
+  if (toggleBudgets) toggleBudgets.addEventListener('click', () => { state.budgetExpanded = !state.budgetExpanded; renderCurrentView(); });
 
   renderCategoryDonut(document.getElementById('chart-donut'), stats.categoryBreakdown, (cat) => {
     state.filters.category = cat;

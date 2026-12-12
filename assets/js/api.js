@@ -3,12 +3,22 @@ import { DEFAULT_ACCOUNTS, DEFAULT_CATEGORIES, buildDemoLedger } from './demo-da
 import {
   activeTransactions,
   buildAuditDiff,
+  buildBackupPayload,
   calculateNetShare,
   computeAutomationHealth,
+  computeStatementSummary,
   convertToHkd,
+  detectCsvMapping,
+  generateStatementCycles,
   isDeletedTransaction,
   isTrashPurgeEligible,
-  normalizeYearMonth
+  normalizeCategoryAllocations,
+  normalizeYearMonth,
+  parseCsvText,
+  planCsvImport,
+  planRestore,
+  refundSummaryForTransaction,
+  validateBackupPayload
 } from './parser-core.js';
 import {
   formatLinkedAllocations,
@@ -29,7 +39,9 @@ function normalizeRecurringItem(item) {
 const STORAGE_KEYS = {
   CONFIG: 'auto_ledger_config_v1',
   DEMO_STATE: 'auto_ledger_demo_state_v4',
-  LIVE_CACHE: 'auto_ledger_live_cache_v1'
+  LIVE_CACHE: 'auto_ledger_live_cache_v1',
+  OUTBOX: 'auto_ledger_outbox_v1',
+  SAVED_VIEWS: 'auto_ledger_saved_views_v1'
 };
 
 export function getDefaultFxRates() {
@@ -46,6 +58,7 @@ export function getDefaultNotificationSettings() {
     scope: 'all',
     skipTransfers: true,
     budgetAlertEnabled: false,
+    statementReminderEnabled: false,
     configured: false,
     chatIdMasked: ''
   };
@@ -98,6 +111,20 @@ function applyDemoTxUpdates(current, updates, fxRates = null, defaultStatus = 'v
   merged.linked_tx_id = String(merged.linked_tx_id || '').trim();
   merged.tags = normalizeTagsString(merged.tags || '');
   merged.split_expected_hkd = Math.round(Math.max(0, Number(merged.split_expected_hkd) || 0) * 100) / 100;
+  if (merged.category_allocations_json) {
+    let check = normalizeCategoryAllocations(merged.category_allocations_json, nextAmountHkd, merged.category);
+    if (!check.valid && updates.category_allocations_json === undefined && check.totalAllocated > 0) {
+      const scale = nextAmountHkd / check.totalAllocated;
+      const scaled = check.allocations.map((item) => ({ category: item.category, amount_hkd: Math.round(item.amount_hkd * scale * 100) / 100 }));
+      const scaledTotal = scaled.reduce((sum, item) => sum + item.amount_hkd, 0);
+      if (scaled.length) scaled[scaled.length - 1].amount_hkd = Math.round((scaled[scaled.length - 1].amount_hkd + nextAmountHkd - scaledTotal) * 100) / 100;
+      merged.category_allocations_json = JSON.stringify(scaled);
+      check = normalizeCategoryAllocations(merged.category_allocations_json, nextAmountHkd, merged.category);
+    }
+    if (!check.valid) throw new Error(`分類分配總額必須等於交易總額（尚差 HK$${check.remaining.toFixed(2)}）`);
+    merged.category_allocations_json = JSON.stringify(check.allocations);
+    if (check.allocations.length) merged.category = check.allocations[0].category;
+  }
 
   if (updates.date && updates.date !== current.date) {
     merged.date = String(updates.date).slice(0, 10);
@@ -275,6 +302,10 @@ function loadDemoState() {
         automationEvents: Array.isArray(parsed.automationEvents) ? parsed.automationEvents : freshForMigration.automationEvents,
         auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : freshForMigration.auditLog,
         lastGmailSync: parsed.lastGmailSync || freshForMigration.lastGmailSync,
+        statements: Array.isArray(parsed.statements) ? parsed.statements : freshForMigration.statements,
+        savedViews: Array.isArray(parsed.savedViews) ? parsed.savedViews : freshForMigration.savedViews,
+        lastBackupAt: parsed.lastBackupAt || freshForMigration.lastBackupAt || '',
+        monthCloseChecks: parsed.monthCloseChecks && typeof parsed.monthCloseChecks === 'object' ? parsed.monthCloseChecks : {},
         accounts: Array.isArray(parsed.accounts) && parsed.accounts.length ? parsed.accounts : structuredClone(DEFAULT_ACCOUNTS),
         categories: Array.isArray(parsed.categories) && parsed.categories.length ? parsed.categories : structuredClone(DEFAULT_CATEGORIES),
         defaultTripTag: String(parsed.defaultTripTag || ''),
@@ -378,6 +409,142 @@ function upsertDemoRule(state, tx) {
   }
 }
 
+
+function loadSavedViewsLocal() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEYS.SAVED_VIEWS) || '[]');
+    return Array.isArray(parsed) ? parsed.slice(0, 50) : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function saveSavedViewsLocal(savedViews) {
+  const clean = (Array.isArray(savedViews) ? savedViews : []).slice(0, 50).map((view, idx) => ({
+    id: String(view?.id || demoId('view')),
+    name: String(view?.name || `檢視 ${idx + 1}`).slice(0, 80),
+    filters: view?.filters && typeof view.filters === 'object' ? view.filters : {},
+    created_at: view?.created_at || demoNowIso(),
+    updated_at: demoNowIso()
+  }));
+  try { localStorage.setItem(STORAGE_KEYS.SAVED_VIEWS, JSON.stringify(clean)); } catch (_) {}
+  return clean;
+}
+
+function demoBackupData(demo) {
+  return {
+    transactions: demo.transactions || [],
+    merchantRules: demo.rules || [],
+    budgets: demo.budgets || [],
+    recurring: demo.recurring || [],
+    accounts: demo.accounts || [],
+    categories: demo.categories || [],
+    statements: demo.statements || [],
+    savedViews: loadSavedViewsLocal(),
+    settings: {
+      defaultTripTag: demo.defaultTripTag || '',
+      taxReserve: demo.taxReserve,
+      notifications: demo.notifications,
+      monthCloseChecks: demo.monthCloseChecks || {}
+    }
+  };
+}
+
+function demoRestoreKey(collection, item) {
+  if (!item) return '';
+  if (collection === 'transactions') return item.id ? `id:${item.id}` : item.source_ref ? `ref:${item.source_ref}` : item.client_mutation_id ? `mutation:${item.client_mutation_id}` : '';
+  if (collection === 'budgets') return item.category ? `category:${item.category}` : '';
+  if (collection === 'categories') return item.id || item.label ? `category:${item.id || item.label}` : '';
+  if (collection === 'merchantRules') return item.id ? `id:${item.id}` : item.pattern ? `pattern:${String(item.pattern).toLowerCase()}` : '';
+  if (item.id) return `id:${item.id}`;
+  if (item.name) return `name:${String(item.name).toLowerCase()}`;
+  return '';
+}
+
+function isOfflineError(err) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const message = String(err?.message || err || '');
+  return err instanceof TypeError || /failed to fetch|network|offline|load failed/i.test(message);
+}
+
+function loadOutbox() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEYS.OUTBOX) || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function saveOutbox(items) {
+  try { localStorage.setItem(STORAGE_KEYS.OUTBOX, JSON.stringify(items || [])); } catch (_) {}
+  return items || [];
+}
+
+function queueOutbox(item) {
+  const items = loadOutbox().filter((entry) => entry.client_mutation_id !== item.client_mutation_id);
+  items.push({
+    ...item,
+    status: 'pending',
+    attempts: 0,
+    error: '',
+    queued_at: demoNowIso()
+  });
+  saveOutbox(items);
+  return items;
+}
+
+async function flushOutboxInternal(options = {}) {
+  const cfg = getStoredConfig();
+  if (cfg.mode !== 'live') return { ok: true, flushed: 0, outbox: loadOutbox() };
+  let items = loadOutbox();
+  let flushed = 0;
+  const results = [];
+  for (const item of [...items]) {
+    if (item.status === 'conflict' && !options.force) continue;
+    try {
+      let res;
+      if (item.kind === 'add') {
+        res = await callGasApi('addTransaction', item.payload);
+      } else if (item.kind === 'update') {
+        res = await callGasApi('updateTransaction', {
+          id: item.txId,
+          updates: item.payload.updates,
+          learnRule: Boolean(item.payload.learnRule),
+          auditAction: item.payload.auditAction || 'offline_update_transaction',
+          undoLabel: item.payload.undoLabel || '復原離線修改',
+          expectedRowVersion: item.force ? '' : item.payload.expectedRowVersion,
+          clientMutationId: item.client_mutation_id
+        });
+      } else if (item.kind === 'delete') {
+        res = await callGasApi('deleteTransaction', {
+          id: item.txId,
+          clientMutationId: item.client_mutation_id,
+          expectedRowVersion: item.force ? '' : item.payload.expectedRowVersion
+        });
+      } else {
+        throw new Error('未知離線操作');
+      }
+      items = items.filter((entry) => entry.client_mutation_id !== item.client_mutation_id);
+      flushed += 1;
+      results.push({ client_mutation_id: item.client_mutation_id, ok: true, result: res });
+    } catch (err) {
+      const current = items.find((entry) => entry.client_mutation_id === item.client_mutation_id);
+      if (current) {
+        current.attempts = (Number(current.attempts) || 0) + 1;
+        current.error = String(err.message || err).slice(0, 300);
+        current.status = /CONFLICT|ROW_VERSION|其他裝置修改/.test(current.error) ? 'conflict' : 'pending';
+        current.last_attempt_at = demoNowIso();
+      }
+      results.push({ client_mutation_id: item.client_mutation_id, ok: false, error: err.message });
+      if (isOfflineError(err)) break;
+    }
+    saveOutbox(items);
+  }
+  saveOutbox(items);
+  return { ok: true, flushed, results, outbox: items };
+}
+
 export const LedgerApi = {
   async testConnection(gasUrl, apiToken) {
     const res = await fetch(gasUrl.trim(), {
@@ -403,6 +570,11 @@ export const LedgerApi = {
         ...demo,
         transactions: activeDemoTx,
         ...demoHealthPayload(demo),
+        statements: (await LedgerApi.listStatements()).statements,
+        lastBackupAt: demo.lastBackupAt || '',
+        savedViews: loadSavedViewsLocal().length ? loadSavedViewsLocal() : (demo.savedViews || []),
+        monthCloseChecks: demo.monthCloseChecks || {},
+        outbox: loadOutbox(),
         loadedSince: since || 'all',
         hasOlderTransactions: false,
         totalTransactionCount: activeDemoTx.length,
@@ -430,6 +602,11 @@ export const LedgerApi = {
         totalTransactionCount: data.totalTransactionCount ?? (data.transactions || []).length,
         trashCount: Number(data.trashCount) || 0,
         automationHealth: data.automationHealth || null,
+        statements: data.statements || [],
+        lastBackupAt: data.lastBackupAt || '',
+        savedViews: Array.isArray(data.savedViews) && data.savedViews.length ? saveSavedViewsLocal(data.savedViews) : loadSavedViewsLocal(),
+        monthCloseChecks: data.monthCloseChecks || {},
+        outbox: loadOutbox(),
         lastSync: data.lastSync || ''
       };
       localStorage.setItem(STORAGE_KEYS.LIVE_CACHE, JSON.stringify(state));
@@ -455,6 +632,11 @@ export const LedgerApi = {
           totalTransactionCount: parsed.totalTransactionCount ?? (parsed.transactions || []).length,
           trashCount: Number(parsed.trashCount) || 0,
           automationHealth: parsed.automationHealth || null,
+          statements: parsed.statements || [],
+          lastBackupAt: parsed.lastBackupAt || '',
+          savedViews: parsed.savedViews || loadSavedViewsLocal(),
+          monthCloseChecks: parsed.monthCloseChecks || {},
+          outbox: loadOutbox(),
           lastSync: parsed.lastSync || '',
           mode: 'live',
           offlineFallback: true,
@@ -527,6 +709,12 @@ export const LedgerApi = {
         attachment_refs_json: txPayload.attachment_refs_json || '',
         client_mutation_id: txPayload.client_mutation_id || ''
       };
+      if (newTx.category_allocations_json) {
+        const check = normalizeCategoryAllocations(newTx.category_allocations_json, newTx.amount_hkd, newTx.category);
+        if (!check.valid) throw new Error(`分類分配總額必須等於交易總額（尚差 HK$${check.remaining.toFixed(2)}）`);
+        newTx.category_allocations_json = JSON.stringify(check.allocations);
+        newTx.category = check.allocations[0].category;
+      }
       state.transactions.unshift(newTx);
       recordDemoAuditPairs(state, [{
         before: {},
@@ -553,8 +741,43 @@ export const LedgerApi = {
       saveDemoState(state);
       return newTx;
     }
-    const res = await callGasApi('addTransaction', txPayload);
-    return normalizeTransactionDateTime(res.transaction);
+    const payload = { ...txPayload, client_mutation_id: txPayload.client_mutation_id || demoId('mut') };
+    try {
+      const res = await callGasApi('addTransaction', payload);
+      return normalizeTransactionDateTime(res.transaction);
+    } catch (err) {
+      if (!isOfflineError(err)) throw err;
+      queueOutbox({ kind: 'add', client_mutation_id: payload.client_mutation_id, payload });
+      const { amount_hkd, fx_rate } = convertToHkd(payload.amount_orig, payload.currency || 'HKD', fxRates);
+      return normalizeTransactionDateTime({
+        id: `offline_${payload.client_mutation_id}`,
+        date: formatHktDate(payload.date || new Date()),
+        timestamp: payload.timestamp || new Date().toISOString(),
+        source: payload.source || 'manual',
+        type: payload.type || 'expense',
+        merchant: payload.merchant || '手動記帳',
+        merchant_raw: payload.merchant_raw || payload.merchant || '',
+        category: payload.category || '其他',
+        amount_orig: Number(payload.amount_orig) || 0,
+        currency: payload.currency || 'HKD',
+        fx_rate,
+        amount_hkd: payload.amount_hkd ?? amount_hkd,
+        recovered_hkd: Number(payload.recovered_hkd) || 0,
+        my_share_hkd: calculateNetShare(payload.amount_hkd ?? amount_hkd, Number(payload.recovered_hkd) || 0),
+        payment_method: payload.payment_method || '手動補記',
+        status: payload.status || 'verified',
+        note: payload.note || '',
+        split_with: payload.split_with || '',
+        linked_tx_id: payload.linked_tx_id || '',
+        tags: normalizeTagsString(payload.tags || ''),
+        split_expected_hkd: Number(payload.split_expected_hkd) || 0,
+        category_allocations_json: payload.category_allocations_json || '',
+        refund_of_tx_id: payload.refund_of_tx_id || '',
+        client_mutation_id: payload.client_mutation_id,
+        row_version: 1,
+        offline_pending: true
+      });
+    }
   },
 
   async updateTransaction(id, updates, learnRule = false, fxRates = null) {
@@ -585,15 +808,30 @@ export const LedgerApi = {
       return { transaction: updated, rules: state.rules, undo: audit.undo, actionGroupId: audit.actionGroupId };
     }
     const learn = learnRule && typeof learnRule === 'object' ? Boolean(learnRule.learnRule) : Boolean(learnRule);
-    const res = await callGasApi('updateTransaction', {
-      id,
-      updates,
-      learnRule: learn,
-      auditAction: (learnRule && learnRule.auditAction) || 'update_transaction',
-      undoLabel: (learnRule && learnRule.undoLabel) || '復原修改'
-    });
-    if (res && res.transaction) res.transaction = normalizeTransactionDateTime(res.transaction);
-    return res;
+    const mutationId = (learnRule && learnRule.clientMutationId) || updates.client_mutation_id || demoId('mut');
+    const expectedRowVersion = learnRule && typeof learnRule === 'object' ? learnRule.expectedRowVersion : '';
+    try {
+      const res = await callGasApi('updateTransaction', {
+        id,
+        updates: { ...updates, client_mutation_id: mutationId },
+        learnRule: learn,
+        auditAction: (learnRule && learnRule.auditAction) || 'update_transaction',
+        undoLabel: (learnRule && learnRule.undoLabel) || '復原修改',
+        expectedRowVersion,
+        clientMutationId: mutationId
+      });
+      if (res && res.transaction) res.transaction = normalizeTransactionDateTime(res.transaction);
+      return res;
+    } catch (err) {
+      if (!isOfflineError(err)) throw err;
+      queueOutbox({
+        kind: 'update',
+        client_mutation_id: mutationId,
+        txId: id,
+        payload: { updates, learnRule: learn, expectedRowVersion }
+      });
+      return { ok: true, offlineQueued: true, transaction: null, undo: null, outbox: loadOutbox() };
+    }
   },
 
   async batchUpdateTransactions(ids, updates, learnRule = false) {
@@ -667,7 +905,7 @@ export const LedgerApi = {
     return res;
   },
 
-  async deleteTransaction(id) {
+  async deleteTransaction(id, options = {}) {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
       const state = loadDemoState();
@@ -684,9 +922,25 @@ export const LedgerApi = {
       saveDemoState(state);
       return { ok: true, deletedCount: 1, transactions: [after], undo: audit.undo, actionGroupId: audit.actionGroupId };
     }
-    const res = await callGasApi('deleteTransaction', { id });
-    if (res && Array.isArray(res.transactions)) res.transactions = res.transactions.map(normalizeTransactionDateTime);
-    return res;
+    const mutationId = options.clientMutationId || demoId('mut');
+    try {
+      const res = await callGasApi('deleteTransaction', {
+        id,
+        clientMutationId: mutationId,
+        expectedRowVersion: options.expectedRowVersion || ''
+      });
+      if (res && Array.isArray(res.transactions)) res.transactions = res.transactions.map(normalizeTransactionDateTime);
+      return res;
+    } catch (err) {
+      if (!isOfflineError(err)) throw err;
+      queueOutbox({
+        kind: 'delete',
+        client_mutation_id: mutationId,
+        txId: id,
+        payload: { expectedRowVersion: options.expectedRowVersion || '' }
+      });
+      return { ok: true, offlineQueued: true, deletedCount: 1, transactions: [], undo: null, outbox: loadOutbox() };
+    }
   },
 
   async batchDeleteTransactions(ids) {
@@ -837,7 +1091,7 @@ export const LedgerApi = {
             (currentValue !== '' && afterValue !== '' && Number(currentValue) === Number(afterValue));
           if (!equal) throw new Error(`帳目已有後續修改，未能安全復原：${current.merchant || entry.entity_id}`);
         }
-        const restoredRaw = entry.action === 'create_transaction' && !Object.keys(before).length
+        const restoredRaw = ['create_transaction', 'import_transactions', 'statement_adjustment'].includes(entry.action) && Object.values(before).every((value) => value === '' || value === null || value === undefined)
           ? { ...current, deleted_at: demoNowIso(), deleted_by: 'undo_create' }
           : { ...current, ...before };
         const restored = touchDemoTx(current, restoredRaw);
@@ -991,6 +1245,7 @@ export const LedgerApi = {
           ...cur,
           enabled: false,
           budgetAlertEnabled: false,
+          statementReminderEnabled: false,
           configured: false,
           chatIdMasked: ''
         };
@@ -1002,6 +1257,7 @@ export const LedgerApi = {
           scope: payload.scope || cur.scope,
           skipTransfers: payload.skipTransfers !== undefined ? Boolean(payload.skipTransfers) : cur.skipTransfers,
           budgetAlertEnabled: payload.budgetAlertEnabled !== undefined ? Boolean(payload.budgetAlertEnabled) : cur.budgetAlertEnabled,
+          statementReminderEnabled: payload.statementReminderEnabled !== undefined ? Boolean(payload.statementReminderEnabled) : Boolean(cur.statementReminderEnabled),
           configured: hasNewCreds ? true : cur.configured,
           chatIdMasked: payload.chatId ? maskChatId(payload.chatId) : cur.chatIdMasked
         };
@@ -1229,6 +1485,482 @@ export const LedgerApi = {
       updatedTransactions: (res.updatedTransactions || []).map(normalizeTransactionDateTime),
       incomingTransaction: res.incomingTransaction ? normalizeTransactionDateTime(res.incomingTransaction) : null
     };
+  },
+
+
+  async exportBackup(options = {}) {
+    const cfg = getStoredConfig();
+    const savedViews = loadSavedViewsLocal();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const exportedAt = demoNowIso();
+      const backup = buildBackupPayload({
+        transactions: demo.transactions || [],
+        merchantRules: demo.rules || [],
+        budgets: demo.budgets || [],
+        recurring: demo.recurring || [],
+        accounts: demo.accounts || [],
+        categories: demo.categories || [],
+        statements: demo.statements || [],
+        savedViews,
+        auditLog: demo.auditLog || [],
+        settings: {
+          defaultTripTag: demo.defaultTripTag || '',
+          taxReserve: demo.taxReserve,
+          notifications: demo.notifications,
+          monthCloseChecks: demo.monthCloseChecks || {}
+        }
+      }, {
+        includeTrash: options.includeTrash !== false,
+        includeAuditLog: options.includeAuditLog === true,
+        exportedAt,
+        milestone: '6.5',
+        frontendCache: 'auto-ledger-v18'
+      });
+      demo.lastBackupAt = exportedAt;
+      saveDemoState(demo);
+      return { ok: true, backup, lastBackupAt: exportedAt };
+    }
+    return await callGasApi('exportBackup', { ...options, savedViews });
+  },
+
+  async previewRestore(backup, mode = 'merge') {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const current = demoBackupData(demo);
+      return { ok: true, preview: planRestore(current, backup, mode) };
+    }
+    return await callGasApi('previewRestore', { backup, mode });
+  },
+
+  async applyRestore(backup, options = {}) {
+    const cfg = getStoredConfig();
+    const mode = options.mode === 'replace' ? 'replace' : 'merge';
+    if (cfg.mode !== 'live') {
+      const validation = validateBackupPayload(backup);
+      if (!validation.valid) throw new Error(`備份驗證失敗：${validation.errors.join('；')}`);
+      if (mode === 'replace') {
+        if (!options.currentBackupDownloaded) throw new Error('取代還原前必須先下載現況備份');
+        if (String(options.confirmText || '').trim() !== '取代還原') throw new Error('請輸入「取代還原」確認');
+      }
+      const demo = loadDemoState();
+      const current = demoBackupData(demo);
+      const preview = planRestore(current, backup, mode);
+      if (!preview.valid) throw new Error('還原預覽發現無效紀錄，已停止寫入');
+      const incoming = backup.data || {};
+      const completed = [];
+      const failed = [];
+      const collections = [
+        ['transactions', 'transactions'],
+        ['merchantRules', 'rules'],
+        ['budgets', 'budgets'],
+        ['recurring', 'recurring'],
+        ['accounts', 'accounts'],
+        ['categories', 'categories'],
+        ['statements', 'statements']
+      ];
+      for (const [backupKey, stateKey] of collections) {
+        try {
+          const incomingList = Array.isArray(incoming[backupKey]) ? incoming[backupKey] : [];
+          if (mode === 'replace') {
+            demo[stateKey] = structuredClone(incomingList);
+            completed.push(`${backupKey}:${incomingList.length}`);
+          } else {
+            const existing = Array.isArray(demo[stateKey]) ? demo[stateKey] : [];
+            const keys = new Set(existing.map((item) => demoRestoreKey(backupKey, item)).filter(Boolean));
+            existing.forEach((item) => {
+              if (item && item.source_ref) keys.add(`ref:${item.source_ref}`);
+              if (item && item.client_mutation_id) keys.add(`mutation:${item.client_mutation_id}`);
+            });
+            const additions = incomingList.filter((item) => {
+              const key = demoRestoreKey(backupKey, item);
+              if (key && keys.has(key)) return false;
+              if (item && item.source_ref && keys.has(`ref:${item.source_ref}`)) return false;
+              if (item && item.client_mutation_id && keys.has(`mutation:${item.client_mutation_id}`)) return false;
+              if (key) keys.add(key);
+              return true;
+            });
+            demo[stateKey] = [...existing, ...structuredClone(additions)];
+            completed.push(`${backupKey}:+${additions.length}`);
+          }
+        } catch (err) {
+          failed.push({ collection: backupKey, error: err.message });
+        }
+      }
+      try {
+        const incomingViews = Array.isArray(incoming.savedViews) ? incoming.savedViews : [];
+        if (mode === 'replace') {
+          saveSavedViewsLocal(incomingViews);
+          demo.savedViews = structuredClone(incomingViews);
+        } else {
+          const existingViews = loadSavedViewsLocal();
+          const seen = new Set(existingViews.map((view) => String(view.id || view.name)));
+          const merged = [...existingViews, ...incomingViews.filter((view) => !seen.has(String(view.id || view.name)))];
+          saveSavedViewsLocal(merged);
+          demo.savedViews = merged;
+        }
+        completed.push('savedViews');
+      } catch (err) {
+        failed.push({ collection: 'savedViews', error: err.message });
+      }
+      try {
+        const settings = incoming.settings || {};
+        if (settings.defaultTripTag !== undefined) demo.defaultTripTag = normalizeTagsString(settings.defaultTripTag || '');
+        if (settings.taxReserve !== undefined) demo.taxReserve = normalizeTaxReserveConfig(settings.taxReserve);
+        if (settings.monthCloseChecks) {
+          demo.monthCloseChecks = mode === 'replace'
+            ? structuredClone(settings.monthCloseChecks)
+            : { ...(demo.monthCloseChecks || {}), ...settings.monthCloseChecks };
+        }
+        if (settings.notifications) {
+          demo.notifications = {
+            ...getDefaultNotificationSettings(),
+            ...(demo.notifications || {}),
+            enabled: Boolean(settings.notifications.enabled),
+            scope: settings.notifications.scope === 'review_only' ? 'review_only' : 'all',
+            skipTransfers: settings.notifications.skipTransfers !== false,
+            budgetAlertEnabled: Boolean(settings.notifications.budgetAlertEnabled),
+            statementReminderEnabled: Boolean(settings.notifications.statementReminderEnabled)
+          };
+        }
+        completed.push('settings');
+      } catch (err) {
+        failed.push({ collection: 'settings', error: err.message });
+      }
+      demo.transactions = (demo.transactions || []).map(normalizeDemoTx);
+      recordDemoAuditPairs(demo, [{
+        before: { id: 'backup', merchant: '還原前', amount_hkd: current.transactions.length },
+        after: { id: 'backup', merchant: mode === 'replace' ? '取代還原' : '合併還原', amount_hkd: demo.transactions.length }
+      }], { action: mode === 'replace' ? 'restore_replace' : 'restore_merge', label: '還原紀錄' });
+      saveDemoState(demo);
+      return { ok: true, partial: failed.length > 0, mode, preview, completed, failed };
+    }
+    return await callGasApi('applyRestore', { backup, ...options, mode });
+  },
+
+  async previewImport(payload = {}) {
+    const cfg = getStoredConfig();
+    let records = Array.isArray(payload.records) ? payload.records : [];
+    let headers = Array.isArray(payload.headers) ? payload.headers : [];
+    if (payload.csvText) {
+      const parsed = parseCsvText(payload.csvText);
+      headers = parsed.headers;
+      records = parsed.rows;
+    }
+    const mapping = payload.mapping || detectCsvMapping(headers);
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      return {
+        ok: true,
+        headers,
+        mapping,
+        preview: planCsvImport(records, mapping, demo.transactions || [], payload)
+      };
+    }
+    return await callGasApi('previewImport', { ...payload, records, headers, mapping });
+  },
+
+  async applyImport(payload = {}) {
+    const cfg = getStoredConfig();
+    let records = Array.isArray(payload.records) ? payload.records : [];
+    let headers = Array.isArray(payload.headers) ? payload.headers : [];
+    if (payload.csvText) {
+      const parsed = parseCsvText(payload.csvText);
+      headers = parsed.headers;
+      records = parsed.rows;
+    }
+    const mapping = payload.mapping || detectCsvMapping(headers);
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const preview = planCsvImport(records, mapping, demo.transactions || [], payload);
+      const created = [];
+      const pairs = [];
+      for (const row of preview.rows.filter((item) => item.action === 'create')) {
+        const tx = normalizeDemoTx({
+          ...row.transaction,
+          id: row.transaction.id || demoId('demo_import'),
+          created_at: demoNowIso(),
+          updated_at: demoNowIso(),
+          row_version: 1
+        });
+        demo.transactions.unshift(tx);
+        created.push(tx);
+        pairs.push({ before: {}, after: tx });
+      }
+      const audit = recordDemoAuditPairs(demo, pairs, {
+        action: 'import_transactions',
+        label: '復原整批匯入'
+      });
+      saveDemoState(demo);
+      return {
+        ok: true,
+        createdCount: created.length,
+        skippedCount: preview.summary.skip,
+        invalidCount: preview.summary.invalid,
+        transactions: created,
+        preview,
+        undo: audit.undo,
+        actionGroupId: audit.actionGroupId
+      };
+    }
+    const res = await callGasApi('applyImport', { ...payload, records, headers, mapping });
+    if (res && Array.isArray(res.transactions)) res.transactions = res.transactions.map(normalizeTransactionDateTime);
+    return res;
+  },
+
+  async listStatements(referenceDate = '') {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const ref = referenceDate || formatHktDate(new Date());
+      const statements = generateStatementCycles(demo.accounts || [], demo.statements || [], demo.transactions || [], ref)
+        .map((statement) => {
+          const summary = computeStatementSummary(statement, demo.transactions || [], demo.accounts || [], ref);
+          return {
+            ...statement,
+            recorded_total_hkd: summary.recordedTotalHkd,
+            difference_hkd: summary.differenceHkd === null ? '' : summary.differenceHkd,
+            status: summary.status,
+            summary
+          };
+        });
+      return { ok: true, statements, referenceDate: ref };
+    }
+    return await callGasApi('listStatements', { referenceDate });
+  },
+
+  async saveStatement(statement, options = {}) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const incoming = { ...statement };
+      if (!incoming.id) {
+        incoming.id = `stmt_${String(incoming.account_id).replace(/[^a-zA-Z0-9_-]/g, '_')}_${String(incoming.cycle_end_date).replace(/-/g, '')}`;
+      }
+      if (incoming.paid_tx_id) {
+        const paidTx = (demo.transactions || []).find((tx) => tx.id === incoming.paid_tx_id);
+        if (!paidTx) throw new Error('找不到還款交易');
+        if (paidTx.type !== 'transfer') throw new Error('還款連結必須是內部轉帳／還款交易，避免重複計入消費');
+      }
+      const summary = computeStatementSummary(incoming, demo.transactions || [], demo.accounts || []);
+      incoming.recorded_total_hkd = summary.recordedTotalHkd;
+      incoming.difference_hkd = summary.differenceHkd === null ? '' : summary.differenceHkd;
+      if (options.markPaid) {
+        incoming.status = 'paid';
+        incoming.paid_at = incoming.paid_at || demoNowIso();
+      } else if (options.markReconciled) {
+        incoming.status = 'reconciled';
+        incoming.reconciled_at = incoming.reconciled_at || demoNowIso();
+      } else {
+        incoming.status = summary.status;
+        if (incoming.status === 'reconciled' && !incoming.reconciled_at) incoming.reconciled_at = demoNowIso();
+      }
+      const existing = (demo.statements || []).find((item) => item.id === incoming.id) || null;
+      incoming.created_at = existing?.created_at || incoming.created_at || demoNowIso();
+      incoming.updated_at = demoNowIso();
+      demo.statements = [...(demo.statements || []).filter((item) => item.id !== incoming.id), incoming];
+      recordDemoAuditPairs(demo, [{
+        before: { id: incoming.id, merchant: existing?.status || '', amount_hkd: existing?.statement_total_hkd || 0 },
+        after: { id: incoming.id, merchant: incoming.status, amount_hkd: incoming.statement_total_hkd || 0 }
+      }], { action: 'save_statement', label: '結單紀錄' });
+      saveDemoState(demo);
+      const listed = await this.listStatements();
+      return { ok: true, statement: { ...incoming, summary }, statements: listed.statements };
+    }
+    return await callGasApi('saveStatement', { statement, ...options });
+  },
+
+  async createStatementAdjustment(statementId, reason) {
+    const cfg = getStoredConfig();
+    if (!String(reason || '').trim()) throw new Error('請填寫對帳調整原因');
+    if (cfg.mode !== 'live') {
+      const listed = await this.listStatements();
+      const statement = listed.statements.find((item) => item.id === statementId);
+      if (!statement) throw new Error('找不到結單');
+      const diff = statement.summary?.differenceHkd;
+      if (diff === null || diff === undefined || Math.abs(diff) <= 0.01) throw new Error('結單差額為零，無需調整');
+      const demo = loadDemoState();
+      const account = (demo.accounts || []).find((acc) => String(acc.id || acc.name) === String(statement.account_id));
+      const tx = await this.addTransaction({
+        date: statement.cycle_end_date,
+        timestamp: `${statement.cycle_end_date}T12:00:00+08:00`,
+        source: 'statement_adjustment',
+        type: diff > 0 ? 'expense' : 'refund',
+        merchant: `${account?.name || '信用卡'} 對帳調整`,
+        merchant_raw: `Statement adjustment ${statement.id}`,
+        category: '其他',
+        amount_orig: Math.abs(diff),
+        amount_hkd: Math.abs(diff),
+        currency: 'HKD',
+        payment_method: account?.name || '信用卡',
+        status: 'verified',
+        note: `[對帳調整] ${reason} · 結單 ${statement.id}`,
+        source_ref: `statement-adjustment:${statement.id}:${Date.now()}`,
+        classification_source: 'manual',
+        classification_confidence: 1,
+        classification_reason: '用戶確認結單對帳調整'
+      });
+      const refreshed = await this.listStatements();
+      return { ok: true, transaction: tx, statements: refreshed.statements };
+    }
+    const res = await callGasApi('createStatementAdjustment', { statementId, reason });
+    if (res.transaction) res.transaction = normalizeTransactionDateTime(res.transaction);
+    return res;
+  },
+
+  async mergeTransactions(primaryId, secondaryId, options = {}) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const primaryIdx = demo.transactions.findIndex((tx) => tx.id === primaryId && !isDeletedTransaction(tx));
+      const secondaryIdx = demo.transactions.findIndex((tx) => tx.id === secondaryId && !isDeletedTransaction(tx));
+      if (primaryIdx === -1 || secondaryIdx === -1 || primaryId === secondaryId) throw new Error('請選擇兩筆不同帳目合併');
+      const primaryBefore = normalizeDemoTx(demo.transactions[primaryIdx]);
+      const secondaryBefore = normalizeDemoTx(demo.transactions[secondaryIdx]);
+      if (Math.abs(Number(primaryBefore.amount_hkd) - Number(secondaryBefore.amount_hkd)) > 0.01 && !options.confirmAmountMismatch) {
+        throw new Error('兩筆金額不同，合併前必須明確確認；系統不會自動改金額');
+      }
+      const primaryAfter = touchDemoTx(primaryBefore, {
+        ...primaryBefore,
+        merchant_raw: primaryBefore.merchant_raw || secondaryBefore.merchant_raw,
+        source_ref: primaryBefore.source_ref || secondaryBefore.source_ref,
+        payment_method: primaryBefore.payment_method || secondaryBefore.payment_method,
+        note: primaryBefore.note?.includes(`已手動合併帳目 ${secondaryId}`)
+          ? primaryBefore.note
+          : [primaryBefore.note, `已手動合併帳目 ${secondaryId}`].filter(Boolean).join(' · ')
+      });
+      const secondaryAfter = touchDemoTx(secondaryBefore, {
+        ...secondaryBefore,
+        deleted_at: demoNowIso(),
+        deleted_by: 'manual_merge',
+        merged_into_id: primaryId
+      });
+      demo.transactions[primaryIdx] = primaryAfter;
+      demo.transactions[secondaryIdx] = secondaryAfter;
+      const audit = recordDemoAuditPairs(demo, [
+        { before: primaryBefore, after: primaryAfter },
+        { before: secondaryBefore, after: secondaryAfter }
+      ], { action: 'merge_transactions', label: '拆開合併' });
+      saveDemoState(demo);
+      return { ok: true, primary: primaryAfter, secondary: secondaryAfter, undo: audit.undo, actionGroupId: audit.actionGroupId };
+    }
+    const res = await callGasApi('mergeTransactions', { primaryId, secondaryId, ...options });
+    if (res.primary) res.primary = normalizeTransactionDateTime(res.primary);
+    if (res.secondary) res.secondary = normalizeTransactionDateTime(res.secondary);
+    return res;
+  },
+
+  async unmergeTransaction(secondaryId) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const entry = [...(demo.auditLog || [])].reverse().find((item) =>
+        item.action === 'merge_transactions' && item.entity_id === secondaryId && !item.reverted_at
+      );
+      if (!entry) throw new Error('找不到可拆開的合併紀錄');
+      const result = await this.revertActionGroup(entry.action_group_id);
+      return { ...result, unmerged: true };
+    }
+    const res = await callGasApi('unmergeTransaction', { secondaryId });
+    if (Array.isArray(res.transactions)) res.transactions = res.transactions.map(normalizeTransactionDateTime);
+    return res;
+  },
+
+  async linkRefund(refundId, originalId = '') {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const refundIdx = demo.transactions.findIndex((tx) => tx.id === refundId);
+      if (refundIdx === -1) throw new Error('找不到退款帳目');
+      const refundBefore = normalizeDemoTx(demo.transactions[refundIdx]);
+      if (refundBefore.type !== 'refund') throw new Error('只有退款交易可以連結原消費');
+      let original = null;
+      if (originalId) {
+        original = demo.transactions.find((tx) => tx.id === originalId) || null;
+        if (!original) throw new Error('找不到原消費帳目');
+        if (original.type !== 'expense') throw new Error('退款只能連結支出交易');
+        const summary = refundSummaryForTransaction(original, demo.transactions.filter((tx) => tx.id !== refundId));
+        if (Math.abs(Number(refundBefore.amount_hkd) || 0) > summary.remainingHkd + 0.01) {
+          throw new Error(`退款金額超過原消費剩餘可退金額 HK$${summary.remainingHkd.toFixed(2)}`);
+        }
+      }
+      const refundAfter = touchDemoTx(refundBefore, { ...refundBefore, refund_of_tx_id: originalId || '' });
+      demo.transactions[refundIdx] = refundAfter;
+      const audit = recordDemoAuditPairs(demo, [{ before: refundBefore, after: refundAfter }], {
+        action: originalId ? 'link_refund' : 'unlink_refund',
+        label: originalId ? '復原退款連結' : '復原解除退款連結'
+      });
+      saveDemoState(demo);
+      return {
+        ok: true,
+        transaction: refundAfter,
+        original,
+        refundSummary: original ? refundSummaryForTransaction(original, demo.transactions) : null,
+        undo: audit.undo,
+        actionGroupId: audit.actionGroupId
+      };
+    }
+    const res = await callGasApi('linkRefund', { refundId, originalId });
+    if (res.transaction) res.transaction = normalizeTransactionDateTime(res.transaction);
+    if (res.original) res.original = normalizeTransactionDateTime(res.original);
+    return res;
+  },
+
+  async saveSavedViews(savedViews) {
+    const clean = saveSavedViewsLocal(savedViews || []);
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      demo.savedViews = clean;
+      saveDemoState(demo);
+      return { ok: true, savedViews: clean };
+    }
+    try {
+      const res = await callGasApi('saveSavedViews', { savedViews: clean });
+      return { ok: true, savedViews: saveSavedViewsLocal(res.savedViews || clean) };
+    } catch (err) {
+      if (isOfflineError(err)) return { ok: true, savedViews: clean, localOnly: true };
+      throw err;
+    }
+  },
+
+  async saveMonthCloseCheck(yearMonth, itemId, done) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      demo.monthCloseChecks = { ...(demo.monthCloseChecks || {}) };
+      const key = `${yearMonth}:${itemId}`;
+      if (done) demo.monthCloseChecks[key] = { done: true, completed_at: demoNowIso() };
+      else delete demo.monthCloseChecks[key];
+      saveDemoState(demo);
+      return { ok: true, monthCloseChecks: demo.monthCloseChecks };
+    }
+    return await callGasApi('saveMonthCloseCheck', { yearMonth, itemId, done });
+  },
+
+  getOutbox() {
+    return loadOutbox();
+  },
+
+  async flushOutbox(options = {}) {
+    return flushOutboxInternal(options);
+  },
+
+  async resolveOutboxConflict(mutationId, keepLocal = true) {
+    const items = loadOutbox();
+    const item = items.find((entry) => entry.client_mutation_id === mutationId);
+    if (!item) throw new Error('找不到離線操作');
+    if (!keepLocal) {
+      saveOutbox(items.filter((entry) => entry.client_mutation_id !== mutationId));
+      return { ok: true, discarded: true, outbox: loadOutbox() };
+    }
+    item.status = 'pending';
+    item.force = true;
+    item.error = '';
+    if (item.payload) item.payload.expectedRowVersion = '';
+    saveOutbox(items);
+    return flushOutboxInternal({ force: true });
   },
 
   async parseReceiptImage({ imageBase64, mimeType = 'image/jpeg' } = {}) {

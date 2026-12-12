@@ -18,8 +18,11 @@ import {
   isDeletedTransaction,
   isGenericPlaceholderMerchant,
   matchAccountForTx,
+  normalizeCategoryAllocations,
   normalizeTagsString,
-  parseTagsList
+  parseCategoryAllocations,
+  parseTagsList,
+  refundSummaryForTransaction
 } from '../parser-core.js';
 import { evaluateSimpleMath } from '../shared-core.js';
 import { LedgerApi } from '../api.js';
@@ -134,6 +137,35 @@ export function bindCurrencyPicker(prefix, initialCode, onChange) {
 
 /* ==================== Modals ==================== */
 let isConfirmBusy = false;
+let lastFocusedElement = null;
+let modalKeyHandler = null;
+function trapModalFocus(backdrop, panel, closeFn) {
+  if (!lastFocusedElement) lastFocusedElement = document.activeElement;
+  backdrop.setAttribute('role', 'dialog');
+  backdrop.setAttribute('aria-modal', 'true');
+  const focusables = () => Array.from(panel.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter((el) => el.offsetParent !== null);
+  setTimeout(() => { const items = focusables(); const target = panel.querySelector('[autofocus]') || items.find((el) => el.id !== 'modal-close') || items[0]; if (target) target.focus(); }, 30);
+  if (modalKeyHandler) document.removeEventListener('keydown', modalKeyHandler, true);
+  modalKeyHandler = (event) => {
+    const activeBackdrop = document.getElementById('confirm-backdrop')?.classList.contains('open') ? document.getElementById('confirm-backdrop') : document.getElementById('modal-backdrop');
+    if (!activeBackdrop || !activeBackdrop.classList.contains('open')) return;
+    if (event.key === 'Escape') { event.preventDefault(); closeFn(); return; }
+    if (event.key !== 'Tab') return;
+    const activePanel = activeBackdrop.querySelector('.modal-panel, .confirm-panel') || activeBackdrop.firstElementChild;
+    const items = Array.from(activePanel.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter((el) => el.offsetParent !== null);
+    if (!items.length) return;
+    const first = items[0]; const last = items[items.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  };
+  document.addEventListener('keydown', modalKeyHandler, true);
+}
+function releaseModalFocus() {
+  if (modalKeyHandler) document.removeEventListener('keydown', modalKeyHandler, true);
+  modalKeyHandler = null;
+  if (lastFocusedElement && document.contains(lastFocusedElement)) lastFocusedElement.focus();
+  lastFocusedElement = null;
+}
 
 export function openModal(html) {
   const backdrop = document.getElementById('modal-backdrop');
@@ -153,15 +185,18 @@ export function openModal(html) {
     panel.innerHTML = html;
   }
   backdrop.classList.add('open');
+  trapModalFocus(backdrop, panel, closeModal);
 }
 
 export function closeModal() {
   document.getElementById('modal-backdrop').classList.remove('open');
+  if (!document.getElementById('confirm-backdrop')?.classList.contains('open')) releaseModalFocus();
 }
 
 export function closeConfirmModal() {
   if (isConfirmBusy) return;
   document.getElementById('confirm-backdrop').classList.remove('open');
+  if (!document.getElementById('modal-backdrop')?.classList.contains('open')) releaseModalFocus();
 }
 
 function readMathValue(id, fallback = 0) {
@@ -280,6 +315,7 @@ export function openConfirmModal({
   `;
 
   backdrop.classList.add('open');
+  trapModalFocus(backdrop, panel, closeConfirmModal);
 
   const cancelBtn = document.getElementById('confirm-cancel-btn');
   const okBtn = document.getElementById('confirm-ok-btn');
@@ -517,11 +553,12 @@ export async function openTrashModal() {
                 <input type="checkbox" data-trash-select="${escapeHtml(tx.id)}" />
                 <span>
                   <strong>${escapeHtml(tx.merchant || '未知商戶')}</strong>
-                  <small>${escapeHtml(tx.date || '')} · ${escapeHtml(tx.category || '其他')} · 刪除於 ${escapeHtml(formatRelativeTime(tx.deleted_at))}${tx.purge_eligible ? ' · 可永久清除' : ''}</small>
+                  <small>${escapeHtml(tx.date || '')} · ${escapeHtml(tx.category || '其他')} · 刪除於 ${escapeHtml(formatRelativeTime(tx.deleted_at))}${tx.purge_eligible ? ' · 可永久清除' : ''}${tx.merged_into_id ? ' · 已合併至另一筆' : ''}</small>
                 </span>
               </label>
               <div class="trash-row-actions">
                 <strong class="num">${formatHKD(tx.amount_hkd || 0)}</strong>
+                ${tx.merged_into_id ? `<button class="btn btn-sm" data-trash-unmerge="${escapeHtml(tx.id)}" type="button">取消合併</button>` : ''}
                 <button class="btn btn-sm" data-trash-restore="${escapeHtml(tx.id)}" type="button">還原</button>
                 <button class="btn btn-sm btn-danger" data-trash-purge="${escapeHtml(tx.id)}" type="button">永久清除</button>
               </div>
@@ -588,6 +625,18 @@ export async function openTrashModal() {
         restoreIds([btn.dataset.trashRestore]).catch((err) => showToast(err.message || '還原失敗', 'error'));
       });
     });
+    document.querySelectorAll('[data-trash-unmerge]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          const res = await LedgerApi.unmergeTransaction(btn.dataset.trashUnmerge);
+          applyReturnedTransactions(res.transactions || []);
+          await refreshAutomationHealthState(); updateTopbarChrome(); renderCurrentView();
+          showUndoToast('已取消合併並還原交易', res.undo, render);
+          await render();
+        } catch (err) { btn.disabled = false; showToast(err.message || '取消合併失敗', 'error'); }
+      });
+    });
     document.querySelectorAll('[data-trash-purge]').forEach((btn) => {
       btn.addEventListener('click', () => purgeIds([btn.dataset.trashPurge]));
     });
@@ -615,7 +664,7 @@ function auditActionLabel(action) {
     settle_split: 'AA 結算',
     merge_duplicate: '合併重複通知',
     upgrade_octopus_placeholder: '八達通補填實數',
-    revert_action_group: '復原操作'
+    revert_action_group: '復原操作', manual_merge_transactions: '手動合併', unmerge_transaction: '取消合併', link_refund: '連結退款', unlink_refund: '取消退款連結', import_csv: 'CSV 匯入', restore_backup_merge: '備份合併還原', restore_backup_replace: '備份取代還原', statement_adjustment: '月結單調整'
   }[action] || action || '操作';
 }
 
@@ -627,7 +676,7 @@ function auditFieldLabel(field) {
     payment_method: '付款工具', note: '備註', tags: '標籤', deleted_at: '刪除時間',
     deleted_by: '刪除者', classification_source: '分類來源',
     classification_confidence: '分類信心度', classification_reason: '分類原因',
-    linked_tx_id: '關聯帳目', source: '來源', purged: '永久清除'
+    linked_tx_id: '關聯帳目', category_allocations_json: '分類分配', refund_of_tx_id: '退款原交易', merged_into_id: '合併至', source: '來源', purged: '永久清除'
   }[field] || field;
 }
 
@@ -736,6 +785,9 @@ export function openEditModal(tx) {
   const recentTags = getRecentTags(state.transactions, state.defaultTripTag);
   const methodOptions = getAccountMethodOptions(state.accounts);
   const hasPendingAa = computeSplitSummary(state.transactions).totalPending > 0;
+  let allocations = parseCategoryAllocations(tx);
+  const refundInfo = tx.type === 'expense' ? refundSummaryForTransaction(tx, state.transactions) : null;
+  const refundCandidates = state.transactions.filter((item) => item.id !== tx.id && item.type === 'expense' && !isDeletedTransaction(item)).slice(0, 100);
   const isIncomeSettleCandidate =
     hasPendingAa &&
     (tx.type === 'income' || tx.source === 'payme' || tx.source === 'fps');
@@ -870,6 +922,22 @@ export function openEditModal(tx) {
       </div>
     </div>
 
+
+    <section class="allocation-editor" aria-label="多分類分配">
+      <div class="allocation-head"><div><strong>多分類分配</strong><small>一筆交易可拆入多個分類；總額必須等於港幣總額，AA／退款會按比例分攤。</small></div><button id="btn-add-allocation" class="btn btn-sm" type="button">+ 加入分類</button></div>
+      <div id="allocation-rows"></div>
+      <div class="allocation-foot"><span id="allocation-remaining" class="num"></span><button id="btn-clear-allocations" class="btn btn-sm" type="button">清除分配（單一分類）</button></div>
+    </section>
+
+    ${tx.type === 'expense' && refundInfo ? `<div class="refund-summary-box num">原交易總額 ${formatHKD(refundInfo.grossHkd)} · 已退款 ${formatHKD(refundInfo.refundedHkd)} · 淨額 ${formatHKD(refundInfo.netHkd)} · 尚可退款 ${formatHKD(refundInfo.remainingHkd)}</div>` : ''}
+    ${tx.type === 'refund' ? `<div class="form-field full refund-link-field"><label class="field-label" for="edit-refund-original">連結原消費交易</label><select id="edit-refund-original" class="input"><option value="">未連結</option>${refundCandidates.map((item) => `<option value="${escapeHtml(item.id)}" ${tx.refund_of_tx_id === item.id ? 'selected' : ''}>${escapeHtml(item.date || '')} ${escapeHtml(item.merchant || '消費')} ${formatHKD(item.amount_hkd || 0, { decimals: 0 })}</option>`).join('')}</select><small>儲存時會驗證退款唔超過原交易尚可退款金額。</small></div>` : ''}
+
+    <div class="attachment-reserved" aria-disabled="true">
+      <strong>收據附件：未啟用</strong>
+      <span>為保障私隱，Google Drive 收據原圖保留尚未啟用；需要你先確認 Drive 資料夾、權限同保留期。OCR 後唔會將原圖 base64 存入 Sheets。</span>
+      <button class="btn btn-sm" type="button" disabled>上載附件（待確認）</button>
+    </div>
+
     ${classificationHtml(tx)}
 
     ${
@@ -962,6 +1030,33 @@ export function openEditModal(tx) {
   document.getElementById('edit-recovered').addEventListener('input', updatePreview);
   document.getElementById('edit-split-expected').addEventListener('input', updatePreview);
   syncFxHint(false);
+
+  const allocationRowsEl = document.getElementById('allocation-rows');
+  const renderAllocations = () => {
+    const gross = getCurrentHkdGross();
+    allocationRowsEl.innerHTML = allocations.length ? allocations.map((item, idx) => `
+      <div class="allocation-row">
+        <select class="input" data-allocation-cat="${idx}" aria-label="分配分類 ${idx + 1}">${activeCats.map((c) => `<option value="${escapeHtml(c.id)}" ${item.category === c.id ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}</select>
+        <input class="input num" data-allocation-amt="${idx}" type="number" min="0" step="0.01" value="${item.amount_hkd}" aria-label="分配金額 ${idx + 1}" />
+        <button class="btn btn-sm btn-danger" data-allocation-remove="${idx}" type="button" aria-label="移除分配 ${idx + 1}">移除</button>
+      </div>`).join('') : '<div class="allocation-empty">目前使用單一分類；加入第二個分類後會按分配入統計。</div>';
+    const total = allocations.reduce((sum, item) => sum + (Number(item.amount_hkd) || 0), 0);
+    const remaining = Math.round((gross - total) * 100) / 100;
+    document.getElementById('allocation-remaining').textContent = allocations.length ? `已分配 ${formatHKD(total)} · 尚差 ${formatHKD(remaining, { signed: true })}` : '';
+    allocationRowsEl.querySelectorAll('[data-allocation-cat]').forEach((el) => el.addEventListener('change', () => { allocations[Number(el.dataset.allocationCat)].category = el.value; }));
+    allocationRowsEl.querySelectorAll('[data-allocation-amt]').forEach((el) => el.addEventListener('input', () => { allocations[Number(el.dataset.allocationAmt)].amount_hkd = Number(el.value) || 0; renderAllocations(); const input = allocationRowsEl.querySelector(`[data-allocation-amt="${el.dataset.allocationAmt}"]`); if (input) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); } }));
+    allocationRowsEl.querySelectorAll('[data-allocation-remove]').forEach((el) => el.addEventListener('click', () => { allocations.splice(Number(el.dataset.allocationRemove), 1); renderAllocations(); }));
+  };
+  document.getElementById('btn-add-allocation').addEventListener('click', () => {
+    const gross = getCurrentHkdGross();
+    if (!allocations.length) allocations = [{ category: selectedCat, amount_hkd: gross }];
+    allocations.push({ category: (activeCats.find((c) => c.id !== allocations[0].category) || activeCats[0] || {}).id || '其他', amount_hkd: 0 });
+    renderAllocations();
+  });
+  document.getElementById('btn-clear-allocations').addEventListener('click', () => { allocations = []; renderAllocations(); });
+  origInput.addEventListener('input', renderAllocations);
+  hkdInput.addEventListener('input', renderAllocations);
+  renderAllocations();
   if (pendingOctopus) {
     setTimeout(() => origInput.focus(), 50);
   }
@@ -1060,6 +1155,14 @@ export function openEditModal(tx) {
         category: selectedType === 'transfer' ? '內部轉帳' : selectedType === 'income' ? '收入' : selectedType === 'investment' ? '投資儲蓄' : selectedCat,
         note: cleanedNote
       };
+      if (allocations.length) {
+        const check = normalizeCategoryAllocations(allocations, nextHkd, selectedCat);
+        if (!check.valid) { showToast(`分類分配尚差 ${formatHKD(check.remaining, { signed: true })}，請調整至等於總額`, 'error'); return; }
+        updates.category_allocations_json = JSON.stringify(check.allocations);
+        updates.category = check.allocations[0].category;
+      } else {
+        updates.category_allocations_json = '';
+      }
       const learnRule = selectedType !== 'income' && document.getElementById('edit-learn-rule').checked;
       const res = await LedgerApi.updateTransaction(tx.id, updates, {
         learnRule,
@@ -1069,6 +1172,13 @@ export function openEditModal(tx) {
       const idx = state.transactions.findIndex((item) => item.id === tx.id);
       if (idx !== -1 && res.transaction) state.transactions[idx] = res.transaction;
       if (res.rules) state.rules = res.rules;
+      if (selectedType === 'refund') {
+        const originalId = document.getElementById('edit-refund-original')?.value || '';
+        if (originalId !== (tx.refund_of_tx_id || '')) {
+          const linkRes = await LedgerApi.linkRefund(tx.id, originalId);
+          applyReturnedTransactions(linkRes.transactions || []);
+        }
+      }
 
       closeModal();
       updateTopbarChrome();
@@ -1422,12 +1532,12 @@ export function openQuickAddModal() {
 export function openRecurringModal(existingRec = null) {
   const activeCats = getActiveCategories();
   const isEdit = Boolean(existingRec);
-  let recType = (existingRec && existingRec.type === 'investment') ? 'investment' : 'expense';
+  let recType = existingRec && ['investment', 'income'].includes(existingRec.type) ? existingRec.type : 'expense';
   let selectedCurrency = String((existingRec && existingRec.currency) || 'HKD').toUpperCase();
   const initialActive = existingRec
     ? (existingRec.active !== false && String(existingRec.active).toLowerCase() !== 'false')
     : true;
-  const initialCat = (existingRec && existingRec.category && existingRec.category !== '投資儲蓄')
+  const initialCat = (existingRec && existingRec.category && !['投資儲蓄', '收入'].includes(existingRec.category))
     ? existingRec.category
     : '訂閱服務';
 
@@ -1437,29 +1547,30 @@ export function openRecurringModal(existingRec = null) {
       <button id="modal-close" class="icon-btn" type="button">✕</button>
     </div>
 
-    <div class="seg-tabs" style="grid-template-columns: repeat(2, 1fr); margin-bottom:14px;">
+    <div class="seg-tabs" style="grid-template-columns: repeat(3, 1fr); margin-bottom:14px;">
       <button class="seg-tab ${recType === 'expense' ? 'active' : ''}" data-rec-type="expense" type="button">固定支出</button>
+      <button class="seg-tab ${recType === 'income' ? 'active' : ''}" data-rec-type="income" type="button">固定收入</button>
       <button class="seg-tab ${recType === 'investment' ? 'active' : ''}" data-rec-type="investment" type="button">投資儲蓄</button>
     </div>
 
     <div class="form-grid" style="margin-bottom:12px;">
       <div class="form-field full">
         <label class="field-label" for="rec-name">項目名稱</label>
-        <input id="rec-name" class="input" placeholder="例如：Spotify、住宅月租、月供 ETF" value="${escapeHtml(existingRec ? existingRec.name : '')}" />
+        <input id="rec-name" class="input" placeholder="例如：公司出糧、Spotify、住宅月租、月供 ETF" value="${escapeHtml(existingRec ? existingRec.name : '')}" />
       </div>
       <div class="form-field full">
         <label class="field-label">扣款幣別</label>
         ${renderCurrencyPicker('rec', selectedCurrency)}
       </div>
       <div class="form-field">
-        <label class="field-label" for="rec-day">每月扣款日 (1-31)</label>
+        <label class="field-label" for="rec-day">每月日期 (1-31)</label>
         <input id="rec-day" class="input num" type="number" min="1" max="31" value="${existingRec ? existingRec.day_of_month : 1}" />
       </div>
       <div class="form-field">
         <label class="field-label" id="rec-amt-label" for="rec-amt">金額 (${escapeHtml(selectedCurrency)})</label>
         <input id="rec-amt" class="input num" type="number" step="0.01" placeholder="88" value="${existingRec ? existingRec.amount : ''}" />
       </div>
-      <div class="form-field" id="rec-cat-wrap" style="${recType === 'investment' ? 'display:none;' : ''}">
+      <div class="form-field" id="rec-cat-wrap" style="${recType !== 'expense' ? 'display:none;' : ''}">
         <label class="field-label" for="rec-cat">分類</label>
         <select id="rec-cat" class="input">
           ${activeCats.map((c) => `<option value="${escapeHtml(c.id)}" ${c.id === initialCat ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}
@@ -1475,8 +1586,8 @@ export function openRecurringModal(existingRec = null) {
 
     <div class="toggle-row" style="margin-bottom:16px;">
       <div>
-        <div class="toggle-title">啟用每月自動入帳</div>
-        <div class="toggle-desc">暫停後將保留設定但不會自動記帳，隨時可恢復</div>
+        <div class="toggle-title" id="rec-active-title">${recType === 'income' ? '納入現金流預測' : '啟用每月自動入帳'}</div>
+        <div class="toggle-desc" id="rec-active-desc">${recType === 'income' ? '固定收入只作預測，唔會自動建立收入交易；實際入帳後先計入收入。' : '暫停後將保留設定但不會自動記帳，隨時可恢復'}</div>
       </div>
       <label class="switch" aria-label="啟用每月自動入帳">
         <input id="rec-active" type="checkbox" ${initialActive ? 'checked' : ''} />
@@ -1491,9 +1602,9 @@ export function openRecurringModal(existingRec = null) {
 
   document.querySelectorAll('[data-rec-type]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      recType = btn.dataset.recType === 'investment' ? 'investment' : 'expense';
+      recType = ['investment', 'income'].includes(btn.dataset.recType) ? btn.dataset.recType : 'expense';
       document.querySelectorAll('[data-rec-type]').forEach((b) => b.classList.toggle('active', b === btn));
-      document.getElementById('rec-cat-wrap').style.display = recType === 'investment' ? 'none' : 'flex';
+      document.getElementById('rec-cat-wrap').style.display = recType === 'expense' ? 'flex' : 'none'; document.getElementById('rec-active-title').textContent = recType === 'income' ? '納入現金流預測' : '啟用每月自動入帳'; document.getElementById('rec-active-desc').textContent = recType === 'income' ? '固定收入只作預測，唔會自動建立收入交易；實際入帳後先計入收入。' : '暫停後將保留設定但不會自動記帳，隨時可恢復';
     });
   });
 
@@ -1538,7 +1649,7 @@ export function openRecurringModal(existingRec = null) {
       day_of_month: Math.min(31, Math.max(1, Number(document.getElementById('rec-day').value) || 1)),
       amount,
       currency: selectedCurrency,
-      category: recType === 'investment' ? '投資儲蓄' : document.getElementById('rec-cat').value,
+      category: recType === 'investment' ? '投資儲蓄' : recType === 'income' ? '收入' : document.getElementById('rec-cat').value,
       type: recType,
       payment_method: document.getElementById('rec-method').value.trim() || 'HSBC 信用卡',
       active: document.getElementById('rec-active').checked,
@@ -1705,7 +1816,23 @@ export function openTriageModal(startTxId = null) {
             <span class="triage-date">${escapeHtml(tx.date || '')} ${escapeHtml(formatHktTime(tx.timestamp || ''))}</span>
           </div>
           <div class="triage-merchant">${escapeHtml(tx.merchant || '未命名商戶')}</div>
-          ${classificationHtml(tx)}
+
+    <section class="allocation-editor" aria-label="多分類分配">
+      <div class="allocation-head"><div><strong>多分類分配</strong><small>一筆交易可拆入多個分類；總額必須等於港幣總額，AA／退款會按比例分攤。</small></div><button id="btn-add-allocation" class="btn btn-sm" type="button">+ 加入分類</button></div>
+      <div id="allocation-rows"></div>
+      <div class="allocation-foot"><span id="allocation-remaining" class="num"></span><button id="btn-clear-allocations" class="btn btn-sm" type="button">清除分配（單一分類）</button></div>
+    </section>
+
+    ${tx.type === 'expense' && refundInfo ? `<div class="refund-summary-box num">原交易總額 ${formatHKD(refundInfo.grossHkd)} · 已退款 ${formatHKD(refundInfo.refundedHkd)} · 淨額 ${formatHKD(refundInfo.netHkd)} · 尚可退款 ${formatHKD(refundInfo.remainingHkd)}</div>` : ''}
+    ${tx.type === 'refund' ? `<div class="form-field full refund-link-field"><label class="field-label" for="edit-refund-original">連結原消費交易</label><select id="edit-refund-original" class="input"><option value="">未連結</option>${refundCandidates.map((item) => `<option value="${escapeHtml(item.id)}" ${tx.refund_of_tx_id === item.id ? 'selected' : ''}>${escapeHtml(item.date || '')} ${escapeHtml(item.merchant || '消費')} ${formatHKD(item.amount_hkd || 0, { decimals: 0 })}</option>`).join('')}</select><small>儲存時會驗證退款唔超過原交易尚可退款金額。</small></div>` : ''}
+
+    <div class="attachment-reserved" aria-disabled="true">
+      <strong>收據附件：未啟用</strong>
+      <span>為保障私隱，Google Drive 收據原圖保留尚未啟用；需要你先確認 Drive 資料夾、權限同保留期。OCR 後唔會將原圖 base64 存入 Sheets。</span>
+      <button class="btn btn-sm" type="button" disabled>上載附件（待確認）</button>
+    </div>
+
+    ${classificationHtml(tx)}
           ${tx.note ? `<div class="triage-note">${escapeHtml(tx.note)}</div>` : ''}
 
           <div class="form-field" style="margin-top:12px;">

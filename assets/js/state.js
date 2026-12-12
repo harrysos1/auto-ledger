@@ -40,6 +40,15 @@ export const state = {
   capabilities: { hasGemini: false },
   automationHealth: null,
   trashCount: 0,
+  statements: [],
+  lastBackupAt: '',
+  savedViews: [],
+  monthCloseChecks: {},
+  privacyMode: false,
+  autoLockMinutes: 0,
+  outbox: [],
+  settingsGroup: 'finance',
+  budgetExpanded: false,
   lastSync: '',
   liveInsights: null,
   paymentChartMode: 'method',
@@ -49,13 +58,23 @@ export const state = {
   selectedTxIds: new Set(),
   isSyncing: false,
   filters: {
+    scope: 'month',
+    startDate: '',
+    endDate: '',
     search: '',
     category: 'all',
     source: 'all',
+    accountId: 'all',
+    type: 'all',
+    status: 'all',
     tag: 'all',
+    minAmountHkd: '',
+    maxAmountHkd: '',
     onlyReview: false,
     onlySplit: false,
-    showTransfers: true
+    aa: 'all',
+    showTransfers: true,
+    includeDeleted: false
   },
   exportRange: {
     start: `${currentYearMonth()}-01`,
@@ -78,6 +97,10 @@ export function exitBatchMode() {
 
 export function showToast(msg, type = 'success', options = {}) {
   const box = document.getElementById('toast-container');
+  if (box) {
+    box.setAttribute('aria-live', type === 'error' ? 'assertive' : 'polite');
+    box.setAttribute('role', type === 'error' ? 'alert' : 'status');
+  }
   if (!box) return null;
   const el = document.createElement('div');
   el.className = `toast ${type}${options.actionLabel ? ' has-action' : ''}`;
@@ -230,4 +253,41 @@ export function applyThemePreference(pref) {
     if (meta) meta.setAttribute('content', resolved === 'light' ? '#F8FAFC' : '#06080E');
   }
   return resolved;
+}
+
+
+const PRIVACY_STORAGE_KEY = 'auto_ledger_privacy_v1';
+
+export function loadPrivacyPreferences() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(PRIVACY_STORAGE_KEY) || '{}');
+    state.privacyMode = Boolean(parsed.privacyMode);
+    state.autoLockMinutes = [0, 1, 5, 15].includes(Number(parsed.autoLockMinutes)) ? Number(parsed.autoLockMinutes) : 0;
+  } catch (_) {
+    state.privacyMode = false;
+    state.autoLockMinutes = 0;
+  }
+  applyPrivacyMode();
+  return { privacyMode: state.privacyMode, autoLockMinutes: state.autoLockMinutes };
+}
+
+export function savePrivacyPreferences() {
+  try {
+    localStorage.setItem(PRIVACY_STORAGE_KEY, JSON.stringify({
+      privacyMode: Boolean(state.privacyMode),
+      autoLockMinutes: Number(state.autoLockMinutes) || 0
+    }));
+  } catch (_) {}
+  applyPrivacyMode();
+}
+
+export function applyPrivacyMode() {
+  if (typeof document === 'undefined') return;
+  document.body.classList.toggle('privacy-mode', Boolean(state.privacyMode));
+  const btn = document.getElementById('btn-privacy-toggle');
+  if (btn) {
+    btn.setAttribute('aria-pressed', state.privacyMode ? 'true' : 'false');
+    btn.title = state.privacyMode ? '顯示金額' : '隱藏金額';
+    btn.setAttribute('aria-label', state.privacyMode ? '顯示金額' : '隱藏金額');
+  }
 }

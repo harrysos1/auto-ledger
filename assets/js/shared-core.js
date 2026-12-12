@@ -345,12 +345,16 @@ export function summarizeNetSpend(transactions, yearMonth, category) {
   for (let i = 0; i < list.length; i++) {
     const t = list[i];
     if (!t || isDeletedTransaction(t) || String(t.date || '').indexOf(yearMonth) !== 0) continue;
-    if (category && t.category !== category) continue;
-    const delta = spendContributionHkd(t);
-    if (!delta) continue;
-    const cat = t.category || '其他';
-    byCategory[cat] = (byCategory[cat] || 0) + delta;
-    total += delta;
+    const breakdown = typeof categoryContributionBreakdown === 'function'
+      ? categoryContributionBreakdown(t)
+      : [{ category: t.category || '其他', amount_hkd: spendContributionHkd(t) }];
+    for (let j = 0; j < breakdown.length; j++) {
+      const item = breakdown[j];
+      if (category && item.category !== category) continue;
+      if (!item.amount_hkd) continue;
+      byCategory[item.category] = (byCategory[item.category] || 0) + item.amount_hkd;
+      total += item.amount_hkd;
+    }
   }
   Object.keys(byCategory).forEach(function (k) {
     byCategory[k] = Math.round(Math.max(0, byCategory[k]) * 100) / 100;
@@ -1005,3 +1009,1416 @@ export function computeAutomationHealth(input) {
   };
 }
 
+
+/* ==================== Milestone 6.2-6.5 Shared Helpers ==================== */
+
+function roundMoney_(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function cloneJsonSafe_(value) {
+  if (value === undefined) return undefined;
+  return JSON.parse(JSON.stringify(value));
+}
+
+function parseYmdParts_(value) {
+  var match = String(value || '').trim().slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  var y = Number(match[1]);
+  var m = Number(match[2]);
+  var d = Number(match[3]);
+  if (m < 1 || m > 12 || d < 1 || d > daysInMonthUtc_(y, m)) return null;
+  return { year: y, month: m, day: d, ms: makeUtcDateMs_(y, m, d), text: match[0] };
+}
+
+function ymdFromMs_(ms) {
+  return formatYmdUtc_(ms);
+}
+
+function addDaysYmd_(ymd, days) {
+  var parts = parseYmdParts_(ymd);
+  if (!parts) return '';
+  return ymdFromMs_(parts.ms + (Number(days) || 0) * 86400000);
+}
+
+function diffDaysYmd_(fromYmd, toYmd) {
+  var a = parseYmdParts_(fromYmd);
+  var b = parseYmdParts_(toYmd);
+  if (!a || !b) return 0;
+  return Math.round((b.ms - a.ms) / 86400000);
+}
+
+function clampDayYmd_(year, month, desiredDay) {
+  var day = Math.min(Math.max(1, parseInt(desiredDay, 10) || 1), daysInMonthUtc_(year, month));
+  return year + '-' + ('0' + month).slice(-2) + '-' + ('0' + day).slice(-2);
+}
+
+function shiftYmdMonth_(ymd, deltaMonths, desiredDay) {
+  var parts = parseYmdParts_(ymd);
+  if (!parts) return '';
+  var shifted = shiftYearMonthTuple_(parts.year, parts.month, Number(deltaMonths) || 0);
+  return clampDayYmd_(shifted.year, shifted.month, desiredDay || parts.day);
+}
+
+function currentHktYmd_() {
+  return formatYmdUtc_(Date.now() + 8 * 3600 * 1000);
+}
+
+export function parseCategoryAllocations(input) {
+  var raw = input;
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    raw = input.category_allocations_json || input.categoryAllocations || input.allocations || '';
+  }
+  var list = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      var parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch (e) {
+      list = [];
+    }
+  }
+  var byCategory = {};
+  var order = [];
+  list.forEach(function (item) {
+    if (!item) return;
+    var category = String(item.category || item.label || '').trim();
+    var amount = roundMoney_(item.amount_hkd !== undefined ? item.amount_hkd : item.amount);
+    if (!category || !(amount > 0)) return;
+    if (byCategory[category] === undefined) {
+      byCategory[category] = amount;
+      order.push(category);
+    } else {
+      byCategory[category] = roundMoney_(byCategory[category] + amount);
+    }
+  });
+  return order.map(function (category) {
+    return { category: category, amount_hkd: byCategory[category] };
+  });
+}
+
+export function normalizeCategoryAllocations(input, totalHkd, fallbackCategory) {
+  var total = roundMoney_(Math.abs(Number(totalHkd) || 0));
+  var allocations = parseCategoryAllocations(input);
+  if (!allocations.length) {
+    return {
+      allocations: total > 0 ? [{ category: String(fallbackCategory || '其他'), amount_hkd: total }] : [],
+      totalAllocated: total,
+      remaining: 0,
+      valid: true,
+      explicit: false
+    };
+  }
+  var allocated = roundMoney_(allocations.reduce(function (sum, item) { return sum + item.amount_hkd; }, 0));
+  return {
+    allocations: allocations,
+    totalAllocated: allocated,
+    remaining: roundMoney_(total - allocated),
+    valid: Math.abs(total - allocated) <= 0.01,
+    explicit: true
+  };
+}
+
+export function categoryContributionBreakdown(tx) {
+  if (!tx || isDeletedTransaction(tx) || (tx.type !== 'expense' && tx.type !== 'refund')) return [];
+  var gross = Math.abs(Number(tx.amount_hkd) || 0);
+  var personal = Math.abs(personalNetHkd(tx));
+  var sign = tx.type === 'refund' ? -1 : 1;
+  var normalized = normalizeCategoryAllocations(tx.category_allocations_json, gross, tx.category || '其他');
+  var allocations = normalized.valid && normalized.allocations.length
+    ? normalized.allocations
+    : [{ category: String(tx.category || '其他'), amount_hkd: gross }];
+  if (!gross) {
+    return [{ category: String(tx.category || '其他'), amount_hkd: 0, gross_hkd: 0 }];
+  }
+  var ratio = personal / gross;
+  var out = allocations.map(function (item) {
+    return {
+      category: item.category,
+      amount_hkd: roundMoney_(sign * item.amount_hkd * ratio),
+      gross_hkd: roundMoney_(sign * item.amount_hkd)
+    };
+  });
+  var personalSum = roundMoney_(out.reduce(function (sum, item) { return sum + item.amount_hkd; }, 0));
+  var target = roundMoney_(sign * personal);
+  if (out.length && Math.abs(personalSum - target) > 0.001) {
+    out[out.length - 1].amount_hkd = roundMoney_(out[out.length - 1].amount_hkd + target - personalSum);
+  }
+  return out;
+}
+
+export function filterTransactions(transactions, filters, context) {
+  var f = filters || {};
+  var ctx = context || {};
+  var scope = f.scope || (f.tag && f.tag !== 'all' ? 'all' : 'month');
+  var yearMonth = String(ctx.yearMonth || f.yearMonth || currentHktYmd_().slice(0, 7));
+  var query = String(f.search || '').trim().toLowerCase().replace(/^#+/, '');
+  var minAmount = f.minAmountHkd === null || f.minAmountHkd === undefined || f.minAmountHkd === '' ? null : Number(f.minAmountHkd);
+  var maxAmount = f.maxAmountHkd === null || f.maxAmountHkd === undefined || f.maxAmountHkd === '' ? null : Number(f.maxAmountHkd);
+  var accounts = ctx.accounts || f.accounts || [];
+  return (transactions || []).filter(function (tx) {
+    if (!tx) return false;
+    if (!f.includeDeleted && isDeletedTransaction(tx)) return false;
+    var date = String(tx.date || '').slice(0, 10);
+    if (scope === 'month' && date.indexOf(yearMonth) !== 0) return false;
+    if (scope === 'range') {
+      if (f.startDate && (!date || date < String(f.startDate).slice(0, 10))) return false;
+      if (f.endDate && (!date || date > String(f.endDate).slice(0, 10))) return false;
+    }
+    if (f.showTransfers === false && tx.type === 'transfer') return false;
+    if (f.onlyReview && tx.status !== 'needs_review') return false;
+    if (f.aa === 'pending' && computePendingSplitHkd(tx) <= 0) return false;
+    if (f.aa === 'settled' && !((Number(tx.recovered_hkd) || 0) > 0 && computePendingSplitHkd(tx) <= 0)) return false;
+    if (f.onlySplit && !((Number(tx.recovered_hkd) || 0) > 0 || (Number(tx.split_expected_hkd) || 0) > 0 || String(tx.split_with || '').trim())) return false;
+    if (f.category && f.category !== 'all') {
+      var categories = categoryContributionBreakdown(tx).map(function (item) { return item.category; });
+      if (String(tx.category || '') !== f.category && categories.indexOf(f.category) === -1) return false;
+    }
+    if (f.source && f.source !== 'all' && tx.source !== f.source) return false;
+    if (f.type && f.type !== 'all' && tx.type !== f.type) return false;
+    if (f.status && f.status !== 'all' && tx.status !== f.status) return false;
+    if (f.tag && f.tag !== 'all' && parseTagsList(tx.tags).indexOf(f.tag) === -1) return false;
+    if (f.accountId && f.accountId !== 'all') {
+      var matched = matchAccountForTx(tx, accounts);
+      if (!matched || String(matched.id || matched.name) !== String(f.accountId)) return false;
+    }
+    var amount = Math.abs(Number(tx.amount_hkd) || 0);
+    if (minAmount !== null && !isNaN(minAmount) && amount < minAmount) return false;
+    if (maxAmount !== null && !isNaN(maxAmount) && amount > maxAmount) return false;
+    if (query) {
+      var allocationText = parseCategoryAllocations(tx).map(function (item) { return item.category; }).join(' ');
+      var haystack = [
+        tx.merchant, tx.merchant_raw, tx.note, tx.category, allocationText, tx.split_with,
+        tx.tags, tx.payment_method, tx.source, tx.type, tx.status, tx.amount_hkd,
+        tx.amount_orig, tx.my_share_hkd, tx.date
+      ].join(' ').toLowerCase();
+      if (haystack.indexOf(query) === -1) return false;
+    }
+    return true;
+  });
+}
+
+export function summarizeFilteredTransactions(transactions) {
+  var summary = {
+    count: 0,
+    expenseHkd: 0,
+    grossExpenseHkd: 0,
+    refundHkd: 0,
+    incomeHkd: 0,
+    investmentHkd: 0,
+    transferHkd: 0,
+    recoveredHkd: 0,
+    netHkd: 0
+  };
+  (transactions || []).forEach(function (tx) {
+    if (!tx || isDeletedTransaction(tx)) return;
+    summary.count += 1;
+    var gross = Math.abs(Number(tx.amount_hkd) || 0);
+    var personal = Math.abs(personalNetHkd(tx));
+    if (tx.type === 'expense') {
+      summary.expenseHkd += personal;
+      summary.grossExpenseHkd += gross;
+      summary.recoveredHkd += Math.max(0, Number(tx.recovered_hkd) || 0);
+    } else if (tx.type === 'refund') {
+      summary.refundHkd += personal;
+      summary.expenseHkd -= personal;
+      summary.grossExpenseHkd -= gross;
+    } else if (tx.type === 'income') {
+      summary.incomeHkd += gross;
+    } else if (tx.type === 'investment') {
+      summary.investmentHkd += personal;
+    } else if (tx.type === 'transfer') {
+      summary.transferHkd += gross;
+    }
+  });
+  Object.keys(summary).forEach(function (key) {
+    if (key !== 'count') summary[key] = roundMoney_(summary[key]);
+  });
+  summary.expenseHkd = Math.max(0, summary.expenseHkd);
+  summary.grossExpenseHkd = Math.max(0, summary.grossExpenseHkd);
+  summary.netHkd = roundMoney_(summary.incomeHkd - summary.expenseHkd - summary.investmentHkd);
+  return summary;
+}
+
+export function refundSummaryForTransaction(tx, transactions) {
+  if (!tx) return { grossHkd: 0, refundedHkd: 0, netHkd: 0, remainingHkd: 0, refunds: [] };
+  var gross = Math.abs(Number(tx.amount_hkd) || 0);
+  var refunds = (transactions || []).filter(function (item) {
+    return item && !isDeletedTransaction(item) && item.type === 'refund' && String(item.refund_of_tx_id || '') === String(tx.id || '');
+  });
+  var refunded = roundMoney_(refunds.reduce(function (sum, item) {
+    return sum + Math.abs(Number(item.amount_hkd) || 0);
+  }, 0));
+  return {
+    grossHkd: roundMoney_(gross),
+    refundedHkd: refunded,
+    netHkd: roundMoney_(Math.max(0, gross - refunded)),
+    remainingHkd: roundMoney_(Math.max(0, gross - refunded)),
+    refunds: refunds
+  };
+}
+
+function stableStringify_(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return '[' + value.map(function (item) { return stableStringify_(item); }).join(',') + ']';
+  }
+  return '{' + Object.keys(value).sort().map(function (key) {
+    return JSON.stringify(key) + ':' + stableStringify_(value[key]);
+  }).join(',') + '}';
+}
+
+export function backupChecksum(value) {
+  var text = stableStringify_(value || {});
+  var h1 = 2166136261;
+  var h2 = 5381;
+  for (var i = 0; i < text.length; i++) {
+    h1 ^= text.charCodeAt(i);
+    h1 = Math.imul(h1, 16777619);
+    h2 = ((h2 << 5) + h2 + text.charCodeAt(i)) | 0;
+  }
+  return 'fnv1a-' + ('00000000' + (h1 >>> 0).toString(16)).slice(-8) +
+    '-' + ('00000000' + (h2 >>> 0).toString(16)).slice(-8) + '-' + text.length;
+}
+
+function isSensitiveBackupKey_(key) {
+  return /(token|api[_-]?key|password|pin[_-]?hash|secret|credential|chat[_-]?id|bot[_-]?token)/i.test(String(key || ''));
+}
+
+export function sanitizeBackupValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(function (item) { return sanitizeBackupValue(item); });
+  }
+  if (!value || typeof value !== 'object') return value;
+  var out = {};
+  Object.keys(value).forEach(function (key) {
+    if (isSensitiveBackupKey_(key)) return;
+    out[key] = sanitizeBackupValue(value[key]);
+  });
+  return out;
+}
+
+export function buildBackupPayload(data, options) {
+  var opts = options || {};
+  var src = data || {};
+  var includeTrash = opts.includeTrash !== false;
+  var includeAuditLog = opts.includeAuditLog === true;
+  var transactions = (src.transactions || []).filter(function (tx) {
+    return includeTrash || !isDeletedTransaction(tx);
+  });
+  var notifications = src.settings && src.settings.notifications
+    ? src.settings.notifications
+    : (src.notifications || {});
+  var payloadData = sanitizeBackupValue({
+    transactions: cloneJsonSafe_(transactions) || [],
+    merchantRules: cloneJsonSafe_(src.merchantRules || src.rules || []) || [],
+    budgets: cloneJsonSafe_(src.budgets || []) || [],
+    recurring: cloneJsonSafe_(src.recurring || []) || [],
+    accounts: cloneJsonSafe_(src.accounts || []) || [],
+    categories: cloneJsonSafe_(src.categories || []) || [],
+    statements: cloneJsonSafe_(src.statements || []) || [],
+    savedViews: cloneJsonSafe_(src.savedViews || []) || [],
+    auditLog: includeAuditLog ? (cloneJsonSafe_(src.auditLog || []) || []) : [],
+    settings: {
+      defaultTripTag: String((src.settings && src.settings.defaultTripTag) || src.defaultTripTag || ''),
+      taxReserve: normalizeTaxReserveConfig((src.settings && src.settings.taxReserve) || src.taxReserve),
+      notifications: {
+        enabled: Boolean(notifications.enabled),
+        scope: notifications.scope === 'review_only' ? 'review_only' : 'all',
+        skipTransfers: notifications.skipTransfers !== false,
+        budgetAlertEnabled: Boolean(notifications.budgetAlertEnabled),
+        statementReminderEnabled: Boolean(notifications.statementReminderEnabled)
+      },
+      monthCloseChecks: cloneJsonSafe_((src.settings && src.settings.monthCloseChecks) || src.monthCloseChecks || {}) || {}
+    }
+  });
+  var counts = {};
+  Object.keys(payloadData).forEach(function (key) {
+    if (Array.isArray(payloadData[key])) counts[key] = payloadData[key].length;
+  });
+  var payload = {
+    schema: 'auto-ledger-backup',
+    schemaVersion: 2,
+    exportedAt: opts.exportedAt || new Date().toISOString(),
+    app: {
+      milestone: opts.milestone || '6.5',
+      frontendCache: opts.frontendCache || 'auto-ledger-v18'
+    },
+    options: {
+      includeTrash: includeTrash,
+      includeAuditLog: includeAuditLog
+    },
+    data: payloadData,
+    counts: counts
+  };
+  payload.checksum = backupChecksum(payloadData);
+  return payload;
+}
+
+export function validateBackupPayload(payload) {
+  var errors = [];
+  var warnings = [];
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { valid: false, errors: ['備份內容不是 JSON 物件'], warnings: [], counts: {} };
+  }
+  if (payload.schema !== 'auto-ledger-backup') errors.push('schema 不是 auto-ledger-backup');
+  if (Number(payload.schemaVersion) !== 2) errors.push('只支援 schemaVersion 2 備份');
+  if (!payload.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) {
+    errors.push('缺少 data 物件');
+  }
+  var data = payload.data || {};
+  var requiredArrays = ['transactions', 'merchantRules', 'budgets', 'recurring', 'accounts', 'categories', 'statements', 'savedViews'];
+  requiredArrays.forEach(function (key) {
+    if (!Array.isArray(data[key])) errors.push('data.' + key + ' 必須是陣列');
+  });
+  if (!data.settings || typeof data.settings !== 'object' || Array.isArray(data.settings)) {
+    errors.push('data.settings 必須是物件');
+  }
+  var serialized = '';
+  try { serialized = JSON.stringify(payload); } catch (e) { errors.push('備份內容無法序列化'); }
+  if (/(api[_-]?token|ingest[_-]?token|gemini[_-]?api[_-]?key|bot[_-]?token|pin[_-]?hash)"\s*:/i.test(serialized)) {
+    errors.push('備份含有敏感欄位，已拒絕還原');
+  }
+  if (payload.checksum && payload.data && payload.checksum !== backupChecksum(payload.data)) {
+    errors.push('備份 checksum 不符，檔案可能已損壞或被修改');
+  } else if (!payload.checksum) {
+    warnings.push('備份沒有 checksum');
+  }
+  var counts = {};
+  requiredArrays.forEach(function (key) {
+    counts[key] = Array.isArray(data[key]) ? data[key].length : 0;
+  });
+  counts.auditLog = Array.isArray(data.auditLog) ? data.auditLog.length : 0;
+  return {
+    valid: errors.length === 0,
+    errors: errors,
+    warnings: warnings,
+    counts: counts,
+    exportedAt: payload.exportedAt || '',
+    schemaVersion: payload.schemaVersion || null
+  };
+}
+
+function restoreIdentityKey_(collection, item) {
+  if (!item || typeof item !== 'object') return '';
+  if (collection === 'transactions') {
+    if (item.id) return 'id:' + item.id;
+    if (item.source_ref) return 'ref:' + item.source_ref;
+    if (item.client_mutation_id) return 'mutation:' + item.client_mutation_id;
+  }
+  if (collection === 'budgets') return item.category ? 'category:' + item.category : '';
+  if (collection === 'categories') return item.id || item.label ? 'category:' + (item.id || item.label) : '';
+  if (collection === 'merchantRules') return item.id ? 'id:' + item.id : (item.pattern ? 'pattern:' + String(item.pattern).toLowerCase() : '');
+  if (item.id) return 'id:' + item.id;
+  if (item.name) return 'name:' + String(item.name).toLowerCase();
+  return '';
+}
+
+function restoreRecordComparable_(item) {
+  var copy = sanitizeBackupValue(cloneJsonSafe_(item) || {});
+  delete copy.updated_at;
+  delete copy.row_version;
+  return stableStringify_(copy);
+}
+
+export function planRestore(currentData, backupPayload, mode) {
+  var validation = validateBackupPayload(backupPayload);
+  var restoreMode = mode === 'replace' ? 'replace' : 'merge';
+  var current = currentData || {};
+  var incoming = (backupPayload && backupPayload.data) || {};
+  var collections = ['transactions', 'merchantRules', 'budgets', 'recurring', 'accounts', 'categories', 'statements', 'savedViews'];
+  var currentByCollection = {
+    transactions: current.transactions || [],
+    merchantRules: current.merchantRules || current.rules || [],
+    budgets: current.budgets || [],
+    recurring: current.recurring || [],
+    accounts: current.accounts || [],
+    categories: current.categories || [],
+    statements: current.statements || [],
+    savedViews: current.savedViews || []
+  };
+  var summary = {};
+  var conflicts = [];
+  var invalid = [];
+  var unknownCategories = {};
+  var unknownAccounts = {};
+  var knownCategories = {};
+  (currentByCollection.categories || []).forEach(function (cat) {
+    if (cat && (cat.id || cat.label)) knownCategories[String(cat.id || cat.label)] = true;
+  });
+  (incoming.categories || []).forEach(function (cat) {
+    if (cat && (cat.id || cat.label)) knownCategories[String(cat.id || cat.label)] = true;
+  });
+  ['收入', '內部轉帳', '投資儲蓄', '其他'].forEach(function (cat) { knownCategories[cat] = true; });
+  var knownAccounts = {};
+  (currentByCollection.accounts || []).concat(incoming.accounts || []).forEach(function (acc) {
+    if (!acc) return;
+    if (acc.id) knownAccounts[String(acc.id)] = true;
+    if (acc.name) knownAccounts[String(acc.name)] = true;
+  });
+
+  collections.forEach(function (collection) {
+    var currentList = Array.isArray(currentByCollection[collection]) ? currentByCollection[collection] : [];
+    var incomingList = Array.isArray(incoming[collection]) ? incoming[collection] : [];
+    var currentMap = {};
+    var currentRefMap = {};
+    currentList.forEach(function (item) {
+      var key = restoreIdentityKey_(collection, item);
+      if (key) currentMap[key] = item;
+      if (collection === 'transactions' && item && item.source_ref) currentRefMap['ref:' + item.source_ref] = item;
+      if (collection === 'transactions' && item && item.client_mutation_id) currentRefMap['mutation:' + item.client_mutation_id] = item;
+    });
+    var counts = { current: currentList.length, incoming: incomingList.length, add: 0, update: 0, same: 0, conflict: 0, invalid: 0, remove: 0 };
+    var incomingKeys = {};
+    incomingList.forEach(function (item, index) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        counts.invalid += 1;
+        invalid.push({ collection: collection, index: index, reason: '紀錄不是物件' });
+        return;
+      }
+      if (collection === 'transactions') {
+        if (!item.id && !item.source_ref && !item.client_mutation_id) {
+          counts.invalid += 1;
+          invalid.push({ collection: collection, index: index, reason: '交易缺少 id/source_ref' });
+          return;
+        }
+        if (!parseYmdParts_(item.date) || item.amount_hkd === undefined || isNaN(Number(item.amount_hkd))) {
+          counts.invalid += 1;
+          invalid.push({ collection: collection, index: index, id: item.id || '', reason: '交易日期或 amount_hkd 無效' });
+          return;
+        }
+        if (item.category && !knownCategories[String(item.category)]) unknownCategories[String(item.category)] = true;
+        parseCategoryAllocations(item).forEach(function (alloc) {
+          if (!knownCategories[alloc.category]) unknownCategories[alloc.category] = true;
+        });
+      }
+      if (collection === 'statements' && item.account_id && !knownAccounts[String(item.account_id)]) {
+        unknownAccounts[String(item.account_id)] = true;
+      }
+      var key = restoreIdentityKey_(collection, item);
+      if (key) incomingKeys[key] = true;
+      var existing = key ? currentMap[key] : null;
+      if (!existing && collection === 'transactions' && item.source_ref) existing = currentRefMap['ref:' + item.source_ref];
+      if (!existing && collection === 'transactions' && item.client_mutation_id) existing = currentRefMap['mutation:' + item.client_mutation_id];
+      if (!existing) {
+        counts.add += 1;
+      } else if (restoreRecordComparable_(existing) === restoreRecordComparable_(item)) {
+        counts.same += 1;
+      } else if (restoreMode === 'replace') {
+        counts.update += 1;
+      } else {
+        counts.conflict += 1;
+        if (conflicts.length < 100) {
+          conflicts.push({
+            collection: collection,
+            key: key,
+            id: item.id || existing.id || '',
+            label: item.merchant || item.name || item.label || item.category || item.pattern || '',
+            resolution: '保留現有資料'
+          });
+        }
+      }
+    });
+    if (restoreMode === 'replace') {
+      currentList.forEach(function (item) {
+        var key = restoreIdentityKey_(collection, item);
+        if (!key || !incomingKeys[key]) counts.remove += 1;
+      });
+    }
+    summary[collection] = counts;
+  });
+
+  var aggregateCounts = { add: 0, update: 0, same: 0, conflict: 0, invalid: 0, remove: 0 };
+  collections.forEach(function (collection) {
+    Object.keys(aggregateCounts).forEach(function (key) { aggregateCounts[key] += summary[collection][key] || 0; });
+  });
+  return {
+    counts: aggregateCounts,
+    valid: validation.valid && invalid.length === 0,
+    validation: validation,
+    mode: restoreMode,
+    exportedAt: backupPayload && backupPayload.exportedAt || '',
+    schemaVersion: backupPayload && backupPayload.schemaVersion || null,
+    summary: summary,
+    conflicts: conflicts,
+    invalid: invalid,
+    unknownCategories: Object.keys(unknownCategories),
+    unknownAccounts: Object.keys(unknownAccounts),
+    settingsToOverwrite: incoming.settings ? Object.keys(incoming.settings) : [],
+    projectedTransactionCount: restoreMode === 'replace'
+      ? (incoming.transactions || []).length
+      : (currentByCollection.transactions.length + summary.transactions.add)
+  };
+}
+
+export function parseCsvText(text) {
+  var raw = String(text || '').replace(/^\uFEFF/, '');
+  var rows = [];
+  var row = [];
+  var cell = '';
+  var quoted = false;
+  for (var i = 0; i < raw.length; i++) {
+    var ch = raw[i];
+    var next = raw[i + 1] || '';
+    if (quoted) {
+      if (ch === '"' && next === '"') {
+        cell += '"';
+        i += 1;
+      } else if (ch === '"') {
+        quoted = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      quoted = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && next === '\n') i += 1;
+      row.push(cell);
+      cell = '';
+      if (row.some(function (value) { return String(value).trim() !== ''; })) rows.push(row);
+      row = [];
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell !== '' || row.length) {
+    row.push(cell);
+    if (row.some(function (value) { return String(value).trim() !== ''; })) rows.push(row);
+  }
+  if (!rows.length) return { headers: [], rows: [], records: [] };
+  var headers = rows[0].map(function (header, index) {
+    return String(header || '').trim() || ('欄位 ' + (index + 1));
+  });
+  var records = rows.slice(1).map(function (values, rowIndex) {
+    var record = { __rowNumber: rowIndex + 2 };
+    headers.forEach(function (header, index) {
+      record[header] = values[index] === undefined ? '' : String(values[index]).trim();
+    });
+    return record;
+  });
+  return { headers: headers, rows: records, records: records };
+}
+
+export function detectCsvMapping(headers) {
+  var aliases = {
+    date: ['日期', '交易日期', 'date', 'transaction date', 'posting date', 'value date'],
+    time: ['時間', 'time'],
+    merchant: ['商戶', 'merchant', 'description', 'details', 'payee', '交易描述', '摘要'],
+    merchantRaw: ['原始商戶', 'merchant_raw', 'raw merchant'],
+    amount: ['帳單總額(hkd)', 'amount_hkd', '金額', 'amount', 'transaction amount', 'debit', '支出', '個人實付(hkd)'],
+    amountOrig: ['原幣金額', 'amount_orig', 'original amount'],
+    currency: ['幣別', 'currency', 'ccy'],
+    category: ['分類', 'category'],
+    type: ['類型', 'type', 'transaction type'],
+    paymentMethod: ['付款方式', 'payment_method', 'payment method', 'account', 'card'],
+    source: ['來源', 'source'],
+    status: ['狀態', 'status'],
+    note: ['備註', 'note', 'notes', 'memo'],
+    tags: ['標籤', 'tags'],
+    splitWith: ['拆帳對象', 'split_with'],
+    recovered: ['已收aa款項(hkd)', 'recovered_hkd'],
+    sourceRef: ['source_ref', 'reference', 'transaction id', '交易編號', '參考編號'],
+    id: ['id', '交易id'],
+    allocations: ['分類分配', 'category_allocations_json', 'allocations']
+  };
+  var normalizedHeaders = (headers || []).map(function (header) {
+    return String(header || '').trim().toLowerCase();
+  });
+  var mapping = {};
+  Object.keys(aliases).forEach(function (field) {
+    mapping[field] = '';
+    for (var i = 0; i < aliases[field].length; i++) {
+      var idx = normalizedHeaders.indexOf(aliases[field][i].toLowerCase());
+      if (idx !== -1) {
+        mapping[field] = headers[idx];
+        break;
+      }
+    }
+  });
+  mapping.payment_method = mapping.paymentMethod;
+  mapping.source_ref = mapping.sourceRef;
+  mapping.category_allocations = mapping.allocations;
+  return mapping;
+}
+
+function parseImportDate_(value, formatHint) {
+  var raw = String(value || '').trim();
+  if (!raw) return '';
+  var iso = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (iso) return clampDayYmd_(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+  var slash = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  if (slash) {
+    var first = Number(slash[1]);
+    var second = Number(slash[2]);
+    var year = Number(slash[3]);
+    if (formatHint === 'MDY' || (first <= 12 && second > 12)) {
+      return clampDayYmd_(year, first, second);
+    }
+    return clampDayYmd_(year, second, first);
+  }
+  var parsed = new Date(raw);
+  if (!isNaN(parsed.getTime())) {
+    return formatYmdUtc_(parsed.getTime() + 8 * 3600 * 1000);
+  }
+  return '';
+}
+
+function importTypeFromText_(value, amount) {
+  var text = String(value || '').trim().toLowerCase();
+  if (/refund|退款/.test(text)) return 'refund';
+  if (/income|收入|salary|出糧/.test(text)) return 'income';
+  if (/transfer|轉帳|增值|還款/.test(text)) return 'transfer';
+  if (/investment|投資/.test(text)) return 'investment';
+  if (/expense|支出|debit/.test(text)) return 'expense';
+  return amount < 0 ? 'expense' : 'expense';
+}
+
+export function planCsvImport(records, mapping, existingTransactions, options) {
+  var opts = options || {};
+  var map = Object.assign({}, mapping || {});
+  if (!map.paymentMethod && map.payment_method) map.paymentMethod = map.payment_method;
+  if (!map.sourceRef && map.source_ref) map.sourceRef = map.source_ref;
+  if (!map.allocations && map.category_allocations) map.allocations = map.category_allocations;
+  var existing = existingTransactions || [];
+  var byId = {};
+  var byRef = {};
+  existing.forEach(function (tx) {
+    if (!tx) return;
+    if (tx.id) byId[String(tx.id)] = tx;
+    if (tx.source_ref) byRef[String(tx.source_ref)] = tx;
+    if (tx.client_mutation_id) byRef['mutation:' + tx.client_mutation_id] = tx;
+  });
+  var seenImportKeys = {};
+  var rows = (records || []).map(function (record, index) {
+    var get = function (field) {
+      return map[field] ? String(record[map[field]] || '').trim() : '';
+    };
+    var date = parseImportDate_(get('date'), opts.dateFormat);
+    var rawAmountText = get('amount').replace(/,/g, '');
+    var rawAmount = Number(rawAmountText.replace(/[^0-9.\-]/g, ''));
+    var merchant = get('merchant') || get('merchantRaw') || '匯入交易';
+    var type = importTypeFromText_(get('type'), rawAmount);
+    var amountHkd = roundMoney_(Math.abs(rawAmount));
+    var amountOrigText = get('amountOrig').replace(/,/g, '');
+    var amountOrig = amountOrigText ? Math.abs(Number(amountOrigText.replace(/[^0-9.\-]/g, ''))) : amountHkd;
+    var currency = String(get('currency') || 'HKD').toUpperCase();
+    if (!FALLBACK_FX_RATES[currency]) currency = 'HKD';
+    var recovered = Math.min(amountHkd, Math.max(0, Number(get('recovered').replace(/,/g, '')) || 0));
+    var sourceRef = get('sourceRef');
+    var incomingId = get('id');
+    var errors = [];
+    if (!date) errors.push('日期無效');
+    if (!amountHkd || isNaN(amountHkd)) errors.push('金額無效');
+    if (!merchant) errors.push('商戶為空');
+    var tx = {
+      id: incomingId || '',
+      date: date,
+      timestamp: date ? date + 'T' + (/^\d{1,2}:\d{2}/.test(get('time')) ? get('time').slice(0, 5) + ':00' : '12:00:00') + '+08:00' : '',
+      source: get('source') || 'import',
+      type: type,
+      merchant: merchant,
+      merchant_raw: get('merchantRaw') || merchant,
+      category: type === 'income' ? '收入' : type === 'transfer' ? '內部轉帳' : type === 'investment' ? '投資儲蓄' : (get('category') || '其他'),
+      amount_orig: roundMoney_(amountOrig || amountHkd),
+      currency: currency,
+      fx_rate: currency === 'HKD' || !amountOrig ? 1 : roundMoney_(amountHkd / amountOrig),
+      amount_hkd: amountHkd,
+      recovered_hkd: recovered,
+      my_share_hkd: roundMoney_(amountHkd - recovered),
+      payment_method: get('paymentMethod') || 'CSV 匯入',
+      status: opts.trustStatus && get('status') ? get('status') : 'needs_review',
+      note: get('note'),
+      source_ref: sourceRef,
+      split_with: get('splitWith'),
+      linked_tx_id: '',
+      tags: normalizeTagsString(get('tags')),
+      split_expected_hkd: 0,
+      deleted_at: '',
+      deleted_by: '',
+      classification_source: 'import',
+      classification_confidence: get('category') ? 0.8 : 0.4,
+      classification_reason: get('category') ? 'CSV 匯入分類，待核對' : 'CSV 匯入未有分類',
+      merged_into_id: '',
+      refund_of_tx_id: '',
+      category_allocations_json: get('allocations'),
+      attachment_refs_json: '',
+      client_mutation_id: ''
+    };
+    var duplicate = null;
+    var duplicateReason = '';
+    if (incomingId && byId[incomingId]) {
+      duplicate = byId[incomingId];
+      duplicateReason = '相同交易 ID';
+    } else if (sourceRef && byRef[sourceRef]) {
+      duplicate = byRef[sourceRef];
+      duplicateReason = '相同 source_ref';
+    } else if (!errors.length) {
+      duplicate = findDuplicateTransaction(tx, existing.filter(function (item) { return !isDeletedTransaction(item); }));
+      if (duplicate) duplicateReason = '日期、金額及商戶相似';
+    }
+    var importKey = sourceRef || incomingId || [date, amountHkd.toFixed(2), merchant.toLowerCase(), tx.payment_method.toLowerCase()].join('|');
+    if (!duplicate && seenImportKeys[importKey]) {
+      duplicateReason = '匯入檔內重複';
+      duplicate = seenImportKeys[importKey];
+    }
+    seenImportKeys[importKey] = tx;
+    var action = errors.length ? 'invalid' : duplicate ? 'skip' : 'create';
+    return {
+      rowNumber: record.__rowNumber || index + 2,
+      action: action,
+      errors: errors,
+      duplicateReason: duplicateReason,
+      reason: errors.length ? errors.join('；') : duplicateReason,
+      duplicateTxId: duplicate && duplicate.id ? duplicate.id : '',
+      transaction: tx
+    };
+  });
+  var summary = { total: rows.length, create: 0, skip: 0, invalid: 0 };
+  rows.forEach(function (row) { summary[row.action] += 1; });
+  return { rows: rows, summary: summary, mapping: map, createCount: summary.create, duplicateCount: summary.skip, invalidCount: summary.invalid };
+}
+
+function recurringAmountHkd_(item, fxRates) {
+  var amount = Math.abs(Number(item && item.amount) || 0);
+  var currency = String((item && item.currency) || 'HKD').toUpperCase();
+  var rate = fxRates && Number(fxRates[currency]) > 0
+    ? Number(fxRates[currency])
+    : (FALLBACK_FX_RATES[currency] || 1);
+  return roundMoney_(amount * rate);
+}
+
+function recurringOccurrenceInMonth_(item, yearMonth) {
+  var parts = String(yearMonth || '').split('-');
+  if (parts.length !== 2) return '';
+  return clampDayYmd_(Number(parts[0]), Number(parts[1]), item && item.day_of_month);
+}
+
+function recurringAlreadyLogged_(item, occurrenceDate, transactions) {
+  if (!item || !occurrenceDate) return null;
+  var yearMonth = occurrenceDate.slice(0, 7);
+  var expectedType = item.type || 'expense';
+  var expectedAmount = recurringAmountHkd_(item, null);
+  var candidates = (transactions || []).filter(function (tx) {
+    if (!tx || isDeletedTransaction(tx)) return false;
+    if (String(tx.date || '').indexOf(yearMonth) !== 0) return false;
+    if (tx.type !== expectedType) return false;
+    var amountDiff = Math.abs(Math.abs(Number(tx.amount_hkd) || 0) - expectedAmount);
+    if (amountDiff > Math.max(1, expectedAmount * 0.02)) return false;
+    var txText = [tx.merchant, tx.merchant_raw, tx.note].join(' ').toLowerCase();
+    var itemName = String(item.name || '').trim().toLowerCase();
+    var nameMatch = itemName && (txText.indexOf(itemName) !== -1 || itemName.indexOf(String(tx.merchant || '').trim().toLowerCase()) !== -1);
+    var recurringSource = tx.source === 'recurring' || String(tx.source_ref || '').indexOf('recurring:') === 0;
+    var dateDiff = Math.abs(diffDaysYmd_(occurrenceDate, String(tx.date || '').slice(0, 10)));
+    return (recurringSource && (nameMatch || dateDiff <= 3)) || (nameMatch && dateDiff <= 5);
+  });
+  return candidates.length ? candidates[0] : null;
+}
+
+export function computeBudgetPace(transactions, budgets, referenceDate) {
+  var ref = parseYmdParts_(referenceDate) ? String(referenceDate).slice(0, 10) : currentHktYmd_();
+  var yearMonth = ref.slice(0, 7);
+  var parts = parseYmdParts_(ref);
+  var daysInMonth = daysInMonthUtc_(parts.year, parts.month);
+  var elapsedPct = Math.round((parts.day / daysInMonth) * 1000) / 10;
+  var summary = summarizeNetSpend(transactions || [], yearMonth);
+  return (budgets || []).map(function (budget) {
+    var category = String(budget.category || '');
+    var limit = Math.max(0, Number(budget.monthly_limit_hkd) || 0);
+    var spent = roundMoney_(summary.byCategory[category] || 0);
+    var budgetPct = limit > 0 ? Math.round((spent / limit) * 1000) / 10 : 0;
+    var projected = parts.day > 0 ? roundMoney_((spent / parts.day) * daysInMonth) : spent;
+    return {
+      category: category,
+      limit: limit,
+      spent: spent,
+      remaining: roundMoney_(limit - spent),
+      elapsedPct: elapsedPct,
+      budgetPct: budgetPct,
+      paceDeltaPct: roundMoney_(budgetPct - elapsedPct),
+      spentHkd: spent,
+      limitHkd: limit,
+      projectedMonthEndHkd: projected,
+      projectedSpendHkd: projected,
+      dailyAllowanceHkd: roundMoney_((limit - spent) / Math.max(1, daysInMonth - parts.day + 1)),
+      projectedOverHkd: roundMoney_(Math.max(0, projected - limit)),
+      alertThreshold: Number(budget.alert_threshold_pct) || 80,
+      status: limit <= 0 ? 'no_limit' : budgetPct >= 100 ? 'over' : budgetPct > elapsedPct + 10 ? 'fast' : budgetPct < elapsedPct - 10 ? 'slow' : 'on_track'
+    };
+  }).filter(function (item) { return item.category && (item.limit > 0 || item.spent > 0); })
+    .sort(function (a, b) {
+      return (b.projectedOverHkd - a.projectedOverHkd) || (b.paceDeltaPct - a.paceDeltaPct) || (b.budgetPct - a.budgetPct);
+    });
+}
+
+function median_(values) {
+  var list = (values || []).filter(function (value) { return isFinite(Number(value)); }).map(Number).sort(function (a, b) { return a - b; });
+  if (!list.length) return 0;
+  var mid = Math.floor(list.length / 2);
+  return list.length % 2 ? list[mid] : (list[mid - 1] + list[mid]) / 2;
+}
+
+export function computeCashFlowForecast(input) {
+  var opts = input || {};
+  var transactions = activeTransactions(opts.transactions || []);
+  var budgets = opts.budgets || [];
+  var recurring = (opts.recurring || []).filter(function (item) {
+    return item && item.active !== false && String(item.active).toLowerCase() !== 'false';
+  });
+  var accounts = opts.accounts || [];
+  var statements = opts.statements || [];
+  var referenceDate = parseYmdParts_(opts.referenceDate) ? String(opts.referenceDate).slice(0, 10) : currentHktYmd_();
+  var horizonDays = Math.max(1, Math.min(31, Number(opts.horizonDays) || 14));
+  var horizonEnd = addDaysYmd_(referenceDate, horizonDays);
+  var refParts = parseYmdParts_(referenceDate);
+  var yearMonth = referenceDate.slice(0, 7);
+  var daysInMonth = daysInMonthUtc_(refParts.year, refParts.month);
+  var monthEnd = clampDayYmd_(refParts.year, refParts.month, daysInMonth);
+  var remainingDays = Math.max(0, daysInMonth - refParts.day);
+  var fxRates = opts.fxRates || null;
+
+  var incomeReceived = 0;
+  var expenseMtd = 0;
+  var investmentMtd = 0;
+  var variableMtd = 0;
+  var pendingAa = 0;
+  var oldestPendingAa = null;
+  transactions.forEach(function (tx) {
+    var date = String(tx.date || '').slice(0, 10);
+    var pending = computePendingSplitHkd(tx);
+    if (pending > 0) {
+      pendingAa += pending;
+      if (!oldestPendingAa || date < String(oldestPendingAa.date || '')) oldestPendingAa = tx;
+    }
+    if (date.indexOf(yearMonth) !== 0 || date > referenceDate) return;
+    if (tx.type === 'income') incomeReceived += Math.abs(Number(tx.amount_hkd) || 0);
+    else if (tx.type === 'investment') investmentMtd += Math.abs(personalNetHkd(tx));
+    else if (tx.type === 'expense' || tx.type === 'refund') {
+      var contribution = spendContributionHkd(tx);
+      expenseMtd += contribution;
+      var isRecurringTx = tx.source === 'recurring' || String(tx.source_ref || '').indexOf('recurring:') === 0;
+      if (!isRecurringTx && Math.abs(contribution) < 5000) variableMtd += contribution;
+    }
+  });
+  incomeReceived = roundMoney_(incomeReceived);
+  expenseMtd = roundMoney_(Math.max(0, expenseMtd));
+  investmentMtd = roundMoney_(investmentMtd);
+  variableMtd = roundMoney_(Math.max(0, variableMtd));
+  pendingAa = roundMoney_(pendingAa);
+
+  var expectedRemainingIncome = 0;
+  var remainingRecurringExpense = 0;
+  var remainingRecurringInvestment = 0;
+  var overdueExpectedIncome = [];
+  var upcomingEvents = [];
+  var recurringCategoryRemaining = {};
+
+  function addRecurringEvent(item, occurrenceDate, status) {
+    var amount = recurringAmountHkd_(item, fxRates);
+    upcomingEvents.push({
+      id: 'recurring:' + (item.id || item.name) + ':' + occurrenceDate,
+      date: occurrenceDate,
+      daysUntil: diffDaysYmd_(referenceDate, occurrenceDate),
+      kind: item.type === 'income' ? 'recurring_income' : item.type === 'investment' ? 'recurring_investment' : 'recurring_expense',
+      label: item.name || '固定項目',
+      amountHkd: amount,
+      direction: item.type === 'income' ? 'in' : 'out',
+      status: status || 'expected',
+      category: item.category || '',
+      paymentMethod: item.payment_method || '',
+      recurringId: item.id || ''
+    });
+  }
+
+  recurring.forEach(function (item) {
+    var occurrence = recurringOccurrenceInMonth_(item, yearMonth);
+    var amount = recurringAmountHkd_(item, fxRates);
+    var logged = recurringAlreadyLogged_(item, occurrence, transactions);
+    if (!logged && occurrence >= referenceDate) {
+      if (item.type === 'income') expectedRemainingIncome += amount;
+      else if (item.type === 'investment') remainingRecurringInvestment += amount;
+      else {
+        remainingRecurringExpense += amount;
+        if (item.category) recurringCategoryRemaining[item.category] = (recurringCategoryRemaining[item.category] || 0) + amount;
+      }
+    } else if (!logged && occurrence < referenceDate && item.type === 'income') {
+      expectedRemainingIncome += amount;
+      overdueExpectedIncome.push({
+        id: item.id || '',
+        name: item.name || '固定收入',
+        expectedDate: occurrence,
+        amountHkd: amount
+      });
+    }
+
+    [0, 1].forEach(function (monthOffset) {
+      var eventMonth = shiftYmdMonth_(referenceDate, monthOffset, 1).slice(0, 7);
+      var eventDate = recurringOccurrenceInMonth_(item, eventMonth);
+      if (eventDate < referenceDate || eventDate > horizonEnd) return;
+      if (recurringAlreadyLogged_(item, eventDate, transactions)) return;
+      addRecurringEvent(item, eventDate, 'expected');
+    });
+  });
+  overdueExpectedIncome.forEach(function (item) {
+    upcomingEvents.push({
+      id: 'overdue-income:' + (item.id || item.name) + ':' + item.expectedDate,
+      date: referenceDate,
+      daysUntil: 0,
+      kind: 'recurring_income_overdue',
+      label: item.name + '（預計收入尚未確認）',
+      amountHkd: item.amountHkd,
+      direction: 'in',
+      status: 'overdue_expected',
+      category: '收入',
+      paymentMethod: '',
+      recurringId: item.id
+    });
+  });
+
+  var budgetPace = computeBudgetPace(transactions, budgets, referenceDate);
+  var totalBudget = roundMoney_(budgetPace.reduce(function (sum, item) { return sum + item.limit; }, 0));
+  var budgetSpent = roundMoney_(budgetPace.reduce(function (sum, item) { return sum + item.spent; }, 0));
+  var budgetHeadroom = roundMoney_(totalBudget - budgetSpent - remainingRecurringExpense);
+  var budgetRemainingForVariable = Math.max(0, budgetHeadroom);
+
+  var variableEstimates = [];
+  if (refParts.day > 0 && remainingDays > 0) {
+    variableEstimates.push(roundMoney_((variableMtd / refParts.day) * remainingDays));
+  }
+  var historicalRemaining = [];
+  for (var offset = 1; offset <= 3; offset++) {
+    var histMonth = shiftYmdMonth_(referenceDate, -offset, 1).slice(0, 7);
+    var histParts = histMonth.split('-');
+    var histDays = daysInMonthUtc_(Number(histParts[0]), Number(histParts[1]));
+    var histStartDay = Math.min(histDays, refParts.day + 1);
+    var histTotal = 0;
+    var histCount = 0;
+    transactions.forEach(function (tx) {
+      var date = String(tx.date || '').slice(0, 10);
+      if (date.indexOf(histMonth) !== 0) return;
+      var day = Number(date.slice(8, 10));
+      if (day < histStartDay) return;
+      if (tx.type !== 'expense' && tx.type !== 'refund') return;
+      if (tx.source === 'recurring' || String(tx.source_ref || '').indexOf('recurring:') === 0) return;
+      var contribution = spendContributionHkd(tx);
+      if (Math.abs(contribution) >= 5000) return;
+      histTotal += contribution;
+      histCount += 1;
+    });
+    if (histCount > 0) historicalRemaining.push(Math.max(0, histTotal));
+  }
+  if (historicalRemaining.length) variableEstimates.push(roundMoney_(median_(historicalRemaining)));
+  if (totalBudget > 0) variableEstimates.push(roundMoney_(budgetRemainingForVariable));
+
+  var variableForecast = remainingDays === 0 ? 0 : roundMoney_(median_(variableEstimates));
+  var variableLow = remainingDays === 0 || !variableEstimates.length ? 0 : roundMoney_(Math.min.apply(null, variableEstimates));
+  var variableHigh = remainingDays === 0 || !variableEstimates.length ? 0 : roundMoney_(Math.max.apply(null, variableEstimates));
+  if (variableLow > variableForecast) variableLow = variableForecast;
+  if (variableHigh < variableForecast) variableHigh = variableForecast;
+
+  var projectedExpense = roundMoney_(expenseMtd + remainingRecurringExpense + variableForecast);
+  var projectedExpenseLow = roundMoney_(expenseMtd + remainingRecurringExpense + variableLow);
+  var projectedExpenseHigh = roundMoney_(expenseMtd + remainingRecurringExpense + variableHigh);
+  var projectedIncome = roundMoney_(incomeReceived + expectedRemainingIncome);
+  var projectedInvestment = roundMoney_(investmentMtd + remainingRecurringInvestment);
+  var taxCfg = normalizeTaxReserveConfig(opts.taxReserve);
+  var estimatedTax = 0;
+  if (projectedIncome > 0 && taxCfg.mode === 'rate') estimatedTax = roundMoney_(projectedIncome * taxCfg.value / 100);
+  else if (projectedIncome > 0 && taxCfg.mode === 'fixed') estimatedTax = roundMoney_(taxCfg.value);
+  var projectedNet = roundMoney_(projectedIncome - estimatedTax - projectedExpense - projectedInvestment);
+  var projectedNetLow = roundMoney_(projectedIncome - estimatedTax - projectedExpenseHigh - projectedInvestment);
+  var projectedNetHigh = roundMoney_(projectedIncome - estimatedTax - projectedExpenseLow - projectedInvestment);
+
+  var targetSavingsRate = Math.max(0, Math.min(80, Number(opts.targetSavingsRate) || 20));
+  var incomeBasedSafe = roundMoney_(
+    projectedIncome - estimatedTax - expenseMtd - remainingRecurringExpense -
+    projectedInvestment - (projectedIncome * targetSavingsRate / 100)
+  );
+  var safeBasis = totalBudget > 0 ? 'budget' : 'income_target';
+  var safeToSpendTotal = roundMoney_(Math.max(0, safeBasis === 'budget' ? budgetHeadroom : incomeBasedSafe));
+  var safeDays = Math.max(1, remainingDays + 1);
+  var safePerDay = roundMoney_(safeToSpendTotal / safeDays);
+
+  var statementDueNext14 = 0;
+  var generatedStatements = generateStatementCycles(accounts, statements, transactions, referenceDate);
+  generatedStatements.forEach(function (statement) {
+    var summary = computeStatementSummary(statement, transactions, accounts, referenceDate);
+    var account = accounts.filter(function (acc) { return String(acc.id || acc.name) === String(statement.account_id); })[0] || {};
+    if (statement.cycle_end_date >= referenceDate && statement.cycle_end_date <= horizonEnd) {
+      upcomingEvents.push({
+        id: 'statement-close:' + statement.id,
+        date: statement.cycle_end_date,
+        daysUntil: diffDaysYmd_(referenceDate, statement.cycle_end_date),
+        kind: 'statement_close',
+        label: (account.name || '信用卡') + ' 截數',
+        amountHkd: summary.recordedTotalHkd,
+        direction: 'info',
+        status: summary.status,
+        accountId: statement.account_id,
+        statementId: statement.id
+      });
+    }
+    if (statement.due_date && statement.due_date >= referenceDate && statement.due_date <= horizonEnd && summary.status !== 'paid' && summary.status !== 'ignored') {
+      var dueAmount = Number(statement.statement_total_hkd) > 0 ? Number(statement.statement_total_hkd) : summary.recordedTotalHkd;
+      statementDueNext14 += dueAmount;
+      upcomingEvents.push({
+        id: 'statement-due:' + statement.id,
+        date: statement.due_date,
+        daysUntil: diffDaysYmd_(referenceDate, statement.due_date),
+        kind: 'statement_due',
+        label: (account.name || '信用卡') + ' 還款到期',
+        amountHkd: roundMoney_(dueAmount),
+        direction: 'cash_out',
+        status: summary.status,
+        accountId: statement.account_id,
+        statementId: statement.id
+      });
+    }
+  });
+
+  if (oldestPendingAa && pendingAa > 0) {
+    upcomingEvents.push({
+      id: 'aa-pending:' + oldestPendingAa.id,
+      date: referenceDate,
+      daysUntil: 0,
+      kind: 'aa_pending',
+      label: 'AA 待收（最舊：' + (oldestPendingAa.merchant || '未命名') + '）',
+      amountHkd: pendingAa,
+      direction: 'in_expected',
+      status: 'pending',
+      transactionId: oldestPendingAa.id
+    });
+  }
+  if (estimatedTax > 0 && monthEnd <= horizonEnd) {
+    upcomingEvents.push({
+      id: 'tax-reserve:' + yearMonth,
+      date: monthEnd,
+      daysUntil: diffDaysYmd_(referenceDate, monthEnd),
+      kind: 'tax_reserve',
+      label: '稅項預留（估算，唔係實際繳稅日）',
+      amountHkd: estimatedTax,
+      direction: 'reserve',
+      status: 'estimate'
+    });
+  }
+
+  upcomingEvents.sort(function (a, b) {
+    return String(a.date).localeCompare(String(b.date)) || (b.amountHkd - a.amountHkd);
+  });
+
+  var confidenceScore = 100;
+  var assumptions = [];
+  if (!totalBudget) {
+    confidenceScore -= 25;
+    assumptions.push('未設定足夠分類預算，安心可用金額改按預計收入及目標儲蓄率估算');
+  } else {
+    assumptions.push('安心可用金額按分類預算總額減已用預算及餘下固定支出計算');
+  }
+  if (!expectedRemainingIncome && !incomeReceived) {
+    confidenceScore -= 20;
+    assumptions.push('未有本月收入或固定收入預測');
+  }
+  if (historicalRemaining.length < 2) {
+    confidenceScore -= 15;
+    assumptions.push('歷史日常支出資料少於兩個完整對照月份');
+  }
+  if (overdueExpectedIncome.length) {
+    confidenceScore -= 10;
+    assumptions.push('有預計固定收入已過預期日期但尚未確認入帳');
+  }
+  assumptions.push('信用卡還款只列作現金流出，唔會同已發生消費重複扣除');
+  assumptions.push('固定收入只作預測，唔會自動建立已確認收入');
+  var confidence = confidenceScore >= 80 ? 'high' : confidenceScore >= 55 ? 'medium' : 'low';
+
+  return {
+    referenceDate: referenceDate,
+    yearMonth: yearMonth,
+    monthEnd: monthEnd,
+    daysInMonth: daysInMonth,
+    remainingDays: remainingDays,
+    incomeReceivedHkd: incomeReceived,
+    expectedRemainingIncomeHkd: roundMoney_(expectedRemainingIncome),
+    expectedIncomeRemainingHkd: roundMoney_(expectedRemainingIncome),
+    overdueIncomeHkd: roundMoney_(overdueExpectedIncome.reduce(function (sum, item) { return sum + item.amountHkd; }, 0)),
+    projectedIncomeHkd: projectedIncome,
+    expenseMonthToDateHkd: expenseMtd,
+    expenseMtdHkd: expenseMtd,
+    investmentMonthToDateHkd: investmentMtd,
+    investmentMtdHkd: investmentMtd,
+    remainingRecurringExpenseHkd: roundMoney_(remainingRecurringExpense),
+    remainingRecurringInvestmentHkd: roundMoney_(remainingRecurringInvestment),
+    variableSpendForecastHkd: variableForecast,
+    variableSpendRangeHkd: { low: variableLow, high: variableHigh },
+    projectedMonthEndExpenseHkd: projectedExpense,
+    projectedMonthEndExpenseRangeHkd: { low: projectedExpenseLow, high: projectedExpenseHigh },
+    projectedInvestmentHkd: projectedInvestment,
+    estimatedTaxHkd: estimatedTax,
+    projectedMonthEndNetHkd: projectedNet,
+    projectedMonthEndNetRangeHkd: { low: projectedNetLow, high: projectedNetHigh },
+    projectedRangeLowHkd: projectedNetLow,
+    projectedRangeHighHkd: projectedNetHigh,
+    totalBudgetHkd: totalBudget,
+    budgetTotalHkd: totalBudget,
+    budgetSpentHkd: budgetSpent,
+    budgetHeadroomHkd: budgetHeadroom,
+    safeToSpendTotalHkd: safeToSpendTotal,
+    safeToSpendTotal: safeToSpendTotal,
+    safeToSpendPerDayHkd: safePerDay,
+    safeToSpendPerDay: safePerDay,
+    safeToSpendBasis: safeBasis,
+    statementDueNext14Hkd: roundMoney_(statementDueNext14),
+    pendingAaHkd: pendingAa,
+    overdueExpectedIncome: overdueExpectedIncome,
+    budgetPace: budgetPace,
+    upcomingEvents: upcomingEvents,
+    timeline: upcomingEvents.map(function (event) {
+      return Object.assign({}, event, {
+        title: event.label,
+        note: event.kind === 'statement_due' ? '現金流還款，唔會重複計消費' : event.kind === 'recurring_income' || event.kind === 'recurring_income_overdue' ? '固定收入只作預測' : event.category || event.paymentMethod || '',
+        direction: event.direction === 'cash_out' || event.direction === 'reserve' ? 'out' : event.direction === 'in_expected' ? 'in' : event.direction
+      });
+    }),
+    confidence: confidence,
+    confidenceLevel: confidence,
+    confidenceScore: Math.max(0, confidenceScore),
+    assumptions: assumptions
+  };
+}
+
+function statementDueDate_(cycleEndDate, dueDay) {
+  var end = parseYmdParts_(cycleEndDate);
+  var day = Math.min(31, Math.max(0, parseInt(dueDay, 10) || 0));
+  if (!end || !day) return '';
+  var candidate = clampDayYmd_(end.year, end.month, day);
+  if (candidate <= cycleEndDate) {
+    var next = shiftYearMonthTuple_(end.year, end.month, 1);
+    candidate = clampDayYmd_(next.year, next.month, day);
+  }
+  return candidate;
+}
+
+export function generateStatementCycles(accounts, existingStatements, transactions, referenceDate) {
+  var ref = parseYmdParts_(referenceDate) ? String(referenceDate).slice(0, 10) : currentHktYmd_();
+  var existing = existingStatements || [];
+  var byKey = {};
+  existing.forEach(function (statement) {
+    if (!statement) return;
+    byKey[String(statement.account_id) + '|' + String(statement.cycle_end_date)] = statement;
+    if (statement.id) byKey['id:' + statement.id] = statement;
+  });
+  var out = [];
+  (accounts || []).filter(function (account) {
+    return account && account.name && account.active !== false && String(account.active).toLowerCase() !== 'false' &&
+      Number(account.statement_day) > 0 && (!account.type || account.type === 'credit_card');
+  }).forEach(function (account) {
+    var accountId = String(account.id || account.name);
+    [-1, 0].forEach(function (offset) {
+      var cycleRef = offset === 0 ? ref : addDaysYmd_(getStatementCycleWindow(account.statement_day, ref).startDate, -1);
+      var cycle = getStatementCycleWindow(account.statement_day, cycleRef);
+      var key = accountId + '|' + cycle.endDate;
+      var saved = byKey[key] || {};
+      var statement = {
+        id: saved.id || ('stmt_' + accountId.replace(/[^a-zA-Z0-9_-]/g, '_') + '_' + cycle.endDate.replace(/-/g, '')),
+        account_id: accountId,
+        cycle_start_date: saved.cycle_start_date || cycle.startDate,
+        cycle_end_date: saved.cycle_end_date || cycle.endDate,
+        statement_date: saved.statement_date || cycle.endDate,
+        due_date: saved.due_date || statementDueDate_(cycle.endDate, account.due_day),
+        statement_total_hkd: saved.statement_total_hkd === undefined ? '' : saved.statement_total_hkd,
+        recorded_total_hkd: saved.recorded_total_hkd === undefined ? '' : saved.recorded_total_hkd,
+        difference_hkd: saved.difference_hkd === undefined ? '' : saved.difference_hkd,
+        status: saved.status || (cycle.endDate < ref ? 'ready_to_reconcile' : 'open'),
+        paid_at: saved.paid_at || '',
+        paid_tx_id: saved.paid_tx_id || '',
+        reconciled_at: saved.reconciled_at || '',
+        note: saved.note || '',
+        created_at: saved.created_at || '',
+        updated_at: saved.updated_at || '',
+        generated: !saved.id
+      };
+      var summary = computeStatementSummary(statement, transactions || [], accounts, ref);
+      statement.recorded_total_hkd = summary.recordedTotalHkd;
+      statement.difference_hkd = summary.differenceHkd;
+      statement.status = summary.status;
+      statement.gross_spend_hkd = summary.grossExpenseHkd;
+      statement.refund_hkd = summary.refundHkd;
+      statement.adjustment_hkd = summary.adjustmentHkd;
+      statement.personal_net_hkd = summary.personalNetHkd;
+      statement.difference_checklist = summary.checklist;
+      statement.summary = summary;
+      out.push(statement);
+    });
+  });
+  existing.forEach(function (statement) {
+    if (!statement || !statement.id) return;
+    var exists = out.some(function (item) { return item.id === statement.id; });
+    if (!exists) out.push(cloneJsonSafe_(statement));
+  });
+  return out.sort(function (a, b) {
+    return String(b.cycle_end_date || '').localeCompare(String(a.cycle_end_date || '')) ||
+      String(a.account_id).localeCompare(String(b.account_id));
+  });
+}
+
+export function computeStatementSummary(statement, transactions, accounts, referenceDate) {
+  var stmt = statement || {};
+  var ref = parseYmdParts_(referenceDate) ? String(referenceDate).slice(0, 10) : currentHktYmd_();
+  var accountList = accounts || [];
+  var account = accountList.filter(function (acc) {
+    return String(acc.id || acc.name) === String(stmt.account_id);
+  })[0] || null;
+  var grossExpense = 0;
+  var refunds = 0;
+  var adjustments = 0;
+  var personalNet = 0;
+  var txCount = 0;
+  var matchedTransactions = [];
+  (transactions || []).forEach(function (tx) {
+    if (!tx || isDeletedTransaction(tx)) return;
+    var date = String(tx.date || '').slice(0, 10);
+    if (!date || date < String(stmt.cycle_start_date || '') || date > String(stmt.cycle_end_date || '')) return;
+    var matched = account ? matchAccountForTx(tx, [account]) : null;
+    if (!matched) return;
+    var isAdjustment = String(tx.note || '').indexOf('[對帳調整]') !== -1 || tx.source === 'statement_adjustment';
+    if (tx.type === 'expense') {
+      if (isAdjustment) adjustments += Math.abs(Number(tx.amount_hkd) || 0);
+      else grossExpense += Math.abs(Number(tx.amount_hkd) || 0);
+      personalNet += Math.abs(personalNetHkd(tx));
+      txCount += 1;
+      matchedTransactions.push(tx);
+    } else if (tx.type === 'refund') {
+      refunds += Math.abs(Number(tx.amount_hkd) || 0);
+      personalNet -= Math.abs(personalNetHkd(tx));
+      txCount += 1;
+      matchedTransactions.push(tx);
+    }
+  });
+  var recordedTotal = roundMoney_(grossExpense - refunds + adjustments);
+  var hasStatementTotal = stmt.statement_total_hkd !== '' && stmt.statement_total_hkd !== null && stmt.statement_total_hkd !== undefined && !isNaN(Number(stmt.statement_total_hkd));
+  var statementTotal = hasStatementTotal ? roundMoney_(Number(stmt.statement_total_hkd)) : null;
+  var difference = hasStatementTotal ? roundMoney_(statementTotal - recordedTotal) : null;
+  var status = String(stmt.status || '');
+  if (status !== 'paid' && status !== 'ignored') {
+    if (stmt.paid_at) status = 'paid';
+    else if (stmt.due_date && String(stmt.due_date) < ref && String(stmt.cycle_end_date || '') < ref) status = 'overdue';
+    else if (hasStatementTotal && Math.abs(difference) <= 0.01) status = 'reconciled';
+    else if (String(stmt.cycle_end_date || '') < ref) status = 'ready_to_reconcile';
+    else status = 'open';
+  }
+  return {
+    statementId: stmt.id || '',
+    accountId: stmt.account_id || '',
+    accountName: account ? account.name : '',
+    cycleStartDate: stmt.cycle_start_date || '',
+    cycleEndDate: stmt.cycle_end_date || '',
+    dueDate: stmt.due_date || '',
+    grossExpenseHkd: roundMoney_(grossExpense),
+    refundHkd: roundMoney_(refunds),
+    adjustmentHkd: roundMoney_(adjustments),
+    recordedTotalHkd: recordedTotal,
+    personalNetHkd: roundMoney_(Math.max(0, personalNet)),
+    statementTotalHkd: statementTotal,
+    differenceHkd: difference,
+    txCount: txCount,
+    status: status,
+    dueInDays: stmt.due_date ? diffDaysYmd_(ref, String(stmt.due_date).slice(0, 10)) : null,
+    transactions: matchedTransactions,
+    gross_spend_hkd: roundMoney_(grossExpense),
+    refund_hkd: roundMoney_(refunds),
+    adjustment_hkd: roundMoney_(adjustments),
+    recorded_total_hkd: recordedTotal,
+    personal_net_hkd: roundMoney_(Math.max(0, personalNet)),
+    difference_hkd: difference,
+    difference_checklist: difference !== null && Math.abs(difference) > 0.01 ? [
+      '檢查有冇漏帳或重複交易',
+      '檢查外幣結算金額差異',
+      '檢查利息、年費或手續費未記錄',
+      '檢查交易日期有冇跨越截數日',
+      '檢查有冇其他信用卡交易錯誤歸入此帳戶'
+    ] : [],
+    checklist: difference !== null && Math.abs(difference) > 0.01 ? [
+      '檢查有冇漏帳或重複交易',
+      '檢查外幣結算金額差異',
+      '檢查利息、年費或手續費未記錄',
+      '檢查交易日期有冇跨越截數日',
+      '檢查有冇其他信用卡交易錯誤歸入此帳戶'
+    ] : []
+  };
+}
+
+export function computeMonthCloseChecklist(input) {
+  var opts = input || {};
+  var transactions = activeTransactions(opts.transactions || []);
+  var yearMonth = String(opts.yearMonth || currentHktYmd_().slice(0, 7));
+  var referenceDate = parseYmdParts_(opts.referenceDate) ? String(opts.referenceDate).slice(0, 10) : currentHktYmd_();
+  var manualChecks = opts.manualChecks || {};
+  var monthTx = transactions.filter(function (tx) { return String(tx.date || '').indexOf(yearMonth) === 0; });
+  var needsReview = monthTx.filter(function (tx) { return tx.status === 'needs_review' && !(tx.source === 'octopus' && Number(tx.amount_hkd) === 0); });
+  var pendingOctopus = monthTx.filter(function (tx) { return tx.source === 'octopus' && Number(tx.amount_hkd) === 0 && tx.status === 'needs_review'; });
+  var pendingAa = monthTx.filter(function (tx) { return computePendingSplitHkd(tx) > 0; });
+  var statements = generateStatementCycles(opts.accounts || [], opts.statements || [], transactions, referenceDate)
+    .filter(function (statement) { return String(statement.cycle_end_date || '').indexOf(yearMonth) === 0; });
+  var statementSummaries = statements.map(function (statement) {
+    return computeStatementSummary(statement, transactions, opts.accounts || [], referenceDate);
+  });
+  var unreconciled = statementSummaries.filter(function (summary) {
+    return ['ready_to_reconcile', 'overdue'].indexOf(summary.status) !== -1 ||
+      (summary.differenceHkd !== null && Math.abs(summary.differenceHkd) > 0.01 && summary.status !== 'ignored');
+  });
+  var unpaidDue = statementSummaries.filter(function (summary) {
+    return summary.dueDate && summary.dueDate <= referenceDate && summary.status !== 'paid' && summary.status !== 'ignored';
+  });
+  var recurring = (opts.recurring || []).filter(function (item) {
+    return item && item.active !== false && String(item.active).toLowerCase() !== 'false' && item.type !== 'income';
+  });
+  var missingRecurring = recurring.filter(function (item) {
+    var occurrence = recurringOccurrenceInMonth_(item, yearMonth);
+    return occurrence <= referenceDate && !recurringAlreadyLogged_(item, occurrence, transactions);
+  });
+  var budgetPace = computeBudgetPace(transactions, opts.budgets || [], referenceDate);
+  var overBudget = budgetPace.filter(function (item) { return item.budgetPct >= 100; });
+  var lastBackupAt = String(opts.lastBackupAt || '');
+  var backupAgeDays = lastBackupAt ? Math.floor((Date.now() - new Date(lastBackupAt).getTime()) / 86400000) : null;
+  var backupStale = !lastBackupAt || isNaN(backupAgeDays) || backupAgeDays > 30;
+
+  function item(id, label, count, action, manual) {
+    var manualDone = Boolean(manualChecks[yearMonth + ':' + id] || manualChecks[id]);
+    return {
+      id: id,
+      label: label,
+      count: count,
+      done: manual ? manualDone : count === 0,
+      manual: Boolean(manual),
+      manualDone: manualDone,
+      detail: manual ? (count ? '尚有 ' + count + ' 項需要確認' : '目前無待處理項目') : (count ? '尚有 ' + count + ' 項未完成' : '已完成'),
+      action: action || ''
+    };
+  }
+  var items = [
+    item('needs_review', '待核對交易清零', needsReview.length, 'ledger_review'),
+    item('pending_octopus', '待補金額八達通清零', pendingOctopus.length, 'ledger_review'),
+    item('pending_aa', 'AA 待收已處理或確認保留', pendingAa.length, 'analytics_aa', true),
+    item('statements_reconciled', '本月信用卡結單已對帳', unreconciled.length, 'analytics_statements'),
+    item('statements_paid', '到期結單已還款', unpaidDue.length, 'analytics_statements'),
+    item('recurring_logged', '固定支出／投資已全部入帳', missingRecurring.length, 'analytics_recurring'),
+    item('budget_reviewed', '預算超支分類已查看', overBudget.length, 'overview_budget', true),
+    item('backup_recent', '最近 30 日內有完整備份', backupStale ? 1 : 0, 'settings_backup')
+  ];
+  items[2].done = pendingAa.length === 0 || items[2].manualDone;
+  items[6].done = overBudget.length === 0 || items[6].manualDone;
+  return {
+    yearMonth: yearMonth,
+    referenceDate: referenceDate,
+    items: items,
+    completedCount: items.filter(function (entry) { return entry.done; }).length,
+    totalCount: items.length,
+    completionPct: items.length ? Math.round((items.filter(function (entry) { return entry.done; }).length / items.length) * 100) : 100,
+    complete: items.every(function (entry) { return entry.done; }),
+    lastBackupAt: lastBackupAt,
+    backupAgeDays: backupAgeDays
+  };
+}

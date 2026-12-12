@@ -21,7 +21,8 @@ const SHEETS = {
   ACCOUNTS: 'Accounts',
   CATEGORIES: 'Categories',
   AUTOMATION_EVENTS: 'AutomationEvents',
-  AUDIT_LOG: 'AuditLog'
+  AUDIT_LOG: 'AuditLog',
+  STATEMENTS: 'Statements'
 };
 
 const CATEGORIES = [
@@ -51,6 +52,12 @@ const AUDIT_LOG_HEADERS = [
   'id', 'occurred_at', 'actor', 'action', 'entity_type', 'entity_id',
   'action_group_id', 'before_json', 'after_json', 'undo_expires_at',
   'reverted_at', 'details_json'
+];
+
+const STATEMENT_HEADERS = [
+  'id', 'account_id', 'cycle_start_date', 'cycle_end_date', 'statement_date',
+  'due_date', 'statement_total_hkd', 'recorded_total_hkd', 'difference_hkd',
+  'status', 'paid_at', 'paid_tx_id', 'reconciled_at', 'note', 'created_at', 'updated_at'
 ];
 
 const ACCOUNT_HEADERS = [
@@ -434,12 +441,16 @@ function summarizeNetSpend(transactions, yearMonth, category) {
   for (let i = 0; i < list.length; i++) {
     const t = list[i];
     if (!t || isDeletedTransaction(t) || String(t.date || '').indexOf(yearMonth) !== 0) continue;
-    if (category && t.category !== category) continue;
-    const delta = spendContributionHkd(t);
-    if (!delta) continue;
-    const cat = t.category || '其他';
-    byCategory[cat] = (byCategory[cat] || 0) + delta;
-    total += delta;
+    const breakdown = typeof categoryContributionBreakdown === 'function'
+      ? categoryContributionBreakdown(t)
+      : [{ category: t.category || '其他', amount_hkd: spendContributionHkd(t) }];
+    for (let j = 0; j < breakdown.length; j++) {
+      const item = breakdown[j];
+      if (category && item.category !== category) continue;
+      if (!item.amount_hkd) continue;
+      byCategory[item.category] = (byCategory[item.category] || 0) + item.amount_hkd;
+      total += item.amount_hkd;
+    }
   }
   Object.keys(byCategory).forEach(function (k) {
     byCategory[k] = Math.round(Math.max(0, byCategory[k]) * 100) / 100;
@@ -1094,6 +1105,1420 @@ function computeAutomationHealth(input) {
   };
 }
 
+
+/* ==================== Milestone 6.2-6.5 Shared Helpers ==================== */
+
+function roundMoney_(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function cloneJsonSafe_(value) {
+  if (value === undefined) return undefined;
+  return JSON.parse(JSON.stringify(value));
+}
+
+function parseYmdParts_(value) {
+  var match = String(value || '').trim().slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  var y = Number(match[1]);
+  var m = Number(match[2]);
+  var d = Number(match[3]);
+  if (m < 1 || m > 12 || d < 1 || d > daysInMonthUtc_(y, m)) return null;
+  return { year: y, month: m, day: d, ms: makeUtcDateMs_(y, m, d), text: match[0] };
+}
+
+function ymdFromMs_(ms) {
+  return formatYmdUtc_(ms);
+}
+
+function addDaysYmd_(ymd, days) {
+  var parts = parseYmdParts_(ymd);
+  if (!parts) return '';
+  return ymdFromMs_(parts.ms + (Number(days) || 0) * 86400000);
+}
+
+function diffDaysYmd_(fromYmd, toYmd) {
+  var a = parseYmdParts_(fromYmd);
+  var b = parseYmdParts_(toYmd);
+  if (!a || !b) return 0;
+  return Math.round((b.ms - a.ms) / 86400000);
+}
+
+function clampDayYmd_(year, month, desiredDay) {
+  var day = Math.min(Math.max(1, parseInt(desiredDay, 10) || 1), daysInMonthUtc_(year, month));
+  return year + '-' + ('0' + month).slice(-2) + '-' + ('0' + day).slice(-2);
+}
+
+function shiftYmdMonth_(ymd, deltaMonths, desiredDay) {
+  var parts = parseYmdParts_(ymd);
+  if (!parts) return '';
+  var shifted = shiftYearMonthTuple_(parts.year, parts.month, Number(deltaMonths) || 0);
+  return clampDayYmd_(shifted.year, shifted.month, desiredDay || parts.day);
+}
+
+function currentHktYmd_() {
+  return formatYmdUtc_(Date.now() + 8 * 3600 * 1000);
+}
+
+function parseCategoryAllocations(input) {
+  var raw = input;
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    raw = input.category_allocations_json || input.categoryAllocations || input.allocations || '';
+  }
+  var list = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      var parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch (e) {
+      list = [];
+    }
+  }
+  var byCategory = {};
+  var order = [];
+  list.forEach(function (item) {
+    if (!item) return;
+    var category = String(item.category || item.label || '').trim();
+    var amount = roundMoney_(item.amount_hkd !== undefined ? item.amount_hkd : item.amount);
+    if (!category || !(amount > 0)) return;
+    if (byCategory[category] === undefined) {
+      byCategory[category] = amount;
+      order.push(category);
+    } else {
+      byCategory[category] = roundMoney_(byCategory[category] + amount);
+    }
+  });
+  return order.map(function (category) {
+    return { category: category, amount_hkd: byCategory[category] };
+  });
+}
+
+function normalizeCategoryAllocations(input, totalHkd, fallbackCategory) {
+  var total = roundMoney_(Math.abs(Number(totalHkd) || 0));
+  var allocations = parseCategoryAllocations(input);
+  if (!allocations.length) {
+    return {
+      allocations: total > 0 ? [{ category: String(fallbackCategory || '其他'), amount_hkd: total }] : [],
+      totalAllocated: total,
+      remaining: 0,
+      valid: true,
+      explicit: false
+    };
+  }
+  var allocated = roundMoney_(allocations.reduce(function (sum, item) { return sum + item.amount_hkd; }, 0));
+  return {
+    allocations: allocations,
+    totalAllocated: allocated,
+    remaining: roundMoney_(total - allocated),
+    valid: Math.abs(total - allocated) <= 0.01,
+    explicit: true
+  };
+}
+
+function categoryContributionBreakdown(tx) {
+  if (!tx || isDeletedTransaction(tx) || (tx.type !== 'expense' && tx.type !== 'refund')) return [];
+  var gross = Math.abs(Number(tx.amount_hkd) || 0);
+  var personal = Math.abs(personalNetHkd(tx));
+  var sign = tx.type === 'refund' ? -1 : 1;
+  var normalized = normalizeCategoryAllocations(tx.category_allocations_json, gross, tx.category || '其他');
+  var allocations = normalized.valid && normalized.allocations.length
+    ? normalized.allocations
+    : [{ category: String(tx.category || '其他'), amount_hkd: gross }];
+  if (!gross) {
+    return [{ category: String(tx.category || '其他'), amount_hkd: 0, gross_hkd: 0 }];
+  }
+  var ratio = personal / gross;
+  var out = allocations.map(function (item) {
+    return {
+      category: item.category,
+      amount_hkd: roundMoney_(sign * item.amount_hkd * ratio),
+      gross_hkd: roundMoney_(sign * item.amount_hkd)
+    };
+  });
+  var personalSum = roundMoney_(out.reduce(function (sum, item) { return sum + item.amount_hkd; }, 0));
+  var target = roundMoney_(sign * personal);
+  if (out.length && Math.abs(personalSum - target) > 0.001) {
+    out[out.length - 1].amount_hkd = roundMoney_(out[out.length - 1].amount_hkd + target - personalSum);
+  }
+  return out;
+}
+
+function filterTransactions(transactions, filters, context) {
+  var f = filters || {};
+  var ctx = context || {};
+  var scope = f.scope || (f.tag && f.tag !== 'all' ? 'all' : 'month');
+  var yearMonth = String(ctx.yearMonth || f.yearMonth || currentHktYmd_().slice(0, 7));
+  var query = String(f.search || '').trim().toLowerCase().replace(/^#+/, '');
+  var minAmount = f.minAmountHkd === null || f.minAmountHkd === undefined || f.minAmountHkd === '' ? null : Number(f.minAmountHkd);
+  var maxAmount = f.maxAmountHkd === null || f.maxAmountHkd === undefined || f.maxAmountHkd === '' ? null : Number(f.maxAmountHkd);
+  var accounts = ctx.accounts || f.accounts || [];
+  return (transactions || []).filter(function (tx) {
+    if (!tx) return false;
+    if (!f.includeDeleted && isDeletedTransaction(tx)) return false;
+    var date = String(tx.date || '').slice(0, 10);
+    if (scope === 'month' && date.indexOf(yearMonth) !== 0) return false;
+    if (scope === 'range') {
+      if (f.startDate && (!date || date < String(f.startDate).slice(0, 10))) return false;
+      if (f.endDate && (!date || date > String(f.endDate).slice(0, 10))) return false;
+    }
+    if (f.showTransfers === false && tx.type === 'transfer') return false;
+    if (f.onlyReview && tx.status !== 'needs_review') return false;
+    if (f.aa === 'pending' && computePendingSplitHkd(tx) <= 0) return false;
+    if (f.aa === 'settled' && !((Number(tx.recovered_hkd) || 0) > 0 && computePendingSplitHkd(tx) <= 0)) return false;
+    if (f.onlySplit && !((Number(tx.recovered_hkd) || 0) > 0 || (Number(tx.split_expected_hkd) || 0) > 0 || String(tx.split_with || '').trim())) return false;
+    if (f.category && f.category !== 'all') {
+      var categories = categoryContributionBreakdown(tx).map(function (item) { return item.category; });
+      if (String(tx.category || '') !== f.category && categories.indexOf(f.category) === -1) return false;
+    }
+    if (f.source && f.source !== 'all' && tx.source !== f.source) return false;
+    if (f.type && f.type !== 'all' && tx.type !== f.type) return false;
+    if (f.status && f.status !== 'all' && tx.status !== f.status) return false;
+    if (f.tag && f.tag !== 'all' && parseTagsList(tx.tags).indexOf(f.tag) === -1) return false;
+    if (f.accountId && f.accountId !== 'all') {
+      var matched = matchAccountForTx(tx, accounts);
+      if (!matched || String(matched.id || matched.name) !== String(f.accountId)) return false;
+    }
+    var amount = Math.abs(Number(tx.amount_hkd) || 0);
+    if (minAmount !== null && !isNaN(minAmount) && amount < minAmount) return false;
+    if (maxAmount !== null && !isNaN(maxAmount) && amount > maxAmount) return false;
+    if (query) {
+      var allocationText = parseCategoryAllocations(tx).map(function (item) { return item.category; }).join(' ');
+      var haystack = [
+        tx.merchant, tx.merchant_raw, tx.note, tx.category, allocationText, tx.split_with,
+        tx.tags, tx.payment_method, tx.source, tx.type, tx.status, tx.amount_hkd,
+        tx.amount_orig, tx.my_share_hkd, tx.date
+      ].join(' ').toLowerCase();
+      if (haystack.indexOf(query) === -1) return false;
+    }
+    return true;
+  });
+}
+
+function summarizeFilteredTransactions(transactions) {
+  var summary = {
+    count: 0,
+    expenseHkd: 0,
+    grossExpenseHkd: 0,
+    refundHkd: 0,
+    incomeHkd: 0,
+    investmentHkd: 0,
+    transferHkd: 0,
+    recoveredHkd: 0,
+    netHkd: 0
+  };
+  (transactions || []).forEach(function (tx) {
+    if (!tx || isDeletedTransaction(tx)) return;
+    summary.count += 1;
+    var gross = Math.abs(Number(tx.amount_hkd) || 0);
+    var personal = Math.abs(personalNetHkd(tx));
+    if (tx.type === 'expense') {
+      summary.expenseHkd += personal;
+      summary.grossExpenseHkd += gross;
+      summary.recoveredHkd += Math.max(0, Number(tx.recovered_hkd) || 0);
+    } else if (tx.type === 'refund') {
+      summary.refundHkd += personal;
+      summary.expenseHkd -= personal;
+      summary.grossExpenseHkd -= gross;
+    } else if (tx.type === 'income') {
+      summary.incomeHkd += gross;
+    } else if (tx.type === 'investment') {
+      summary.investmentHkd += personal;
+    } else if (tx.type === 'transfer') {
+      summary.transferHkd += gross;
+    }
+  });
+  Object.keys(summary).forEach(function (key) {
+    if (key !== 'count') summary[key] = roundMoney_(summary[key]);
+  });
+  summary.expenseHkd = Math.max(0, summary.expenseHkd);
+  summary.grossExpenseHkd = Math.max(0, summary.grossExpenseHkd);
+  summary.netHkd = roundMoney_(summary.incomeHkd - summary.expenseHkd - summary.investmentHkd);
+  return summary;
+}
+
+function refundSummaryForTransaction(tx, transactions) {
+  if (!tx) return { grossHkd: 0, refundedHkd: 0, netHkd: 0, remainingHkd: 0, refunds: [] };
+  var gross = Math.abs(Number(tx.amount_hkd) || 0);
+  var refunds = (transactions || []).filter(function (item) {
+    return item && !isDeletedTransaction(item) && item.type === 'refund' && String(item.refund_of_tx_id || '') === String(tx.id || '');
+  });
+  var refunded = roundMoney_(refunds.reduce(function (sum, item) {
+    return sum + Math.abs(Number(item.amount_hkd) || 0);
+  }, 0));
+  return {
+    grossHkd: roundMoney_(gross),
+    refundedHkd: refunded,
+    netHkd: roundMoney_(Math.max(0, gross - refunded)),
+    remainingHkd: roundMoney_(Math.max(0, gross - refunded)),
+    refunds: refunds
+  };
+}
+
+function stableStringify_(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return '[' + value.map(function (item) { return stableStringify_(item); }).join(',') + ']';
+  }
+  return '{' + Object.keys(value).sort().map(function (key) {
+    return JSON.stringify(key) + ':' + stableStringify_(value[key]);
+  }).join(',') + '}';
+}
+
+function backupChecksum(value) {
+  var text = stableStringify_(value || {});
+  var h1 = 2166136261;
+  var h2 = 5381;
+  for (var i = 0; i < text.length; i++) {
+    h1 ^= text.charCodeAt(i);
+    h1 = Math.imul(h1, 16777619);
+    h2 = ((h2 << 5) + h2 + text.charCodeAt(i)) | 0;
+  }
+  return 'fnv1a-' + ('00000000' + (h1 >>> 0).toString(16)).slice(-8) +
+    '-' + ('00000000' + (h2 >>> 0).toString(16)).slice(-8) + '-' + text.length;
+}
+
+function isSensitiveBackupKey_(key) {
+  return /(token|api[_-]?key|password|pin[_-]?hash|secret|credential|chat[_-]?id|bot[_-]?token)/i.test(String(key || ''));
+}
+
+function sanitizeBackupValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(function (item) { return sanitizeBackupValue(item); });
+  }
+  if (!value || typeof value !== 'object') return value;
+  var out = {};
+  Object.keys(value).forEach(function (key) {
+    if (isSensitiveBackupKey_(key)) return;
+    out[key] = sanitizeBackupValue(value[key]);
+  });
+  return out;
+}
+
+function buildBackupPayload(data, options) {
+  var opts = options || {};
+  var src = data || {};
+  var includeTrash = opts.includeTrash !== false;
+  var includeAuditLog = opts.includeAuditLog === true;
+  var transactions = (src.transactions || []).filter(function (tx) {
+    return includeTrash || !isDeletedTransaction(tx);
+  });
+  var notifications = src.settings && src.settings.notifications
+    ? src.settings.notifications
+    : (src.notifications || {});
+  var payloadData = sanitizeBackupValue({
+    transactions: cloneJsonSafe_(transactions) || [],
+    merchantRules: cloneJsonSafe_(src.merchantRules || src.rules || []) || [],
+    budgets: cloneJsonSafe_(src.budgets || []) || [],
+    recurring: cloneJsonSafe_(src.recurring || []) || [],
+    accounts: cloneJsonSafe_(src.accounts || []) || [],
+    categories: cloneJsonSafe_(src.categories || []) || [],
+    statements: cloneJsonSafe_(src.statements || []) || [],
+    savedViews: cloneJsonSafe_(src.savedViews || []) || [],
+    auditLog: includeAuditLog ? (cloneJsonSafe_(src.auditLog || []) || []) : [],
+    settings: {
+      defaultTripTag: String((src.settings && src.settings.defaultTripTag) || src.defaultTripTag || ''),
+      taxReserve: normalizeTaxReserveConfig((src.settings && src.settings.taxReserve) || src.taxReserve),
+      notifications: {
+        enabled: Boolean(notifications.enabled),
+        scope: notifications.scope === 'review_only' ? 'review_only' : 'all',
+        skipTransfers: notifications.skipTransfers !== false,
+        budgetAlertEnabled: Boolean(notifications.budgetAlertEnabled),
+        statementReminderEnabled: Boolean(notifications.statementReminderEnabled)
+      },
+      monthCloseChecks: cloneJsonSafe_((src.settings && src.settings.monthCloseChecks) || src.monthCloseChecks || {}) || {}
+    }
+  });
+  var counts = {};
+  Object.keys(payloadData).forEach(function (key) {
+    if (Array.isArray(payloadData[key])) counts[key] = payloadData[key].length;
+  });
+  var payload = {
+    schema: 'auto-ledger-backup',
+    schemaVersion: 2,
+    exportedAt: opts.exportedAt || new Date().toISOString(),
+    app: {
+      milestone: opts.milestone || '6.5',
+      frontendCache: opts.frontendCache || 'auto-ledger-v18'
+    },
+    options: {
+      includeTrash: includeTrash,
+      includeAuditLog: includeAuditLog
+    },
+    data: payloadData,
+    counts: counts
+  };
+  payload.checksum = backupChecksum(payloadData);
+  return payload;
+}
+
+function validateBackupPayload(payload) {
+  var errors = [];
+  var warnings = [];
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { valid: false, errors: ['備份內容不是 JSON 物件'], warnings: [], counts: {} };
+  }
+  if (payload.schema !== 'auto-ledger-backup') errors.push('schema 不是 auto-ledger-backup');
+  if (Number(payload.schemaVersion) !== 2) errors.push('只支援 schemaVersion 2 備份');
+  if (!payload.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) {
+    errors.push('缺少 data 物件');
+  }
+  var data = payload.data || {};
+  var requiredArrays = ['transactions', 'merchantRules', 'budgets', 'recurring', 'accounts', 'categories', 'statements', 'savedViews'];
+  requiredArrays.forEach(function (key) {
+    if (!Array.isArray(data[key])) errors.push('data.' + key + ' 必須是陣列');
+  });
+  if (!data.settings || typeof data.settings !== 'object' || Array.isArray(data.settings)) {
+    errors.push('data.settings 必須是物件');
+  }
+  var serialized = '';
+  try { serialized = JSON.stringify(payload); } catch (e) { errors.push('備份內容無法序列化'); }
+  if (/(api[_-]?token|ingest[_-]?token|gemini[_-]?api[_-]?key|bot[_-]?token|pin[_-]?hash)"\s*:/i.test(serialized)) {
+    errors.push('備份含有敏感欄位，已拒絕還原');
+  }
+  if (payload.checksum && payload.data && payload.checksum !== backupChecksum(payload.data)) {
+    errors.push('備份 checksum 不符，檔案可能已損壞或被修改');
+  } else if (!payload.checksum) {
+    warnings.push('備份沒有 checksum');
+  }
+  var counts = {};
+  requiredArrays.forEach(function (key) {
+    counts[key] = Array.isArray(data[key]) ? data[key].length : 0;
+  });
+  counts.auditLog = Array.isArray(data.auditLog) ? data.auditLog.length : 0;
+  return {
+    valid: errors.length === 0,
+    errors: errors,
+    warnings: warnings,
+    counts: counts,
+    exportedAt: payload.exportedAt || '',
+    schemaVersion: payload.schemaVersion || null
+  };
+}
+
+function restoreIdentityKey_(collection, item) {
+  if (!item || typeof item !== 'object') return '';
+  if (collection === 'transactions') {
+    if (item.id) return 'id:' + item.id;
+    if (item.source_ref) return 'ref:' + item.source_ref;
+    if (item.client_mutation_id) return 'mutation:' + item.client_mutation_id;
+  }
+  if (collection === 'budgets') return item.category ? 'category:' + item.category : '';
+  if (collection === 'categories') return item.id || item.label ? 'category:' + (item.id || item.label) : '';
+  if (collection === 'merchantRules') return item.id ? 'id:' + item.id : (item.pattern ? 'pattern:' + String(item.pattern).toLowerCase() : '');
+  if (item.id) return 'id:' + item.id;
+  if (item.name) return 'name:' + String(item.name).toLowerCase();
+  return '';
+}
+
+function restoreRecordComparable_(item) {
+  var copy = sanitizeBackupValue(cloneJsonSafe_(item) || {});
+  delete copy.updated_at;
+  delete copy.row_version;
+  return stableStringify_(copy);
+}
+
+function planRestore(currentData, backupPayload, mode) {
+  var validation = validateBackupPayload(backupPayload);
+  var restoreMode = mode === 'replace' ? 'replace' : 'merge';
+  var current = currentData || {};
+  var incoming = (backupPayload && backupPayload.data) || {};
+  var collections = ['transactions', 'merchantRules', 'budgets', 'recurring', 'accounts', 'categories', 'statements', 'savedViews'];
+  var currentByCollection = {
+    transactions: current.transactions || [],
+    merchantRules: current.merchantRules || current.rules || [],
+    budgets: current.budgets || [],
+    recurring: current.recurring || [],
+    accounts: current.accounts || [],
+    categories: current.categories || [],
+    statements: current.statements || [],
+    savedViews: current.savedViews || []
+  };
+  var summary = {};
+  var conflicts = [];
+  var invalid = [];
+  var unknownCategories = {};
+  var unknownAccounts = {};
+  var knownCategories = {};
+  (currentByCollection.categories || []).forEach(function (cat) {
+    if (cat && (cat.id || cat.label)) knownCategories[String(cat.id || cat.label)] = true;
+  });
+  (incoming.categories || []).forEach(function (cat) {
+    if (cat && (cat.id || cat.label)) knownCategories[String(cat.id || cat.label)] = true;
+  });
+  ['收入', '內部轉帳', '投資儲蓄', '其他'].forEach(function (cat) { knownCategories[cat] = true; });
+  var knownAccounts = {};
+  (currentByCollection.accounts || []).concat(incoming.accounts || []).forEach(function (acc) {
+    if (!acc) return;
+    if (acc.id) knownAccounts[String(acc.id)] = true;
+    if (acc.name) knownAccounts[String(acc.name)] = true;
+  });
+
+  collections.forEach(function (collection) {
+    var currentList = Array.isArray(currentByCollection[collection]) ? currentByCollection[collection] : [];
+    var incomingList = Array.isArray(incoming[collection]) ? incoming[collection] : [];
+    var currentMap = {};
+    var currentRefMap = {};
+    currentList.forEach(function (item) {
+      var key = restoreIdentityKey_(collection, item);
+      if (key) currentMap[key] = item;
+      if (collection === 'transactions' && item && item.source_ref) currentRefMap['ref:' + item.source_ref] = item;
+      if (collection === 'transactions' && item && item.client_mutation_id) currentRefMap['mutation:' + item.client_mutation_id] = item;
+    });
+    var counts = { current: currentList.length, incoming: incomingList.length, add: 0, update: 0, same: 0, conflict: 0, invalid: 0, remove: 0 };
+    var incomingKeys = {};
+    incomingList.forEach(function (item, index) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        counts.invalid += 1;
+        invalid.push({ collection: collection, index: index, reason: '紀錄不是物件' });
+        return;
+      }
+      if (collection === 'transactions') {
+        if (!item.id && !item.source_ref && !item.client_mutation_id) {
+          counts.invalid += 1;
+          invalid.push({ collection: collection, index: index, reason: '交易缺少 id/source_ref' });
+          return;
+        }
+        if (!parseYmdParts_(item.date) || item.amount_hkd === undefined || isNaN(Number(item.amount_hkd))) {
+          counts.invalid += 1;
+          invalid.push({ collection: collection, index: index, id: item.id || '', reason: '交易日期或 amount_hkd 無效' });
+          return;
+        }
+        if (item.category && !knownCategories[String(item.category)]) unknownCategories[String(item.category)] = true;
+        parseCategoryAllocations(item).forEach(function (alloc) {
+          if (!knownCategories[alloc.category]) unknownCategories[alloc.category] = true;
+        });
+      }
+      if (collection === 'statements' && item.account_id && !knownAccounts[String(item.account_id)]) {
+        unknownAccounts[String(item.account_id)] = true;
+      }
+      var key = restoreIdentityKey_(collection, item);
+      if (key) incomingKeys[key] = true;
+      var existing = key ? currentMap[key] : null;
+      if (!existing && collection === 'transactions' && item.source_ref) existing = currentRefMap['ref:' + item.source_ref];
+      if (!existing && collection === 'transactions' && item.client_mutation_id) existing = currentRefMap['mutation:' + item.client_mutation_id];
+      if (!existing) {
+        counts.add += 1;
+      } else if (restoreRecordComparable_(existing) === restoreRecordComparable_(item)) {
+        counts.same += 1;
+      } else if (restoreMode === 'replace') {
+        counts.update += 1;
+      } else {
+        counts.conflict += 1;
+        if (conflicts.length < 100) {
+          conflicts.push({
+            collection: collection,
+            key: key,
+            id: item.id || existing.id || '',
+            label: item.merchant || item.name || item.label || item.category || item.pattern || '',
+            resolution: '保留現有資料'
+          });
+        }
+      }
+    });
+    if (restoreMode === 'replace') {
+      currentList.forEach(function (item) {
+        var key = restoreIdentityKey_(collection, item);
+        if (!key || !incomingKeys[key]) counts.remove += 1;
+      });
+    }
+    summary[collection] = counts;
+  });
+
+  var aggregateCounts = { add: 0, update: 0, same: 0, conflict: 0, invalid: 0, remove: 0 };
+  collections.forEach(function (collection) {
+    Object.keys(aggregateCounts).forEach(function (key) { aggregateCounts[key] += summary[collection][key] || 0; });
+  });
+  return {
+    counts: aggregateCounts,
+    valid: validation.valid && invalid.length === 0,
+    validation: validation,
+    mode: restoreMode,
+    exportedAt: backupPayload && backupPayload.exportedAt || '',
+    schemaVersion: backupPayload && backupPayload.schemaVersion || null,
+    summary: summary,
+    conflicts: conflicts,
+    invalid: invalid,
+    unknownCategories: Object.keys(unknownCategories),
+    unknownAccounts: Object.keys(unknownAccounts),
+    settingsToOverwrite: incoming.settings ? Object.keys(incoming.settings) : [],
+    projectedTransactionCount: restoreMode === 'replace'
+      ? (incoming.transactions || []).length
+      : (currentByCollection.transactions.length + summary.transactions.add)
+  };
+}
+
+function parseCsvText(text) {
+  var raw = String(text || '').replace(/^\uFEFF/, '');
+  var rows = [];
+  var row = [];
+  var cell = '';
+  var quoted = false;
+  for (var i = 0; i < raw.length; i++) {
+    var ch = raw[i];
+    var next = raw[i + 1] || '';
+    if (quoted) {
+      if (ch === '"' && next === '"') {
+        cell += '"';
+        i += 1;
+      } else if (ch === '"') {
+        quoted = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      quoted = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && next === '\n') i += 1;
+      row.push(cell);
+      cell = '';
+      if (row.some(function (value) { return String(value).trim() !== ''; })) rows.push(row);
+      row = [];
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell !== '' || row.length) {
+    row.push(cell);
+    if (row.some(function (value) { return String(value).trim() !== ''; })) rows.push(row);
+  }
+  if (!rows.length) return { headers: [], rows: [], records: [] };
+  var headers = rows[0].map(function (header, index) {
+    return String(header || '').trim() || ('欄位 ' + (index + 1));
+  });
+  var records = rows.slice(1).map(function (values, rowIndex) {
+    var record = { __rowNumber: rowIndex + 2 };
+    headers.forEach(function (header, index) {
+      record[header] = values[index] === undefined ? '' : String(values[index]).trim();
+    });
+    return record;
+  });
+  return { headers: headers, rows: records, records: records };
+}
+
+function detectCsvMapping(headers) {
+  var aliases = {
+    date: ['日期', '交易日期', 'date', 'transaction date', 'posting date', 'value date'],
+    time: ['時間', 'time'],
+    merchant: ['商戶', 'merchant', 'description', 'details', 'payee', '交易描述', '摘要'],
+    merchantRaw: ['原始商戶', 'merchant_raw', 'raw merchant'],
+    amount: ['帳單總額(hkd)', 'amount_hkd', '金額', 'amount', 'transaction amount', 'debit', '支出', '個人實付(hkd)'],
+    amountOrig: ['原幣金額', 'amount_orig', 'original amount'],
+    currency: ['幣別', 'currency', 'ccy'],
+    category: ['分類', 'category'],
+    type: ['類型', 'type', 'transaction type'],
+    paymentMethod: ['付款方式', 'payment_method', 'payment method', 'account', 'card'],
+    source: ['來源', 'source'],
+    status: ['狀態', 'status'],
+    note: ['備註', 'note', 'notes', 'memo'],
+    tags: ['標籤', 'tags'],
+    splitWith: ['拆帳對象', 'split_with'],
+    recovered: ['已收aa款項(hkd)', 'recovered_hkd'],
+    sourceRef: ['source_ref', 'reference', 'transaction id', '交易編號', '參考編號'],
+    id: ['id', '交易id'],
+    allocations: ['分類分配', 'category_allocations_json', 'allocations']
+  };
+  var normalizedHeaders = (headers || []).map(function (header) {
+    return String(header || '').trim().toLowerCase();
+  });
+  var mapping = {};
+  Object.keys(aliases).forEach(function (field) {
+    mapping[field] = '';
+    for (var i = 0; i < aliases[field].length; i++) {
+      var idx = normalizedHeaders.indexOf(aliases[field][i].toLowerCase());
+      if (idx !== -1) {
+        mapping[field] = headers[idx];
+        break;
+      }
+    }
+  });
+  mapping.payment_method = mapping.paymentMethod;
+  mapping.source_ref = mapping.sourceRef;
+  mapping.category_allocations = mapping.allocations;
+  return mapping;
+}
+
+function parseImportDate_(value, formatHint) {
+  var raw = String(value || '').trim();
+  if (!raw) return '';
+  var iso = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (iso) return clampDayYmd_(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+  var slash = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  if (slash) {
+    var first = Number(slash[1]);
+    var second = Number(slash[2]);
+    var year = Number(slash[3]);
+    if (formatHint === 'MDY' || (first <= 12 && second > 12)) {
+      return clampDayYmd_(year, first, second);
+    }
+    return clampDayYmd_(year, second, first);
+  }
+  var parsed = new Date(raw);
+  if (!isNaN(parsed.getTime())) {
+    return formatYmdUtc_(parsed.getTime() + 8 * 3600 * 1000);
+  }
+  return '';
+}
+
+function importTypeFromText_(value, amount) {
+  var text = String(value || '').trim().toLowerCase();
+  if (/refund|退款/.test(text)) return 'refund';
+  if (/income|收入|salary|出糧/.test(text)) return 'income';
+  if (/transfer|轉帳|增值|還款/.test(text)) return 'transfer';
+  if (/investment|投資/.test(text)) return 'investment';
+  if (/expense|支出|debit/.test(text)) return 'expense';
+  return amount < 0 ? 'expense' : 'expense';
+}
+
+function planCsvImport(records, mapping, existingTransactions, options) {
+  var opts = options || {};
+  var map = Object.assign({}, mapping || {});
+  if (!map.paymentMethod && map.payment_method) map.paymentMethod = map.payment_method;
+  if (!map.sourceRef && map.source_ref) map.sourceRef = map.source_ref;
+  if (!map.allocations && map.category_allocations) map.allocations = map.category_allocations;
+  var existing = existingTransactions || [];
+  var byId = {};
+  var byRef = {};
+  existing.forEach(function (tx) {
+    if (!tx) return;
+    if (tx.id) byId[String(tx.id)] = tx;
+    if (tx.source_ref) byRef[String(tx.source_ref)] = tx;
+    if (tx.client_mutation_id) byRef['mutation:' + tx.client_mutation_id] = tx;
+  });
+  var seenImportKeys = {};
+  var rows = (records || []).map(function (record, index) {
+    var get = function (field) {
+      return map[field] ? String(record[map[field]] || '').trim() : '';
+    };
+    var date = parseImportDate_(get('date'), opts.dateFormat);
+    var rawAmountText = get('amount').replace(/,/g, '');
+    var rawAmount = Number(rawAmountText.replace(/[^0-9.\-]/g, ''));
+    var merchant = get('merchant') || get('merchantRaw') || '匯入交易';
+    var type = importTypeFromText_(get('type'), rawAmount);
+    var amountHkd = roundMoney_(Math.abs(rawAmount));
+    var amountOrigText = get('amountOrig').replace(/,/g, '');
+    var amountOrig = amountOrigText ? Math.abs(Number(amountOrigText.replace(/[^0-9.\-]/g, ''))) : amountHkd;
+    var currency = String(get('currency') || 'HKD').toUpperCase();
+    if (!FALLBACK_FX_RATES[currency]) currency = 'HKD';
+    var recovered = Math.min(amountHkd, Math.max(0, Number(get('recovered').replace(/,/g, '')) || 0));
+    var sourceRef = get('sourceRef');
+    var incomingId = get('id');
+    var errors = [];
+    if (!date) errors.push('日期無效');
+    if (!amountHkd || isNaN(amountHkd)) errors.push('金額無效');
+    if (!merchant) errors.push('商戶為空');
+    var tx = {
+      id: incomingId || '',
+      date: date,
+      timestamp: date ? date + 'T' + (/^\d{1,2}:\d{2}/.test(get('time')) ? get('time').slice(0, 5) + ':00' : '12:00:00') + '+08:00' : '',
+      source: get('source') || 'import',
+      type: type,
+      merchant: merchant,
+      merchant_raw: get('merchantRaw') || merchant,
+      category: type === 'income' ? '收入' : type === 'transfer' ? '內部轉帳' : type === 'investment' ? '投資儲蓄' : (get('category') || '其他'),
+      amount_orig: roundMoney_(amountOrig || amountHkd),
+      currency: currency,
+      fx_rate: currency === 'HKD' || !amountOrig ? 1 : roundMoney_(amountHkd / amountOrig),
+      amount_hkd: amountHkd,
+      recovered_hkd: recovered,
+      my_share_hkd: roundMoney_(amountHkd - recovered),
+      payment_method: get('paymentMethod') || 'CSV 匯入',
+      status: opts.trustStatus && get('status') ? get('status') : 'needs_review',
+      note: get('note'),
+      source_ref: sourceRef,
+      split_with: get('splitWith'),
+      linked_tx_id: '',
+      tags: normalizeTagsString(get('tags')),
+      split_expected_hkd: 0,
+      deleted_at: '',
+      deleted_by: '',
+      classification_source: 'import',
+      classification_confidence: get('category') ? 0.8 : 0.4,
+      classification_reason: get('category') ? 'CSV 匯入分類，待核對' : 'CSV 匯入未有分類',
+      merged_into_id: '',
+      refund_of_tx_id: '',
+      category_allocations_json: get('allocations'),
+      attachment_refs_json: '',
+      client_mutation_id: ''
+    };
+    var duplicate = null;
+    var duplicateReason = '';
+    if (incomingId && byId[incomingId]) {
+      duplicate = byId[incomingId];
+      duplicateReason = '相同交易 ID';
+    } else if (sourceRef && byRef[sourceRef]) {
+      duplicate = byRef[sourceRef];
+      duplicateReason = '相同 source_ref';
+    } else if (!errors.length) {
+      duplicate = findDuplicateTransaction(tx, existing.filter(function (item) { return !isDeletedTransaction(item); }));
+      if (duplicate) duplicateReason = '日期、金額及商戶相似';
+    }
+    var importKey = sourceRef || incomingId || [date, amountHkd.toFixed(2), merchant.toLowerCase(), tx.payment_method.toLowerCase()].join('|');
+    if (!duplicate && seenImportKeys[importKey]) {
+      duplicateReason = '匯入檔內重複';
+      duplicate = seenImportKeys[importKey];
+    }
+    seenImportKeys[importKey] = tx;
+    var action = errors.length ? 'invalid' : duplicate ? 'skip' : 'create';
+    return {
+      rowNumber: record.__rowNumber || index + 2,
+      action: action,
+      errors: errors,
+      duplicateReason: duplicateReason,
+      reason: errors.length ? errors.join('；') : duplicateReason,
+      duplicateTxId: duplicate && duplicate.id ? duplicate.id : '',
+      transaction: tx
+    };
+  });
+  var summary = { total: rows.length, create: 0, skip: 0, invalid: 0 };
+  rows.forEach(function (row) { summary[row.action] += 1; });
+  return { rows: rows, summary: summary, mapping: map, createCount: summary.create, duplicateCount: summary.skip, invalidCount: summary.invalid };
+}
+
+function recurringAmountHkd_(item, fxRates) {
+  var amount = Math.abs(Number(item && item.amount) || 0);
+  var currency = String((item && item.currency) || 'HKD').toUpperCase();
+  var rate = fxRates && Number(fxRates[currency]) > 0
+    ? Number(fxRates[currency])
+    : (FALLBACK_FX_RATES[currency] || 1);
+  return roundMoney_(amount * rate);
+}
+
+function recurringOccurrenceInMonth_(item, yearMonth) {
+  var parts = String(yearMonth || '').split('-');
+  if (parts.length !== 2) return '';
+  return clampDayYmd_(Number(parts[0]), Number(parts[1]), item && item.day_of_month);
+}
+
+function recurringAlreadyLogged_(item, occurrenceDate, transactions) {
+  if (!item || !occurrenceDate) return null;
+  var yearMonth = occurrenceDate.slice(0, 7);
+  var expectedType = item.type || 'expense';
+  var expectedAmount = recurringAmountHkd_(item, null);
+  var candidates = (transactions || []).filter(function (tx) {
+    if (!tx || isDeletedTransaction(tx)) return false;
+    if (String(tx.date || '').indexOf(yearMonth) !== 0) return false;
+    if (tx.type !== expectedType) return false;
+    var amountDiff = Math.abs(Math.abs(Number(tx.amount_hkd) || 0) - expectedAmount);
+    if (amountDiff > Math.max(1, expectedAmount * 0.02)) return false;
+    var txText = [tx.merchant, tx.merchant_raw, tx.note].join(' ').toLowerCase();
+    var itemName = String(item.name || '').trim().toLowerCase();
+    var nameMatch = itemName && (txText.indexOf(itemName) !== -1 || itemName.indexOf(String(tx.merchant || '').trim().toLowerCase()) !== -1);
+    var recurringSource = tx.source === 'recurring' || String(tx.source_ref || '').indexOf('recurring:') === 0;
+    var dateDiff = Math.abs(diffDaysYmd_(occurrenceDate, String(tx.date || '').slice(0, 10)));
+    return (recurringSource && (nameMatch || dateDiff <= 3)) || (nameMatch && dateDiff <= 5);
+  });
+  return candidates.length ? candidates[0] : null;
+}
+
+function computeBudgetPace(transactions, budgets, referenceDate) {
+  var ref = parseYmdParts_(referenceDate) ? String(referenceDate).slice(0, 10) : currentHktYmd_();
+  var yearMonth = ref.slice(0, 7);
+  var parts = parseYmdParts_(ref);
+  var daysInMonth = daysInMonthUtc_(parts.year, parts.month);
+  var elapsedPct = Math.round((parts.day / daysInMonth) * 1000) / 10;
+  var summary = summarizeNetSpend(transactions || [], yearMonth);
+  return (budgets || []).map(function (budget) {
+    var category = String(budget.category || '');
+    var limit = Math.max(0, Number(budget.monthly_limit_hkd) || 0);
+    var spent = roundMoney_(summary.byCategory[category] || 0);
+    var budgetPct = limit > 0 ? Math.round((spent / limit) * 1000) / 10 : 0;
+    var projected = parts.day > 0 ? roundMoney_((spent / parts.day) * daysInMonth) : spent;
+    return {
+      category: category,
+      limit: limit,
+      spent: spent,
+      remaining: roundMoney_(limit - spent),
+      elapsedPct: elapsedPct,
+      budgetPct: budgetPct,
+      paceDeltaPct: roundMoney_(budgetPct - elapsedPct),
+      spentHkd: spent,
+      limitHkd: limit,
+      projectedMonthEndHkd: projected,
+      projectedSpendHkd: projected,
+      dailyAllowanceHkd: roundMoney_((limit - spent) / Math.max(1, daysInMonth - parts.day + 1)),
+      projectedOverHkd: roundMoney_(Math.max(0, projected - limit)),
+      alertThreshold: Number(budget.alert_threshold_pct) || 80,
+      status: limit <= 0 ? 'no_limit' : budgetPct >= 100 ? 'over' : budgetPct > elapsedPct + 10 ? 'fast' : budgetPct < elapsedPct - 10 ? 'slow' : 'on_track'
+    };
+  }).filter(function (item) { return item.category && (item.limit > 0 || item.spent > 0); })
+    .sort(function (a, b) {
+      return (b.projectedOverHkd - a.projectedOverHkd) || (b.paceDeltaPct - a.paceDeltaPct) || (b.budgetPct - a.budgetPct);
+    });
+}
+
+function median_(values) {
+  var list = (values || []).filter(function (value) { return isFinite(Number(value)); }).map(Number).sort(function (a, b) { return a - b; });
+  if (!list.length) return 0;
+  var mid = Math.floor(list.length / 2);
+  return list.length % 2 ? list[mid] : (list[mid - 1] + list[mid]) / 2;
+}
+
+function computeCashFlowForecast(input) {
+  var opts = input || {};
+  var transactions = activeTransactions(opts.transactions || []);
+  var budgets = opts.budgets || [];
+  var recurring = (opts.recurring || []).filter(function (item) {
+    return item && item.active !== false && String(item.active).toLowerCase() !== 'false';
+  });
+  var accounts = opts.accounts || [];
+  var statements = opts.statements || [];
+  var referenceDate = parseYmdParts_(opts.referenceDate) ? String(opts.referenceDate).slice(0, 10) : currentHktYmd_();
+  var horizonDays = Math.max(1, Math.min(31, Number(opts.horizonDays) || 14));
+  var horizonEnd = addDaysYmd_(referenceDate, horizonDays);
+  var refParts = parseYmdParts_(referenceDate);
+  var yearMonth = referenceDate.slice(0, 7);
+  var daysInMonth = daysInMonthUtc_(refParts.year, refParts.month);
+  var monthEnd = clampDayYmd_(refParts.year, refParts.month, daysInMonth);
+  var remainingDays = Math.max(0, daysInMonth - refParts.day);
+  var fxRates = opts.fxRates || null;
+
+  var incomeReceived = 0;
+  var expenseMtd = 0;
+  var investmentMtd = 0;
+  var variableMtd = 0;
+  var pendingAa = 0;
+  var oldestPendingAa = null;
+  transactions.forEach(function (tx) {
+    var date = String(tx.date || '').slice(0, 10);
+    var pending = computePendingSplitHkd(tx);
+    if (pending > 0) {
+      pendingAa += pending;
+      if (!oldestPendingAa || date < String(oldestPendingAa.date || '')) oldestPendingAa = tx;
+    }
+    if (date.indexOf(yearMonth) !== 0 || date > referenceDate) return;
+    if (tx.type === 'income') incomeReceived += Math.abs(Number(tx.amount_hkd) || 0);
+    else if (tx.type === 'investment') investmentMtd += Math.abs(personalNetHkd(tx));
+    else if (tx.type === 'expense' || tx.type === 'refund') {
+      var contribution = spendContributionHkd(tx);
+      expenseMtd += contribution;
+      var isRecurringTx = tx.source === 'recurring' || String(tx.source_ref || '').indexOf('recurring:') === 0;
+      if (!isRecurringTx && Math.abs(contribution) < 5000) variableMtd += contribution;
+    }
+  });
+  incomeReceived = roundMoney_(incomeReceived);
+  expenseMtd = roundMoney_(Math.max(0, expenseMtd));
+  investmentMtd = roundMoney_(investmentMtd);
+  variableMtd = roundMoney_(Math.max(0, variableMtd));
+  pendingAa = roundMoney_(pendingAa);
+
+  var expectedRemainingIncome = 0;
+  var remainingRecurringExpense = 0;
+  var remainingRecurringInvestment = 0;
+  var overdueExpectedIncome = [];
+  var upcomingEvents = [];
+  var recurringCategoryRemaining = {};
+
+  function addRecurringEvent(item, occurrenceDate, status) {
+    var amount = recurringAmountHkd_(item, fxRates);
+    upcomingEvents.push({
+      id: 'recurring:' + (item.id || item.name) + ':' + occurrenceDate,
+      date: occurrenceDate,
+      daysUntil: diffDaysYmd_(referenceDate, occurrenceDate),
+      kind: item.type === 'income' ? 'recurring_income' : item.type === 'investment' ? 'recurring_investment' : 'recurring_expense',
+      label: item.name || '固定項目',
+      amountHkd: amount,
+      direction: item.type === 'income' ? 'in' : 'out',
+      status: status || 'expected',
+      category: item.category || '',
+      paymentMethod: item.payment_method || '',
+      recurringId: item.id || ''
+    });
+  }
+
+  recurring.forEach(function (item) {
+    var occurrence = recurringOccurrenceInMonth_(item, yearMonth);
+    var amount = recurringAmountHkd_(item, fxRates);
+    var logged = recurringAlreadyLogged_(item, occurrence, transactions);
+    if (!logged && occurrence >= referenceDate) {
+      if (item.type === 'income') expectedRemainingIncome += amount;
+      else if (item.type === 'investment') remainingRecurringInvestment += amount;
+      else {
+        remainingRecurringExpense += amount;
+        if (item.category) recurringCategoryRemaining[item.category] = (recurringCategoryRemaining[item.category] || 0) + amount;
+      }
+    } else if (!logged && occurrence < referenceDate && item.type === 'income') {
+      expectedRemainingIncome += amount;
+      overdueExpectedIncome.push({
+        id: item.id || '',
+        name: item.name || '固定收入',
+        expectedDate: occurrence,
+        amountHkd: amount
+      });
+    }
+
+    [0, 1].forEach(function (monthOffset) {
+      var eventMonth = shiftYmdMonth_(referenceDate, monthOffset, 1).slice(0, 7);
+      var eventDate = recurringOccurrenceInMonth_(item, eventMonth);
+      if (eventDate < referenceDate || eventDate > horizonEnd) return;
+      if (recurringAlreadyLogged_(item, eventDate, transactions)) return;
+      addRecurringEvent(item, eventDate, 'expected');
+    });
+  });
+  overdueExpectedIncome.forEach(function (item) {
+    upcomingEvents.push({
+      id: 'overdue-income:' + (item.id || item.name) + ':' + item.expectedDate,
+      date: referenceDate,
+      daysUntil: 0,
+      kind: 'recurring_income_overdue',
+      label: item.name + '（預計收入尚未確認）',
+      amountHkd: item.amountHkd,
+      direction: 'in',
+      status: 'overdue_expected',
+      category: '收入',
+      paymentMethod: '',
+      recurringId: item.id
+    });
+  });
+
+  var budgetPace = computeBudgetPace(transactions, budgets, referenceDate);
+  var totalBudget = roundMoney_(budgetPace.reduce(function (sum, item) { return sum + item.limit; }, 0));
+  var budgetSpent = roundMoney_(budgetPace.reduce(function (sum, item) { return sum + item.spent; }, 0));
+  var budgetHeadroom = roundMoney_(totalBudget - budgetSpent - remainingRecurringExpense);
+  var budgetRemainingForVariable = Math.max(0, budgetHeadroom);
+
+  var variableEstimates = [];
+  if (refParts.day > 0 && remainingDays > 0) {
+    variableEstimates.push(roundMoney_((variableMtd / refParts.day) * remainingDays));
+  }
+  var historicalRemaining = [];
+  for (var offset = 1; offset <= 3; offset++) {
+    var histMonth = shiftYmdMonth_(referenceDate, -offset, 1).slice(0, 7);
+    var histParts = histMonth.split('-');
+    var histDays = daysInMonthUtc_(Number(histParts[0]), Number(histParts[1]));
+    var histStartDay = Math.min(histDays, refParts.day + 1);
+    var histTotal = 0;
+    var histCount = 0;
+    transactions.forEach(function (tx) {
+      var date = String(tx.date || '').slice(0, 10);
+      if (date.indexOf(histMonth) !== 0) return;
+      var day = Number(date.slice(8, 10));
+      if (day < histStartDay) return;
+      if (tx.type !== 'expense' && tx.type !== 'refund') return;
+      if (tx.source === 'recurring' || String(tx.source_ref || '').indexOf('recurring:') === 0) return;
+      var contribution = spendContributionHkd(tx);
+      if (Math.abs(contribution) >= 5000) return;
+      histTotal += contribution;
+      histCount += 1;
+    });
+    if (histCount > 0) historicalRemaining.push(Math.max(0, histTotal));
+  }
+  if (historicalRemaining.length) variableEstimates.push(roundMoney_(median_(historicalRemaining)));
+  if (totalBudget > 0) variableEstimates.push(roundMoney_(budgetRemainingForVariable));
+
+  var variableForecast = remainingDays === 0 ? 0 : roundMoney_(median_(variableEstimates));
+  var variableLow = remainingDays === 0 || !variableEstimates.length ? 0 : roundMoney_(Math.min.apply(null, variableEstimates));
+  var variableHigh = remainingDays === 0 || !variableEstimates.length ? 0 : roundMoney_(Math.max.apply(null, variableEstimates));
+  if (variableLow > variableForecast) variableLow = variableForecast;
+  if (variableHigh < variableForecast) variableHigh = variableForecast;
+
+  var projectedExpense = roundMoney_(expenseMtd + remainingRecurringExpense + variableForecast);
+  var projectedExpenseLow = roundMoney_(expenseMtd + remainingRecurringExpense + variableLow);
+  var projectedExpenseHigh = roundMoney_(expenseMtd + remainingRecurringExpense + variableHigh);
+  var projectedIncome = roundMoney_(incomeReceived + expectedRemainingIncome);
+  var projectedInvestment = roundMoney_(investmentMtd + remainingRecurringInvestment);
+  var taxCfg = normalizeTaxReserveConfig(opts.taxReserve);
+  var estimatedTax = 0;
+  if (projectedIncome > 0 && taxCfg.mode === 'rate') estimatedTax = roundMoney_(projectedIncome * taxCfg.value / 100);
+  else if (projectedIncome > 0 && taxCfg.mode === 'fixed') estimatedTax = roundMoney_(taxCfg.value);
+  var projectedNet = roundMoney_(projectedIncome - estimatedTax - projectedExpense - projectedInvestment);
+  var projectedNetLow = roundMoney_(projectedIncome - estimatedTax - projectedExpenseHigh - projectedInvestment);
+  var projectedNetHigh = roundMoney_(projectedIncome - estimatedTax - projectedExpenseLow - projectedInvestment);
+
+  var targetSavingsRate = Math.max(0, Math.min(80, Number(opts.targetSavingsRate) || 20));
+  var incomeBasedSafe = roundMoney_(
+    projectedIncome - estimatedTax - expenseMtd - remainingRecurringExpense -
+    projectedInvestment - (projectedIncome * targetSavingsRate / 100)
+  );
+  var safeBasis = totalBudget > 0 ? 'budget' : 'income_target';
+  var safeToSpendTotal = roundMoney_(Math.max(0, safeBasis === 'budget' ? budgetHeadroom : incomeBasedSafe));
+  var safeDays = Math.max(1, remainingDays + 1);
+  var safePerDay = roundMoney_(safeToSpendTotal / safeDays);
+
+  var statementDueNext14 = 0;
+  var generatedStatements = generateStatementCycles(accounts, statements, transactions, referenceDate);
+  generatedStatements.forEach(function (statement) {
+    var summary = computeStatementSummary(statement, transactions, accounts, referenceDate);
+    var account = accounts.filter(function (acc) { return String(acc.id || acc.name) === String(statement.account_id); })[0] || {};
+    if (statement.cycle_end_date >= referenceDate && statement.cycle_end_date <= horizonEnd) {
+      upcomingEvents.push({
+        id: 'statement-close:' + statement.id,
+        date: statement.cycle_end_date,
+        daysUntil: diffDaysYmd_(referenceDate, statement.cycle_end_date),
+        kind: 'statement_close',
+        label: (account.name || '信用卡') + ' 截數',
+        amountHkd: summary.recordedTotalHkd,
+        direction: 'info',
+        status: summary.status,
+        accountId: statement.account_id,
+        statementId: statement.id
+      });
+    }
+    if (statement.due_date && statement.due_date >= referenceDate && statement.due_date <= horizonEnd && summary.status !== 'paid' && summary.status !== 'ignored') {
+      var dueAmount = Number(statement.statement_total_hkd) > 0 ? Number(statement.statement_total_hkd) : summary.recordedTotalHkd;
+      statementDueNext14 += dueAmount;
+      upcomingEvents.push({
+        id: 'statement-due:' + statement.id,
+        date: statement.due_date,
+        daysUntil: diffDaysYmd_(referenceDate, statement.due_date),
+        kind: 'statement_due',
+        label: (account.name || '信用卡') + ' 還款到期',
+        amountHkd: roundMoney_(dueAmount),
+        direction: 'cash_out',
+        status: summary.status,
+        accountId: statement.account_id,
+        statementId: statement.id
+      });
+    }
+  });
+
+  if (oldestPendingAa && pendingAa > 0) {
+    upcomingEvents.push({
+      id: 'aa-pending:' + oldestPendingAa.id,
+      date: referenceDate,
+      daysUntil: 0,
+      kind: 'aa_pending',
+      label: 'AA 待收（最舊：' + (oldestPendingAa.merchant || '未命名') + '）',
+      amountHkd: pendingAa,
+      direction: 'in_expected',
+      status: 'pending',
+      transactionId: oldestPendingAa.id
+    });
+  }
+  if (estimatedTax > 0 && monthEnd <= horizonEnd) {
+    upcomingEvents.push({
+      id: 'tax-reserve:' + yearMonth,
+      date: monthEnd,
+      daysUntil: diffDaysYmd_(referenceDate, monthEnd),
+      kind: 'tax_reserve',
+      label: '稅項預留（估算，唔係實際繳稅日）',
+      amountHkd: estimatedTax,
+      direction: 'reserve',
+      status: 'estimate'
+    });
+  }
+
+  upcomingEvents.sort(function (a, b) {
+    return String(a.date).localeCompare(String(b.date)) || (b.amountHkd - a.amountHkd);
+  });
+
+  var confidenceScore = 100;
+  var assumptions = [];
+  if (!totalBudget) {
+    confidenceScore -= 25;
+    assumptions.push('未設定足夠分類預算，安心可用金額改按預計收入及目標儲蓄率估算');
+  } else {
+    assumptions.push('安心可用金額按分類預算總額減已用預算及餘下固定支出計算');
+  }
+  if (!expectedRemainingIncome && !incomeReceived) {
+    confidenceScore -= 20;
+    assumptions.push('未有本月收入或固定收入預測');
+  }
+  if (historicalRemaining.length < 2) {
+    confidenceScore -= 15;
+    assumptions.push('歷史日常支出資料少於兩個完整對照月份');
+  }
+  if (overdueExpectedIncome.length) {
+    confidenceScore -= 10;
+    assumptions.push('有預計固定收入已過預期日期但尚未確認入帳');
+  }
+  assumptions.push('信用卡還款只列作現金流出，唔會同已發生消費重複扣除');
+  assumptions.push('固定收入只作預測，唔會自動建立已確認收入');
+  var confidence = confidenceScore >= 80 ? 'high' : confidenceScore >= 55 ? 'medium' : 'low';
+
+  return {
+    referenceDate: referenceDate,
+    yearMonth: yearMonth,
+    monthEnd: monthEnd,
+    daysInMonth: daysInMonth,
+    remainingDays: remainingDays,
+    incomeReceivedHkd: incomeReceived,
+    expectedRemainingIncomeHkd: roundMoney_(expectedRemainingIncome),
+    expectedIncomeRemainingHkd: roundMoney_(expectedRemainingIncome),
+    overdueIncomeHkd: roundMoney_(overdueExpectedIncome.reduce(function (sum, item) { return sum + item.amountHkd; }, 0)),
+    projectedIncomeHkd: projectedIncome,
+    expenseMonthToDateHkd: expenseMtd,
+    expenseMtdHkd: expenseMtd,
+    investmentMonthToDateHkd: investmentMtd,
+    investmentMtdHkd: investmentMtd,
+    remainingRecurringExpenseHkd: roundMoney_(remainingRecurringExpense),
+    remainingRecurringInvestmentHkd: roundMoney_(remainingRecurringInvestment),
+    variableSpendForecastHkd: variableForecast,
+    variableSpendRangeHkd: { low: variableLow, high: variableHigh },
+    projectedMonthEndExpenseHkd: projectedExpense,
+    projectedMonthEndExpenseRangeHkd: { low: projectedExpenseLow, high: projectedExpenseHigh },
+    projectedInvestmentHkd: projectedInvestment,
+    estimatedTaxHkd: estimatedTax,
+    projectedMonthEndNetHkd: projectedNet,
+    projectedMonthEndNetRangeHkd: { low: projectedNetLow, high: projectedNetHigh },
+    projectedRangeLowHkd: projectedNetLow,
+    projectedRangeHighHkd: projectedNetHigh,
+    totalBudgetHkd: totalBudget,
+    budgetTotalHkd: totalBudget,
+    budgetSpentHkd: budgetSpent,
+    budgetHeadroomHkd: budgetHeadroom,
+    safeToSpendTotalHkd: safeToSpendTotal,
+    safeToSpendTotal: safeToSpendTotal,
+    safeToSpendPerDayHkd: safePerDay,
+    safeToSpendPerDay: safePerDay,
+    safeToSpendBasis: safeBasis,
+    statementDueNext14Hkd: roundMoney_(statementDueNext14),
+    pendingAaHkd: pendingAa,
+    overdueExpectedIncome: overdueExpectedIncome,
+    budgetPace: budgetPace,
+    upcomingEvents: upcomingEvents,
+    timeline: upcomingEvents.map(function (event) {
+      return Object.assign({}, event, {
+        title: event.label,
+        note: event.kind === 'statement_due' ? '現金流還款，唔會重複計消費' : event.kind === 'recurring_income' || event.kind === 'recurring_income_overdue' ? '固定收入只作預測' : event.category || event.paymentMethod || '',
+        direction: event.direction === 'cash_out' || event.direction === 'reserve' ? 'out' : event.direction === 'in_expected' ? 'in' : event.direction
+      });
+    }),
+    confidence: confidence,
+    confidenceLevel: confidence,
+    confidenceScore: Math.max(0, confidenceScore),
+    assumptions: assumptions
+  };
+}
+
+function statementDueDate_(cycleEndDate, dueDay) {
+  var end = parseYmdParts_(cycleEndDate);
+  var day = Math.min(31, Math.max(0, parseInt(dueDay, 10) || 0));
+  if (!end || !day) return '';
+  var candidate = clampDayYmd_(end.year, end.month, day);
+  if (candidate <= cycleEndDate) {
+    var next = shiftYearMonthTuple_(end.year, end.month, 1);
+    candidate = clampDayYmd_(next.year, next.month, day);
+  }
+  return candidate;
+}
+
+function generateStatementCycles(accounts, existingStatements, transactions, referenceDate) {
+  var ref = parseYmdParts_(referenceDate) ? String(referenceDate).slice(0, 10) : currentHktYmd_();
+  var existing = existingStatements || [];
+  var byKey = {};
+  existing.forEach(function (statement) {
+    if (!statement) return;
+    byKey[String(statement.account_id) + '|' + String(statement.cycle_end_date)] = statement;
+    if (statement.id) byKey['id:' + statement.id] = statement;
+  });
+  var out = [];
+  (accounts || []).filter(function (account) {
+    return account && account.name && account.active !== false && String(account.active).toLowerCase() !== 'false' &&
+      Number(account.statement_day) > 0 && (!account.type || account.type === 'credit_card');
+  }).forEach(function (account) {
+    var accountId = String(account.id || account.name);
+    [-1, 0].forEach(function (offset) {
+      var cycleRef = offset === 0 ? ref : addDaysYmd_(getStatementCycleWindow(account.statement_day, ref).startDate, -1);
+      var cycle = getStatementCycleWindow(account.statement_day, cycleRef);
+      var key = accountId + '|' + cycle.endDate;
+      var saved = byKey[key] || {};
+      var statement = {
+        id: saved.id || ('stmt_' + accountId.replace(/[^a-zA-Z0-9_-]/g, '_') + '_' + cycle.endDate.replace(/-/g, '')),
+        account_id: accountId,
+        cycle_start_date: saved.cycle_start_date || cycle.startDate,
+        cycle_end_date: saved.cycle_end_date || cycle.endDate,
+        statement_date: saved.statement_date || cycle.endDate,
+        due_date: saved.due_date || statementDueDate_(cycle.endDate, account.due_day),
+        statement_total_hkd: saved.statement_total_hkd === undefined ? '' : saved.statement_total_hkd,
+        recorded_total_hkd: saved.recorded_total_hkd === undefined ? '' : saved.recorded_total_hkd,
+        difference_hkd: saved.difference_hkd === undefined ? '' : saved.difference_hkd,
+        status: saved.status || (cycle.endDate < ref ? 'ready_to_reconcile' : 'open'),
+        paid_at: saved.paid_at || '',
+        paid_tx_id: saved.paid_tx_id || '',
+        reconciled_at: saved.reconciled_at || '',
+        note: saved.note || '',
+        created_at: saved.created_at || '',
+        updated_at: saved.updated_at || '',
+        generated: !saved.id
+      };
+      var summary = computeStatementSummary(statement, transactions || [], accounts, ref);
+      statement.recorded_total_hkd = summary.recordedTotalHkd;
+      statement.difference_hkd = summary.differenceHkd;
+      statement.status = summary.status;
+      statement.gross_spend_hkd = summary.grossExpenseHkd;
+      statement.refund_hkd = summary.refundHkd;
+      statement.adjustment_hkd = summary.adjustmentHkd;
+      statement.personal_net_hkd = summary.personalNetHkd;
+      statement.difference_checklist = summary.checklist;
+      statement.summary = summary;
+      out.push(statement);
+    });
+  });
+  existing.forEach(function (statement) {
+    if (!statement || !statement.id) return;
+    var exists = out.some(function (item) { return item.id === statement.id; });
+    if (!exists) out.push(cloneJsonSafe_(statement));
+  });
+  return out.sort(function (a, b) {
+    return String(b.cycle_end_date || '').localeCompare(String(a.cycle_end_date || '')) ||
+      String(a.account_id).localeCompare(String(b.account_id));
+  });
+}
+
+function computeStatementSummary(statement, transactions, accounts, referenceDate) {
+  var stmt = statement || {};
+  var ref = parseYmdParts_(referenceDate) ? String(referenceDate).slice(0, 10) : currentHktYmd_();
+  var accountList = accounts || [];
+  var account = accountList.filter(function (acc) {
+    return String(acc.id || acc.name) === String(stmt.account_id);
+  })[0] || null;
+  var grossExpense = 0;
+  var refunds = 0;
+  var adjustments = 0;
+  var personalNet = 0;
+  var txCount = 0;
+  var matchedTransactions = [];
+  (transactions || []).forEach(function (tx) {
+    if (!tx || isDeletedTransaction(tx)) return;
+    var date = String(tx.date || '').slice(0, 10);
+    if (!date || date < String(stmt.cycle_start_date || '') || date > String(stmt.cycle_end_date || '')) return;
+    var matched = account ? matchAccountForTx(tx, [account]) : null;
+    if (!matched) return;
+    var isAdjustment = String(tx.note || '').indexOf('[對帳調整]') !== -1 || tx.source === 'statement_adjustment';
+    if (tx.type === 'expense') {
+      if (isAdjustment) adjustments += Math.abs(Number(tx.amount_hkd) || 0);
+      else grossExpense += Math.abs(Number(tx.amount_hkd) || 0);
+      personalNet += Math.abs(personalNetHkd(tx));
+      txCount += 1;
+      matchedTransactions.push(tx);
+    } else if (tx.type === 'refund') {
+      refunds += Math.abs(Number(tx.amount_hkd) || 0);
+      personalNet -= Math.abs(personalNetHkd(tx));
+      txCount += 1;
+      matchedTransactions.push(tx);
+    }
+  });
+  var recordedTotal = roundMoney_(grossExpense - refunds + adjustments);
+  var hasStatementTotal = stmt.statement_total_hkd !== '' && stmt.statement_total_hkd !== null && stmt.statement_total_hkd !== undefined && !isNaN(Number(stmt.statement_total_hkd));
+  var statementTotal = hasStatementTotal ? roundMoney_(Number(stmt.statement_total_hkd)) : null;
+  var difference = hasStatementTotal ? roundMoney_(statementTotal - recordedTotal) : null;
+  var status = String(stmt.status || '');
+  if (status !== 'paid' && status !== 'ignored') {
+    if (stmt.paid_at) status = 'paid';
+    else if (stmt.due_date && String(stmt.due_date) < ref && String(stmt.cycle_end_date || '') < ref) status = 'overdue';
+    else if (hasStatementTotal && Math.abs(difference) <= 0.01) status = 'reconciled';
+    else if (String(stmt.cycle_end_date || '') < ref) status = 'ready_to_reconcile';
+    else status = 'open';
+  }
+  return {
+    statementId: stmt.id || '',
+    accountId: stmt.account_id || '',
+    accountName: account ? account.name : '',
+    cycleStartDate: stmt.cycle_start_date || '',
+    cycleEndDate: stmt.cycle_end_date || '',
+    dueDate: stmt.due_date || '',
+    grossExpenseHkd: roundMoney_(grossExpense),
+    refundHkd: roundMoney_(refunds),
+    adjustmentHkd: roundMoney_(adjustments),
+    recordedTotalHkd: recordedTotal,
+    personalNetHkd: roundMoney_(Math.max(0, personalNet)),
+    statementTotalHkd: statementTotal,
+    differenceHkd: difference,
+    txCount: txCount,
+    status: status,
+    dueInDays: stmt.due_date ? diffDaysYmd_(ref, String(stmt.due_date).slice(0, 10)) : null,
+    transactions: matchedTransactions,
+    gross_spend_hkd: roundMoney_(grossExpense),
+    refund_hkd: roundMoney_(refunds),
+    adjustment_hkd: roundMoney_(adjustments),
+    recorded_total_hkd: recordedTotal,
+    personal_net_hkd: roundMoney_(Math.max(0, personalNet)),
+    difference_hkd: difference,
+    difference_checklist: difference !== null && Math.abs(difference) > 0.01 ? [
+      '檢查有冇漏帳或重複交易',
+      '檢查外幣結算金額差異',
+      '檢查利息、年費或手續費未記錄',
+      '檢查交易日期有冇跨越截數日',
+      '檢查有冇其他信用卡交易錯誤歸入此帳戶'
+    ] : [],
+    checklist: difference !== null && Math.abs(difference) > 0.01 ? [
+      '檢查有冇漏帳或重複交易',
+      '檢查外幣結算金額差異',
+      '檢查利息、年費或手續費未記錄',
+      '檢查交易日期有冇跨越截數日',
+      '檢查有冇其他信用卡交易錯誤歸入此帳戶'
+    ] : []
+  };
+}
+
+function computeMonthCloseChecklist(input) {
+  var opts = input || {};
+  var transactions = activeTransactions(opts.transactions || []);
+  var yearMonth = String(opts.yearMonth || currentHktYmd_().slice(0, 7));
+  var referenceDate = parseYmdParts_(opts.referenceDate) ? String(opts.referenceDate).slice(0, 10) : currentHktYmd_();
+  var manualChecks = opts.manualChecks || {};
+  var monthTx = transactions.filter(function (tx) { return String(tx.date || '').indexOf(yearMonth) === 0; });
+  var needsReview = monthTx.filter(function (tx) { return tx.status === 'needs_review' && !(tx.source === 'octopus' && Number(tx.amount_hkd) === 0); });
+  var pendingOctopus = monthTx.filter(function (tx) { return tx.source === 'octopus' && Number(tx.amount_hkd) === 0 && tx.status === 'needs_review'; });
+  var pendingAa = monthTx.filter(function (tx) { return computePendingSplitHkd(tx) > 0; });
+  var statements = generateStatementCycles(opts.accounts || [], opts.statements || [], transactions, referenceDate)
+    .filter(function (statement) { return String(statement.cycle_end_date || '').indexOf(yearMonth) === 0; });
+  var statementSummaries = statements.map(function (statement) {
+    return computeStatementSummary(statement, transactions, opts.accounts || [], referenceDate);
+  });
+  var unreconciled = statementSummaries.filter(function (summary) {
+    return ['ready_to_reconcile', 'overdue'].indexOf(summary.status) !== -1 ||
+      (summary.differenceHkd !== null && Math.abs(summary.differenceHkd) > 0.01 && summary.status !== 'ignored');
+  });
+  var unpaidDue = statementSummaries.filter(function (summary) {
+    return summary.dueDate && summary.dueDate <= referenceDate && summary.status !== 'paid' && summary.status !== 'ignored';
+  });
+  var recurring = (opts.recurring || []).filter(function (item) {
+    return item && item.active !== false && String(item.active).toLowerCase() !== 'false' && item.type !== 'income';
+  });
+  var missingRecurring = recurring.filter(function (item) {
+    var occurrence = recurringOccurrenceInMonth_(item, yearMonth);
+    return occurrence <= referenceDate && !recurringAlreadyLogged_(item, occurrence, transactions);
+  });
+  var budgetPace = computeBudgetPace(transactions, opts.budgets || [], referenceDate);
+  var overBudget = budgetPace.filter(function (item) { return item.budgetPct >= 100; });
+  var lastBackupAt = String(opts.lastBackupAt || '');
+  var backupAgeDays = lastBackupAt ? Math.floor((Date.now() - new Date(lastBackupAt).getTime()) / 86400000) : null;
+  var backupStale = !lastBackupAt || isNaN(backupAgeDays) || backupAgeDays > 30;
+
+  function item(id, label, count, action, manual) {
+    var manualDone = Boolean(manualChecks[yearMonth + ':' + id] || manualChecks[id]);
+    return {
+      id: id,
+      label: label,
+      count: count,
+      done: manual ? manualDone : count === 0,
+      manual: Boolean(manual),
+      manualDone: manualDone,
+      detail: manual ? (count ? '尚有 ' + count + ' 項需要確認' : '目前無待處理項目') : (count ? '尚有 ' + count + ' 項未完成' : '已完成'),
+      action: action || ''
+    };
+  }
+  var items = [
+    item('needs_review', '待核對交易清零', needsReview.length, 'ledger_review'),
+    item('pending_octopus', '待補金額八達通清零', pendingOctopus.length, 'ledger_review'),
+    item('pending_aa', 'AA 待收已處理或確認保留', pendingAa.length, 'analytics_aa', true),
+    item('statements_reconciled', '本月信用卡結單已對帳', unreconciled.length, 'analytics_statements'),
+    item('statements_paid', '到期結單已還款', unpaidDue.length, 'analytics_statements'),
+    item('recurring_logged', '固定支出／投資已全部入帳', missingRecurring.length, 'analytics_recurring'),
+    item('budget_reviewed', '預算超支分類已查看', overBudget.length, 'overview_budget', true),
+    item('backup_recent', '最近 30 日內有完整備份', backupStale ? 1 : 0, 'settings_backup')
+  ];
+  items[2].done = pendingAa.length === 0 || items[2].manualDone;
+  items[6].done = overBudget.length === 0 || items[6].manualDone;
+  return {
+    yearMonth: yearMonth,
+    referenceDate: referenceDate,
+    items: items,
+    completedCount: items.filter(function (entry) { return entry.done; }).length,
+    totalCount: items.length,
+    completionPct: items.length ? Math.round((items.filter(function (entry) { return entry.done; }).length / items.length) * 100) : 100,
+    complete: items.every(function (entry) { return entry.done; }),
+    lastBackupAt: lastBackupAt,
+    backupAgeDays: backupAgeDays
+  };
+}
+
   return {
     FALLBACK_FX_RATES: FALLBACK_FX_RATES,
     SUPPORTED_CURRENCY_CODES: SUPPORTED_CURRENCY_CODES,
@@ -1127,7 +2552,26 @@ function computeAutomationHealth(input) {
     isTrashPurgeEligible: isTrashPurgeEligible,
     formatClassificationMeta: formatClassificationMeta,
     buildAuditDiff: buildAuditDiff,
-    computeAutomationHealth: computeAutomationHealth
+    computeAutomationHealth: computeAutomationHealth,
+    parseCategoryAllocations: parseCategoryAllocations,
+    normalizeCategoryAllocations: normalizeCategoryAllocations,
+    categoryContributionBreakdown: categoryContributionBreakdown,
+    filterTransactions: filterTransactions,
+    summarizeFilteredTransactions: summarizeFilteredTransactions,
+    refundSummaryForTransaction: refundSummaryForTransaction,
+    backupChecksum: backupChecksum,
+    sanitizeBackupValue: sanitizeBackupValue,
+    buildBackupPayload: buildBackupPayload,
+    validateBackupPayload: validateBackupPayload,
+    planRestore: planRestore,
+    parseCsvText: parseCsvText,
+    detectCsvMapping: detectCsvMapping,
+    planCsvImport: planCsvImport,
+    computeBudgetPace: computeBudgetPace,
+    computeCashFlowForecast: computeCashFlowForecast,
+    generateStatementCycles: generateStatementCycles,
+    computeStatementSummary: computeStatementSummary,
+    computeMonthCloseChecklist: computeMonthCloseChecklist
   };
 })();
 /* ==== END SHARED CORE ==== */
@@ -1143,6 +2587,8 @@ function setupSpreadsheet() {
   ensureColumns_(ss.getSheetByName(SHEETS.AUTOMATION_EVENTS), AUTOMATION_EVENT_HEADERS, '#155E75');
   ensureSheet_(ss, SHEETS.AUDIT_LOG, AUDIT_LOG_HEADERS, '#713F12');
   ensureColumns_(ss.getSheetByName(SHEETS.AUDIT_LOG), AUDIT_LOG_HEADERS, '#713F12');
+  ensureSheet_(ss, SHEETS.STATEMENTS, STATEMENT_HEADERS, '#7C3AED');
+  ensureColumns_(ss.getSheetByName(SHEETS.STATEMENTS), STATEMENT_HEADERS, '#7C3AED');
 
   const ruleHeaders = [
     'id', 'pattern', 'match_type', 'category', 'type', 'normalized_name', 'hit_count', 'updated_at'
@@ -1318,6 +2764,10 @@ function ensureTrustFoundation_() {
   ensureColumns_(eventSheet, AUTOMATION_EVENT_HEADERS, '#155E75');
   const auditSheet = ensureSheet_(ss, SHEETS.AUDIT_LOG, AUDIT_LOG_HEADERS, '#713F12');
   ensureColumns_(auditSheet, AUDIT_LOG_HEADERS, '#713F12');
+  const statementSheet = ensureSheet_(ss, SHEETS.STATEMENTS, STATEMENT_HEADERS, '#7C3AED');
+  ensureColumns_(statementSheet, STATEMENT_HEADERS, '#7C3AED');
+  const settingsSheet = ensureSheet_(ss, SHEETS.SETTINGS, ['key', 'value'], '#1E293B');
+  ensureColumns_(settingsSheet, ['key', 'value'], '#1E293B');
   TRUST_FOUNDATION_READY_ = true;
 }
 
@@ -1716,7 +3166,7 @@ function getBootstrapCache_(cacheKey) {
     const cache = CacheService.getScriptCache();
     const ver = cache.get('boot_v');
     if (!ver) return null;
-    const prefix = 'boot_m61_' + ver + '_' + cacheKey + '_';
+    const prefix = 'boot_m65_' + ver + '_' + cacheKey + '_';
     const count = Number(cache.get(prefix + 'n')) || 0;
     if (count <= 0) return null;
     const parts = [];
@@ -1745,7 +3195,7 @@ function setBootstrapCache_(cacheKey, obj) {
       chunks.push(raw.slice(i, i + BOOTSTRAP_CACHE_CHUNK_SIZE));
     }
     if (!chunks.length || chunks.length > 25) return;
-    const prefix = 'boot_m61_' + ver + '_' + cacheKey + '_';
+    const prefix = 'boot_m65_' + ver + '_' + cacheKey + '_';
     for (let i = 0; i < chunks.length; i++) {
       cache.put(prefix + i, chunks[i], BOOTSTRAP_CACHE_TTL);
     }
@@ -1784,6 +3234,11 @@ function buildBootstrapPayload_(payload) {
     cached.automationHealth = freshHealth.health;
     cached.trashCount = freshHealth.trashCount;
     cached.lastSync = getSetting_('last_gmail_sync');
+    cached.statements = listStatements_({}).statements;
+    cached.lastBackupAt = getSetting_('last_backup_at');
+    cached.savedViews = getSavedViews_();
+    cached.monthCloseChecks = getMonthCloseChecks_();
+    cached.capabilities = getCapabilities_();
     return cached;
   }
 
@@ -1809,6 +3264,10 @@ function buildBootstrapPayload_(payload) {
     defaultTripTag: String(getSetting_('default_trip_tag') || ''),
     taxReserve: getTaxReserveConfig_(),
     notifications: getNotificationSettingsSummary_(),
+    statements: listStatements_({}).statements,
+    lastBackupAt: getSetting_('last_backup_at'),
+    savedViews: getSavedViews_(),
+    monthCloseChecks: getMonthCloseChecks_(),
     lastSync: getSetting_('last_gmail_sync'),
     fxRates: getFxRatesMap_(),
     capabilities: getCapabilities_()
@@ -1851,11 +3310,11 @@ function routeAction_(action, payload, tokenScope) {
     case 'addTransaction':
       return addManualTransaction_(payload);
     case 'updateTransaction':
-      return updateTransactionById_(payload.id, payload.updates || {}, !!payload.learnRule, { actor: 'user', action: payload.auditAction || 'update_transaction', label: payload.undoLabel || '復原修改' });
+      return updateTransactionById_(payload.id, payload.updates || {}, !!payload.learnRule, { actor: 'user', action: payload.auditAction || 'update_transaction', label: payload.undoLabel || '復原修改', expectedRowVersion: payload.expectedRowVersion, clientMutationId: payload.clientMutationId });
     case 'batchUpdateTransactions':
       return batchUpdateTransactions_(payload.ids || [], payload.updates || {}, !!payload.learnRule, { actor: 'user', action: payload.auditAction || 'batch_update_transactions', label: payload.undoLabel || '復原批量修改' });
     case 'deleteTransaction':
-      return deleteTransaction_(payload.id);
+      return deleteTransaction_(payload.id, payload || {});
     case 'restoreTransactions':
       return restoreTransactions_(payload.ids || (payload.id ? [payload.id] : []));
     case 'listTrash':
@@ -1894,6 +3353,32 @@ function routeAction_(action, payload, tokenScope) {
       invalidateBootstrapCache_();
       return { ok: true, taxReserve: nextCfg };
     }
+    case 'exportBackup':
+      return exportBackup_(payload || {});
+    case 'previewRestore':
+      return previewRestore_(payload || {});
+    case 'applyRestore':
+      return applyRestore_(payload || {});
+    case 'previewImport':
+      return previewImport_(payload || {});
+    case 'applyImport':
+      return applyImport_(payload || {});
+    case 'listStatements':
+      return listStatements_(payload || {});
+    case 'saveStatement':
+      return saveStatement_(payload || {});
+    case 'createStatementAdjustment':
+      return createStatementAdjustment_(payload || {});
+    case 'mergeTransactions':
+      return mergeTransactions_(payload || {});
+    case 'unmergeTransaction':
+      return unmergeTransaction_(payload || {});
+    case 'linkRefund':
+      return linkRefund_(payload || {});
+    case 'saveSavedViews':
+      return saveSavedViews_(payload || {});
+    case 'saveMonthCloseCheck':
+      return saveMonthCloseCheck_(payload || {});
     case 'settleSplit':
       return settleSplit_(payload || {});
     case 'saveRule':
@@ -2103,7 +3588,7 @@ function processIncomingTransactionInternal_(payload) {
     const dateStr = formatDateHkt_(tsDate);
 
     const incoming = {
-      id: 'tx_' + Utilities.getUuid().slice(0, 8),
+      id: String(payload.id || ('tx_' + Utilities.getUuid().slice(0, 8))),
       timestamp: ts,
       date: dateStr,
       source: parsed.source || 'manual',
@@ -2329,7 +3814,27 @@ function processIncomingTransaction_(payload) {
 function addManualTransactionInternal_(payload) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   ensureColumns_(ss.getSheetByName(SHEETS.TX), TX_REQUIRED_HEADERS, '#0F172A');
-  const fx = convertToHkd_(payload.amount_orig || 0, payload.currency || 'HKD');
+  if (payload.client_mutation_id) {
+    const existingMutation = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_).filter(function (tx) {
+      return String(tx.client_mutation_id || '') === String(payload.client_mutation_id);
+    })[0];
+    if (existingMutation) {
+      return { ok: true, transaction: existingMutation, idempotent: true };
+    }
+  }
+  if (payload.id) {
+    const existingById = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_).filter(function (tx) {
+      return String(tx.id || '') === String(payload.id);
+    })[0];
+    if (existingById) return { ok: true, transaction: existingById, idempotent: true };
+  }
+  const converted = convertToHkd_(payload.amount_orig || 0, payload.currency || 'HKD');
+  const fx = payload.amount_hkd !== undefined && payload.amount_hkd !== null && payload.amount_hkd !== ''
+    ? {
+        amount_hkd: Math.round(Math.abs(Number(payload.amount_hkd) || 0) * 100) / 100,
+        fx_rate: payload.fx_rate !== undefined ? Number(payload.fx_rate) || converted.fx_rate : converted.fx_rate
+      }
+    : converted;
   const rec = Math.min(fx.amount_hkd, Math.max(0, Number(payload.recovered_hkd) || 0));
   const splitExpected = Math.round(Math.max(0, Number(payload.split_expected_hkd) || 0) * 100) / 100;
   const tsDate = payload.timestamp ? new Date(payload.timestamp) : new Date();
@@ -2342,7 +3847,7 @@ function addManualTransactionInternal_(payload) {
     source: payload.source || 'manual',
     type: payload.type || 'expense',
     merchant: payload.merchant || '手動記帳',
-    merchant_raw: payload.merchant || '',
+    merchant_raw: payload.merchant_raw || payload.merchant || '',
     category: payload.type === 'income' ? '收入' : (payload.type === 'transfer' ? '內部轉帳' : (payload.type === 'investment' ? '投資儲蓄' : (payload.category || '其他'))),
     amount_orig: Number(payload.amount_orig) || 0,
     currency: payload.currency || 'HKD',
@@ -2351,7 +3856,7 @@ function addManualTransactionInternal_(payload) {
     my_share_hkd: Math.round((fx.amount_hkd - rec) * 100) / 100,
     recovered_hkd: rec,
     payment_method: payload.payment_method || '手動補記',
-    status: 'verified',
+    status: payload.status || 'verified',
     note: payload.note || '',
     dedup_key: dateStr + '_' + fx.amount_hkd.toFixed(2),
     source_ref: payload.source_ref || '',
@@ -2373,13 +3878,21 @@ function addManualTransactionInternal_(payload) {
     attachment_refs_json: String(payload.attachment_refs_json || ''),
     client_mutation_id: String(payload.client_mutation_id || '')
   };
+  if (tx.category_allocations_json) {
+    const allocationCheck = SharedCore.normalizeCategoryAllocations(tx.category_allocations_json, tx.amount_hkd, tx.category);
+    if (!allocationCheck.valid) {
+      throw new Error('分類分配總額必須等於交易總額（尚差 HK$' + allocationCheck.remaining.toFixed(2) + '）');
+    }
+    tx.category_allocations_json = JSON.stringify(allocationCheck.allocations);
+    tx.category = allocationCheck.allocations[0].category;
+  }
   appendObject_(SHEETS.TX, tx);
   recordAuditEntries_([{
     actor: tx.source === 'recurring' ? 'system' : 'user',
     action: 'create_transaction',
     entity_type: 'transaction',
     entity_id: tx.id,
-    action_group_id: makeActionGroupId_(),
+    action_group_id: payload.audit_action_group_id || makeActionGroupId_(),
     before: {},
     after: {
       merchant: tx.merchant,
@@ -2911,6 +4424,10 @@ function runDailyRecurringCheckInternal_() {
         continue;
       }
 
+      if (r.type === 'income') {
+        // Fixed income is forecast-only: never auto-create confirmed income.
+        continue;
+      }
       const targetDay = Math.min(Number(r.day_of_month) || 1, lastDayOfMonth);
       if (todayDay < targetDay) continue;
 
@@ -2967,6 +4484,7 @@ function runDailyRecurringCheck() {
   });
   try {
     const result = runDailyRecurringCheckInternal_() || { added: 0, skipped: 0 };
+    try { checkAndNotifyStatementReminders_(); } catch (reminderErr) { console.error('Statement reminder error:', reminderErr.message); }
     recordAutomationEvent_({
       source: 'recurring',
       event_type: 'sync_completed',
@@ -3266,6 +4784,9 @@ function getCapabilities_() {
     hasGemini: Boolean(String(props.getProperty('GEMINI_API_KEY') || '').trim()),
     hasIngestToken: Boolean(String(props.getProperty('INGEST_TOKEN') || '').trim()),
     trustFoundation: true,
+    milestone65: true,
+    backupSchemaVersion: 2,
+    receiptAttachmentsEnabled: false,
     currencies: SharedCore.SUPPORTED_CURRENCY_CODES
   };
 }
@@ -3580,8 +5101,25 @@ function updateTransactionById_(id, updates, learnRule, options) {
         currentRaw[h] = normalizeSheetCell_(h, data[r][idx], ssTz);
       });
       const current = normalizeTransactionForOutput_(currentRaw);
+      const earlyOptions = options || {};
+      const mutationId = String(earlyOptions.clientMutationId || (updates && updates.client_mutation_id) || '');
+      if (mutationId && String(current.client_mutation_id || '') === mutationId) {
+        return {
+          ok: true,
+          transaction: current,
+          rules: readObjects_(SHEETS.RULES),
+          undo: null,
+          idempotent: true
+        };
+      }
       if (SharedCore.isDeletedTransaction(current)) {
         throw new Error('此帳目已在回收桶，請先還原再編輯');
+      }
+      if (earlyOptions.expectedRowVersion !== undefined && earlyOptions.expectedRowVersion !== null && earlyOptions.expectedRowVersion !== '' &&
+          Number(earlyOptions.expectedRowVersion) !== Number(current.row_version || 1)) {
+        const conflictError = new Error('CONFLICT: 帳目已在其他裝置修改（目前版本 ' + current.row_version + '）');
+        conflictError.code = 'ROW_VERSION_CONFLICT';
+        throw conflictError;
       }
       const nextStatus = (updates && updates.status !== undefined && updates.status !== '')
         ? updates.status
@@ -3605,6 +5143,25 @@ function updateTransactionById_(id, updates, learnRule, options) {
       merged.linked_tx_id = String(merged.linked_tx_id || '').trim();
       merged.tags = SharedCore.normalizeTagsString(merged.tags || '');
       merged.split_expected_hkd = Math.round(Math.max(0, Number(merged.split_expected_hkd) || 0) * 100) / 100;
+      if (mutationId) merged.client_mutation_id = mutationId;
+      if (merged.category_allocations_json) {
+        let allocationCheck = SharedCore.normalizeCategoryAllocations(merged.category_allocations_json, gross, merged.category);
+        if (!allocationCheck.valid && updates.category_allocations_json === undefined && allocationCheck.totalAllocated > 0) {
+          const scale = gross / allocationCheck.totalAllocated;
+          const scaled = allocationCheck.allocations.map(function (item) {
+            return { category: item.category, amount_hkd: Math.round(item.amount_hkd * scale * 100) / 100 };
+          });
+          const scaledTotal = scaled.reduce(function (sum, item) { return sum + item.amount_hkd; }, 0);
+          if (scaled.length) scaled[scaled.length - 1].amount_hkd = Math.round((scaled[scaled.length - 1].amount_hkd + gross - scaledTotal) * 100) / 100;
+          merged.category_allocations_json = JSON.stringify(scaled);
+          allocationCheck = SharedCore.normalizeCategoryAllocations(merged.category_allocations_json, gross, merged.category);
+        }
+        if (!allocationCheck.valid) {
+          throw new Error('分類分配總額必須等於交易總額（尚差 HK$' + allocationCheck.remaining.toFixed(2) + '）');
+        }
+        merged.category_allocations_json = JSON.stringify(allocationCheck.allocations);
+        if (allocationCheck.allocations.length) merged.category = allocationCheck.allocations[0].category;
+      }
       const updateOptions = options || {};
       if (
         updateOptions.actor === 'user' &&
@@ -3651,7 +5208,7 @@ function updateTransactionById_(id, updates, learnRule, options) {
   throw new Error('找不到帳目 ID: ' + id);
 }
 
-function softDeleteTransactions_(ids, actor) {
+function softDeleteTransactions_(ids, actor, options) {
   const cleanIds = Array.from(new Set((Array.isArray(ids) ? ids : [ids]).map(function (id) {
     return String(id || '').trim();
   }).filter(Boolean)));
@@ -3685,10 +5242,20 @@ function softDeleteTransactions_(ids, actor) {
         beforeRaw[header] = normalizeSheetCell_(header, data[r][idx], ssTz);
       });
       const before = normalizeTransactionForOutput_(beforeRaw);
+      const deleteOptions = options || {};
+      if (deleteOptions.clientMutationId && String(before.client_mutation_id || '') === String(deleteOptions.clientMutationId) && SharedCore.isDeletedTransaction(before)) {
+        deletedTransactions.push(before);
+        continue;
+      }
       if (SharedCore.isDeletedTransaction(before)) continue;
+      if (deleteOptions.expectedRowVersion !== undefined && deleteOptions.expectedRowVersion !== null && deleteOptions.expectedRowVersion !== '' &&
+          Number(deleteOptions.expectedRowVersion) !== Number(before.row_version || 1)) {
+        throw new Error('CONFLICT: 帳目已在其他裝置修改（目前版本 ' + before.row_version + '）');
+      }
       const after = Object.assign({}, before, {
         deleted_at: deletedAt,
-        deleted_by: actor || 'user'
+        deleted_by: actor || 'user',
+        client_mutation_id: deleteOptions.clientMutationId || before.client_mutation_id || ''
       });
       touchTransactionMetadata_(before, after, deletedAt);
       const rowVals = headers.map(function (header) { return after[header] !== undefined ? after[header] : ''; });
@@ -3716,8 +5283,12 @@ function softDeleteTransactions_(ids, actor) {
   }
 }
 
-function deleteTransaction_(id) {
-  return softDeleteTransactions_([id], 'user');
+function deleteTransaction_(id, payload) {
+  const opts = payload || {};
+  return softDeleteTransactions_([id], 'user', {
+    clientMutationId: opts.clientMutationId || opts.client_mutation_id || '',
+    expectedRowVersion: opts.expectedRowVersion
+  });
 }
 
 function restoreTransactions_(ids) {
@@ -3958,7 +5529,7 @@ function revertActionGroup_(payload) {
       });
 
       let restored;
-      if (entry.action === 'create_transaction' && !Object.keys(entry.before).length) {
+      if (['create_transaction', 'import_transactions', 'statement_adjustment'].indexOf(entry.action) !== -1 && Object.keys(entry.before).every(function (field) { return entry.before[field] === '' || entry.before[field] === null || entry.before[field] === undefined; })) {
         restored = Object.assign({}, current, {
           deleted_at: nowHkt_(),
           deleted_by: 'undo_create'
@@ -4292,6 +5863,812 @@ function replaceCategories_(list) {
   return getCategoriesList_();
 }
 
+/* ==================== Milestone 6.2-6.5 Backend ==================== */
+
+function getJsonSetting_(key, fallback) {
+  const raw = getSetting_(key);
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed === null || parsed === undefined ? fallback : parsed;
+  } catch (e) {
+    return fallback;
+  }
+}
+
+function setJsonSetting_(key, value) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  ensureSheet_(ss, SHEETS.SETTINGS, ['key', 'value'], '#1E293B');
+  setSetting_(key, JSON.stringify(value || {}));
+}
+
+function getSavedViews_() {
+  const views = getJsonSetting_('saved_views_json', []);
+  return Array.isArray(views) ? views.slice(0, 50) : [];
+}
+
+function saveSavedViews_(payload) {
+  const incoming = Array.isArray(payload && payload.savedViews) ? payload.savedViews : [];
+  const clean = incoming.slice(0, 50).map(function (view, idx) {
+    return {
+      id: String((view && view.id) || ('view_' + Utilities.getUuid().slice(0, 8))),
+      name: String((view && view.name) || ('檢視 ' + (idx + 1))).slice(0, 80),
+      filters: SharedCore.sanitizeBackupValue((view && view.filters) || {}),
+      created_at: String((view && view.created_at) || nowHkt_()),
+      updated_at: nowHkt_()
+    };
+  });
+  setJsonSetting_('saved_views_json', clean);
+  invalidateBootstrapCache_();
+  return { ok: true, savedViews: clean };
+}
+
+function getMonthCloseChecks_() {
+  const checks = getJsonSetting_('month_close_checks_json', {});
+  return checks && typeof checks === 'object' && !Array.isArray(checks) ? checks : {};
+}
+
+function saveMonthCloseCheck_(payload) {
+  const opts = payload || {};
+  const yearMonth = String(opts.yearMonth || '').slice(0, 7);
+  const itemId = String(opts.itemId || '').trim();
+  if (!/^\d{4}-\d{2}$/.test(yearMonth) || !itemId) throw new Error('缺少月份或結算項目');
+  const checks = getMonthCloseChecks_();
+  const key = yearMonth + ':' + itemId;
+  if (opts.done) {
+    checks[key] = { done: true, completed_at: nowHkt_() };
+  } else {
+    delete checks[key];
+  }
+  setJsonSetting_('month_close_checks_json', checks);
+  invalidateBootstrapCache_();
+  return { ok: true, monthCloseChecks: checks };
+}
+
+function sheetHeadersFor_(sheetName) {
+  if (sheetName === SHEETS.TX) return TX_REQUIRED_HEADERS;
+  if (sheetName === SHEETS.STATEMENTS) return STATEMENT_HEADERS;
+  if (sheetName === SHEETS.ACCOUNTS) return ACCOUNT_HEADERS;
+  if (sheetName === SHEETS.CATEGORIES) return CATEGORY_HEADERS;
+  if (sheetName === SHEETS.RULES) return ['id', 'pattern', 'match_type', 'category', 'type', 'normalized_name', 'hit_count', 'updated_at'];
+  if (sheetName === SHEETS.BUDGETS) return ['category', 'monthly_limit_hkd', 'alert_threshold_pct'];
+  if (sheetName === SHEETS.RECURRING) return ['id', 'name', 'day_of_month', 'amount', 'currency', 'category', 'type', 'payment_method', 'active', 'last_run_ym'];
+  if (sheetName === SHEETS.AUDIT_LOG) return AUDIT_LOG_HEADERS;
+  if (sheetName === SHEETS.AUTOMATION_EVENTS) return AUTOMATION_EVENT_HEADERS;
+  return ['key', 'value'];
+}
+
+function ensureDataSheet_(sheetName) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const headers = sheetHeadersFor_(sheetName);
+  const sheet = ensureSheet_(ss, sheetName, headers, '#334155');
+  const actualHeaders = ensureColumns_(sheet, headers, '#334155');
+  return { sheet: sheet, headers: actualHeaders };
+}
+
+function appendSheetObjects_(sheetName, objects) {
+  const list = Array.isArray(objects) ? objects : [];
+  if (!list.length) return 0;
+  const ensured = ensureDataSheet_(sheetName);
+  const sheet = ensured.sheet;
+  const headers = ensured.headers;
+  const values = list.map(function (obj) {
+    return headers.map(function (header) { return obj && obj[header] !== undefined ? obj[header] : ''; });
+  });
+  sheet.getRange(sheet.getLastRow() + 1, 1, values.length, headers.length).setValues(values);
+  return values.length;
+}
+
+function replaceSheetObjects_(sheetName, objects) {
+  const list = Array.isArray(objects) ? objects : [];
+  const ensured = ensureDataSheet_(sheetName);
+  const sheet = ensured.sheet;
+  const headers = ensured.headers;
+  const oldLastRow = sheet.getLastRow();
+  if (oldLastRow > 1) {
+    sheet.getRange(2, 1, oldLastRow - 1, headers.length).clearContent();
+  }
+  if (list.length) {
+    const values = list.map(function (obj) {
+      return headers.map(function (header) { return obj && obj[header] !== undefined ? obj[header] : ''; });
+    });
+    sheet.getRange(2, 1, values.length, headers.length).setValues(values);
+    if (oldLastRow - 1 > values.length) {
+      sheet.deleteRows(values.length + 2, (oldLastRow - 1) - values.length);
+    }
+  } else if (oldLastRow > 1) {
+    sheet.deleteRows(2, oldLastRow - 1);
+  }
+  return list.length;
+}
+
+function normalizeStatement_(statement) {
+  const src = statement || {};
+  return {
+    id: String(src.id || ''),
+    account_id: String(src.account_id || ''),
+    cycle_start_date: String(src.cycle_start_date || '').slice(0, 10),
+    cycle_end_date: String(src.cycle_end_date || '').slice(0, 10),
+    statement_date: String(src.statement_date || src.cycle_end_date || '').slice(0, 10),
+    due_date: String(src.due_date || '').slice(0, 10),
+    statement_total_hkd: src.statement_total_hkd === '' || src.statement_total_hkd === null || src.statement_total_hkd === undefined
+      ? '' : Math.round(Number(src.statement_total_hkd) * 100) / 100,
+    recorded_total_hkd: src.recorded_total_hkd === '' || src.recorded_total_hkd === null || src.recorded_total_hkd === undefined
+      ? '' : Math.round(Number(src.recorded_total_hkd) * 100) / 100,
+    difference_hkd: src.difference_hkd === '' || src.difference_hkd === null || src.difference_hkd === undefined
+      ? '' : Math.round(Number(src.difference_hkd) * 100) / 100,
+    status: String(src.status || 'open'),
+    paid_at: String(src.paid_at || ''),
+    paid_tx_id: String(src.paid_tx_id || ''),
+    reconciled_at: String(src.reconciled_at || ''),
+    note: String(src.note || ''),
+    created_at: String(src.created_at || ''),
+    updated_at: String(src.updated_at || '')
+  };
+}
+
+function readStatements_() {
+  ensureTrustFoundation_();
+  return readObjects_(SHEETS.STATEMENTS).map(normalizeStatement_).filter(function (statement) {
+    return statement.id && statement.account_id;
+  });
+}
+
+function listStatements_(payload) {
+  ensureTrustFoundation_();
+  const accounts = getAccountsList_();
+  const transactions = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+  const referenceDate = payload && payload.referenceDate
+    ? String(payload.referenceDate).slice(0, 10)
+    : Utilities.formatDate(new Date(), 'Asia/Hong_Kong', 'yyyy-MM-dd');
+  const statements = SharedCore.generateStatementCycles(accounts, readStatements_(), transactions, referenceDate)
+    .map(function (statement) {
+      const summary = SharedCore.computeStatementSummary(statement, transactions, accounts, referenceDate);
+      return Object.assign({}, normalizeStatement_(statement), {
+        recorded_total_hkd: summary.recordedTotalHkd,
+        difference_hkd: summary.differenceHkd === null ? '' : summary.differenceHkd,
+        status: summary.status,
+        summary: summary
+      });
+    });
+  return { ok: true, statements: statements, referenceDate: referenceDate };
+}
+
+function saveStatement_(payload) {
+  const opts = payload || {};
+  const incoming = normalizeStatement_(opts.statement || opts);
+  if (!incoming.account_id || !incoming.cycle_start_date || !incoming.cycle_end_date) {
+    throw new Error('結單缺少帳戶或週期日期');
+  }
+  if (!incoming.id) {
+    incoming.id = 'stmt_' + incoming.account_id.replace(/[^a-zA-Z0-9_-]/g, '_') + '_' + incoming.cycle_end_date.replace(/-/g, '');
+  }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    ensureTrustFoundation_();
+    const accounts = getAccountsList_();
+    const account = accounts.filter(function (acc) { return String(acc.id || acc.name) === incoming.account_id; })[0];
+    if (!account) throw new Error('找不到結單帳戶');
+    const transactions = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+    if (incoming.paid_tx_id) {
+      const paidTx = transactions.filter(function (tx) { return String(tx.id) === incoming.paid_tx_id; })[0];
+      if (!paidTx) throw new Error('找不到還款交易');
+      if (paidTx.type !== 'transfer') throw new Error('還款連結必須是內部轉帳／還款交易，避免重複計入消費');
+    }
+    const existingList = readStatements_();
+    const existing = existingList.filter(function (statement) { return statement.id === incoming.id; })[0] || null;
+    const summary = SharedCore.computeStatementSummary(incoming, transactions, accounts);
+    incoming.recorded_total_hkd = summary.recordedTotalHkd;
+    incoming.difference_hkd = summary.differenceHkd === null ? '' : summary.differenceHkd;
+    if (opts.markPaid) {
+      incoming.status = 'paid';
+      incoming.paid_at = incoming.paid_at || nowHkt_();
+    } else if (opts.markReconciled) {
+      incoming.status = 'reconciled';
+      incoming.reconciled_at = incoming.reconciled_at || nowHkt_();
+    } else {
+      incoming.status = summary.status;
+      if (incoming.status === 'reconciled' && !incoming.reconciled_at) incoming.reconciled_at = nowHkt_();
+    }
+    incoming.created_at = existing && existing.created_at ? existing.created_at : (incoming.created_at || nowHkt_());
+    incoming.updated_at = nowHkt_();
+    const nextList = existingList.filter(function (statement) { return statement.id !== incoming.id; });
+    nextList.push(incoming);
+    replaceSheetObjects_(SHEETS.STATEMENTS, nextList);
+    recordAuditEntries_([{
+      actor: 'user',
+      action: 'save_statement',
+      entity_type: 'statement',
+      entity_id: incoming.id,
+      action_group_id: makeActionGroupId_(),
+      before: existing || {},
+      after: incoming,
+      details: { message: '儲存信用卡結單對帳' }
+    }]);
+    invalidateBootstrapCache_();
+    const savedSummary = SharedCore.computeStatementSummary(incoming, transactions, accounts);
+    return {
+      ok: true,
+      statement: Object.assign({}, incoming, { summary: savedSummary }),
+      statements: listStatements_({}).statements
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function createStatementAdjustment_(payload) {
+  const opts = payload || {};
+  const statementId = String(opts.statementId || '').trim();
+  const reason = String(opts.reason || '').trim();
+  if (!statementId) throw new Error('缺少結單 ID');
+  if (!reason) throw new Error('請填寫對帳調整原因');
+  const listed = listStatements_({}).statements;
+  const statement = listed.filter(function (item) { return item.id === statementId; })[0];
+  if (!statement) throw new Error('找不到結單');
+  const summary = statement.summary || SharedCore.computeStatementSummary(statement, readObjects_(SHEETS.TX), getAccountsList_());
+  if (summary.differenceHkd === null || Math.abs(summary.differenceHkd) <= 0.01) {
+    throw new Error('結單差額為零，無需調整');
+  }
+  const account = getAccountsList_().filter(function (acc) {
+    return String(acc.id || acc.name) === String(statement.account_id);
+  })[0];
+  const diff = summary.differenceHkd;
+  const result = addManualTransaction_({
+    date: statement.cycle_end_date,
+    timestamp: statement.cycle_end_date + 'T12:00:00+08:00',
+    source: 'statement_adjustment',
+    type: diff > 0 ? 'expense' : 'refund',
+    merchant: (account ? account.name : '信用卡') + ' 對帳調整',
+    merchant_raw: 'Statement adjustment ' + statement.id,
+    category: '其他',
+    amount_orig: Math.abs(diff),
+    amount_hkd: Math.abs(diff),
+    currency: 'HKD',
+    payment_method: account ? account.name : '信用卡',
+    status: 'verified',
+    note: '[對帳調整] ' + reason + ' · 結單 ' + statement.id,
+    source_ref: 'statement-adjustment:' + statement.id + ':' + Utilities.getUuid().slice(0, 8),
+    classification_source: 'manual',
+    classification_confidence: 1,
+    classification_reason: '用戶確認結單對帳調整'
+  });
+  return {
+    ok: true,
+    transaction: result.transaction,
+    statements: listStatements_({}).statements
+  };
+}
+
+function collectBackupData_(options) {
+  ensureTrustFoundation_();
+  const opts = options || {};
+  const notifications = getNotificationSettingsSummary_();
+  return {
+    transactions: readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_),
+    merchantRules: readObjects_(SHEETS.RULES),
+    budgets: readObjects_(SHEETS.BUDGETS),
+    recurring: readObjects_(SHEETS.RECURRING),
+    accounts: getAccountsList_(),
+    categories: getCategoriesList_(),
+    statements: readStatements_(),
+    savedViews: opts.savedViews && Array.isArray(opts.savedViews) ? opts.savedViews : getSavedViews_(),
+    auditLog: opts.includeAuditLog ? readRecentObjects_(SHEETS.AUDIT_LOG, 2000) : [],
+    settings: {
+      defaultTripTag: String(getSetting_('default_trip_tag') || ''),
+      taxReserve: getTaxReserveConfig_(),
+      notifications: {
+        enabled: Boolean(notifications.enabled),
+        scope: notifications.scope,
+        skipTransfers: notifications.skipTransfers !== false,
+        budgetAlertEnabled: Boolean(notifications.budgetAlertEnabled),
+        statementReminderEnabled: Boolean(notifications.statementReminderEnabled)
+      },
+      monthCloseChecks: getMonthCloseChecks_()
+    }
+  };
+}
+
+function exportBackup_(payload) {
+  const opts = payload || {};
+  const exportedAt = nowHkt_();
+  const backup = SharedCore.buildBackupPayload(collectBackupData_(opts), {
+    includeTrash: opts.includeTrash !== false,
+    includeAuditLog: opts.includeAuditLog === true,
+    exportedAt: exportedAt,
+    milestone: '6.5',
+    frontendCache: 'auto-ledger-v18'
+  });
+  setSetting_('last_backup_at', exportedAt);
+  setSetting_('last_backup_transaction_count', String(backup.counts.transactions || 0));
+  invalidateBootstrapCache_();
+  recordAutomationEvent_({
+    source: 'manual',
+    event_type: 'sync_completed',
+    status: 'success',
+    added_count: backup.counts.transactions || 0,
+    details: { stage: 'backup_exported', count: backup.counts.transactions || 0 }
+  });
+  return { ok: true, backup: backup, lastBackupAt: exportedAt };
+}
+
+function previewRestore_(payload) {
+  const opts = payload || {};
+  const backup = opts.backup || opts;
+  const current = collectBackupData_({ includeAuditLog: false });
+  const plan = SharedCore.planRestore(current, backup, opts.mode || 'merge');
+  return { ok: true, preview: plan };
+}
+
+function restoreCollectionKey_(collection, item) {
+  if (!item) return '';
+  if (collection === 'transactions') return item.id ? 'id:' + item.id : item.source_ref ? 'ref:' + item.source_ref : item.client_mutation_id ? 'mutation:' + item.client_mutation_id : '';
+  if (collection === 'budgets') return item.category ? 'category:' + item.category : '';
+  if (collection === 'categories') return item.id || item.label ? 'category:' + (item.id || item.label) : '';
+  if (collection === 'merchantRules') return item.id ? 'id:' + item.id : item.pattern ? 'pattern:' + String(item.pattern).toLowerCase() : '';
+  if (item.id) return 'id:' + item.id;
+  if (item.name) return 'name:' + String(item.name).toLowerCase();
+  return '';
+}
+
+function applyRestoreSettings_(settings, mode) {
+  const incoming = settings || {};
+  const completed = [];
+  if (incoming.defaultTripTag !== undefined) {
+    setSetting_('default_trip_tag', SharedCore.normalizeTagsString(incoming.defaultTripTag || ''));
+    completed.push('defaultTripTag');
+  }
+  if (incoming.taxReserve !== undefined) {
+    setSetting_('tax_reserve_json', JSON.stringify(SharedCore.normalizeTaxReserveConfig(incoming.taxReserve)));
+    completed.push('taxReserve');
+  }
+  if (incoming.monthCloseChecks && typeof incoming.monthCloseChecks === 'object') {
+    const nextChecks = mode === 'replace'
+      ? incoming.monthCloseChecks
+      : Object.assign({}, getMonthCloseChecks_(), incoming.monthCloseChecks);
+    setJsonSetting_('month_close_checks_json', nextChecks);
+    completed.push('monthCloseChecks');
+  }
+  if (incoming.notifications && typeof incoming.notifications === 'object') {
+    const props = PropertiesService.getScriptProperties();
+    const updates = {};
+    if (incoming.notifications.scope !== undefined) updates[TG_PROPS.SCOPE] = incoming.notifications.scope === 'review_only' ? 'review_only' : 'all';
+    if (incoming.notifications.skipTransfers !== undefined) updates[TG_PROPS.SKIP_TRANSFERS] = incoming.notifications.skipTransfers ? 'true' : 'false';
+    // Enabled/budget/statement flags are preferences only; credentials are never restored.
+    if (incoming.notifications.enabled !== undefined) updates[TG_PROPS.ENABLED] = incoming.notifications.enabled ? 'true' : 'false';
+    if (incoming.notifications.budgetAlertEnabled !== undefined) updates[TG_PROPS.BUDGET_ALERT_ENABLED] = incoming.notifications.budgetAlertEnabled ? 'true' : 'false';
+    if (incoming.notifications.statementReminderEnabled !== undefined) updates[TG_PROPS.STATEMENT_REMINDER_ENABLED] = incoming.notifications.statementReminderEnabled ? 'true' : 'false';
+    if (Object.keys(updates).length) props.setProperties(updates);
+    completed.push('notifications');
+  }
+  return completed;
+}
+
+function applyRestore_(payload) {
+  const opts = payload || {};
+  const backup = opts.backup || {};
+  const mode = opts.mode === 'replace' ? 'replace' : 'merge';
+  const validation = SharedCore.validateBackupPayload(backup);
+  if (!validation.valid) {
+    throw new Error('備份驗證失敗：' + validation.errors.join('；'));
+  }
+  if (mode === 'replace') {
+    if (opts.currentBackupDownloaded !== true) throw new Error('取代還原前必須先下載現況備份');
+    if (String(opts.confirmText || '').trim() !== '取代還原') throw new Error('請輸入「取代還原」確認');
+  }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  const completed = [];
+  const failed = [];
+  let preview = null;
+  try {
+    ensureTrustFoundation_();
+    const current = collectBackupData_({ includeAuditLog: false });
+    preview = SharedCore.planRestore(current, backup, mode);
+    if (!preview.valid) {
+      throw new Error('還原預覽發現無效紀錄，已停止寫入');
+    }
+    const incoming = backup.data || {};
+    const collectionSheets = {
+      transactions: SHEETS.TX,
+      merchantRules: SHEETS.RULES,
+      budgets: SHEETS.BUDGETS,
+      recurring: SHEETS.RECURRING,
+      accounts: SHEETS.ACCOUNTS,
+      categories: SHEETS.CATEGORIES,
+      statements: SHEETS.STATEMENTS
+    };
+    const currentByCollection = {
+      transactions: current.transactions,
+      merchantRules: current.merchantRules,
+      budgets: current.budgets,
+      recurring: current.recurring,
+      accounts: current.accounts,
+      categories: current.categories,
+      statements: current.statements
+    };
+    Object.keys(collectionSheets).forEach(function (collection) {
+      try {
+        const incomingList = Array.isArray(incoming[collection]) ? incoming[collection] : [];
+        if (mode === 'replace') {
+          replaceSheetObjects_(collectionSheets[collection], incomingList);
+          completed.push(collection + ':' + incomingList.length);
+        } else {
+          const existingKeys = {};
+          (currentByCollection[collection] || []).forEach(function (item) {
+            const key = restoreCollectionKey_(collection, item);
+            if (key) existingKeys[key] = true;
+            if (collection === 'transactions' && item.source_ref) existingKeys['ref:' + item.source_ref] = true;
+            if (collection === 'transactions' && item.client_mutation_id) existingKeys['mutation:' + item.client_mutation_id] = true;
+          });
+          const additions = incomingList.filter(function (item) {
+            const key = restoreCollectionKey_(collection, item);
+            if (key && existingKeys[key]) return false;
+            if (collection === 'transactions' && item.source_ref && existingKeys['ref:' + item.source_ref]) return false;
+            if (collection === 'transactions' && item.client_mutation_id && existingKeys['mutation:' + item.client_mutation_id]) return false;
+            if (key) existingKeys[key] = true;
+            return true;
+          });
+          appendSheetObjects_(collectionSheets[collection], additions);
+          completed.push(collection + ':+' + additions.length);
+        }
+      } catch (err) {
+        failed.push({ collection: collection, error: String(err.message || err).slice(0, 300) });
+      }
+    });
+    try {
+      const incomingViews = Array.isArray(incoming.savedViews) ? incoming.savedViews : [];
+      if (mode === 'replace') {
+        saveSavedViews_({ savedViews: incomingViews });
+      } else {
+        const existingViews = getSavedViews_();
+        const seen = {};
+        existingViews.forEach(function (view) { seen[String(view.id || view.name)] = true; });
+        const mergedViews = existingViews.concat(incomingViews.filter(function (view) {
+          return !seen[String(view.id || view.name)];
+        }));
+        saveSavedViews_({ savedViews: mergedViews });
+      }
+      completed.push('savedViews');
+    } catch (err) {
+      failed.push({ collection: 'savedViews', error: String(err.message || err).slice(0, 300) });
+    }
+    try {
+      completed.push.apply(completed, applyRestoreSettings_(incoming.settings || {}, mode).map(function (key) {
+        return 'settings.' + key;
+      }));
+    } catch (err) {
+      failed.push({ collection: 'settings', error: String(err.message || err).slice(0, 300) });
+    }
+    const groupId = makeActionGroupId_();
+    recordAuditEntries_([{
+      actor: 'user',
+      action: mode === 'replace' ? 'restore_replace' : 'restore_merge',
+      entity_type: 'backup',
+      entity_id: String(backup.exportedAt || ''),
+      action_group_id: groupId,
+      diff: {
+        before: { transactionCount: current.transactions.length },
+        after: {
+          mode: mode,
+          completed: completed,
+          failedCount: failed.length,
+          projectedTransactionCount: preview.projectedTransactionCount
+        }
+      },
+      details: { message: failed.length ? '還原部分完成' : '還原完成', count: completed.length }
+    }]);
+    invalidateBootstrapCache_();
+    return {
+      ok: true,
+      partial: failed.length > 0,
+      mode: mode,
+      preview: preview,
+      completed: completed,
+      failed: failed,
+      actionGroupId: groupId
+    };
+  } catch (err) {
+    if (completed.length) {
+      return {
+        ok: true,
+        partial: true,
+        mode: mode,
+        preview: preview,
+        completed: completed,
+        failed: failed.concat([{ collection: 'restore', error: String(err.message || err).slice(0, 300) }])
+      };
+    }
+    throw err;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function previewImport_(payload) {
+  const opts = payload || {};
+  let records = Array.isArray(opts.records) ? opts.records : [];
+  let headers = Array.isArray(opts.headers) ? opts.headers : [];
+  if (opts.csvText) {
+    const parsed = SharedCore.parseCsvText(opts.csvText);
+    headers = parsed.headers;
+    records = parsed.rows;
+  }
+  const mapping = opts.mapping || SharedCore.detectCsvMapping(headers);
+  const existing = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+  const plan = SharedCore.planCsvImport(records, mapping, existing, {
+    dateFormat: opts.dateFormat || '',
+    trustStatus: opts.trustStatus === true
+  });
+  return { ok: true, headers: headers, mapping: mapping, preview: plan };
+}
+
+function applyImport_(payload) {
+  const opts = payload || {};
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    ensureTrustFoundation_();
+    let records = Array.isArray(opts.records) ? opts.records : [];
+    let headers = Array.isArray(opts.headers) ? opts.headers : [];
+    if (opts.csvText) {
+      const parsed = SharedCore.parseCsvText(opts.csvText);
+      headers = parsed.headers;
+      records = parsed.rows;
+    }
+    const mapping = opts.mapping || SharedCore.detectCsvMapping(headers);
+    const existing = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+    const plan = SharedCore.planCsvImport(records, mapping, existing, {
+      dateFormat: opts.dateFormat || '',
+      trustStatus: opts.trustStatus === true
+    });
+    const groupId = makeActionGroupId_();
+    const created = [];
+    const auditPairs = [];
+    plan.rows.filter(function (row) { return row.action === 'create'; }).forEach(function (row) {
+      const tx = Object.assign({}, row.transaction);
+      tx.id = tx.id || ('tx_import_' + Utilities.getUuid().slice(0, 10));
+      tx.dedup_key = tx.date + '_' + Number(tx.amount_hkd || 0).toFixed(2);
+      tx.created_at = nowHkt_();
+      tx.updated_at = nowHkt_();
+      tx.row_version = 1;
+      if (tx.category_allocations_json) {
+        const check = SharedCore.normalizeCategoryAllocations(tx.category_allocations_json, tx.amount_hkd, tx.category);
+        if (!check.valid) {
+          tx.category_allocations_json = '';
+        } else {
+          tx.category_allocations_json = JSON.stringify(check.allocations);
+          tx.category = check.allocations[0].category;
+        }
+      }
+      appendObject_(SHEETS.TX, tx);
+      const normalized = normalizeTransactionForOutput_(tx);
+      created.push(normalized);
+      auditPairs.push({ before: {}, after: normalized });
+    });
+    const audit = auditTransactionPairs_(auditPairs, {
+      actor: 'user',
+      action: 'import_transactions',
+      label: '復原整批匯入',
+      actionGroupId: groupId
+    });
+    recordAutomationEvent_({
+      source: 'manual',
+      event_type: 'sync_completed',
+      status: 'success',
+      added_count: created.length,
+      skipped_count: plan.summary.skip,
+      details: { stage: 'csv_import_completed', added: created.length, skipped: plan.summary.skip, failed: plan.summary.invalid }
+    });
+    invalidateBootstrapCache_();
+    return {
+      ok: true,
+      createdCount: created.length,
+      skippedCount: plan.summary.skip,
+      invalidCount: plan.summary.invalid,
+      transactions: created,
+      preview: plan,
+      undo: audit.undo,
+      actionGroupId: groupId
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function findTransactionRow_(id) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEETS.TX);
+  const headers = ensureColumns_(sheet, TX_REQUIRED_HEADERS, '#0F172A');
+  const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
+  const data = sheet.getDataRange().getValues();
+  const idCol = headers.indexOf('id');
+  for (let r = 1; r < data.length; r++) {
+    if (String(data[r][idCol] || '') !== String(id || '')) continue;
+    const raw = {};
+    headers.forEach(function (header, idx) {
+      raw[header] = normalizeSheetCell_(header, data[r][idx], ssTz);
+    });
+    return {
+      sheet: sheet,
+      headers: headers,
+      data: data,
+      rowIndex: r,
+      transaction: normalizeTransactionForOutput_(raw)
+    };
+  }
+  return null;
+}
+
+function writeTransactionRow_(found, tx) {
+  const rowVals = found.headers.map(function (header) {
+    return tx[header] !== undefined ? tx[header] : '';
+  });
+  found.sheet.getRange(found.rowIndex + 1, 1, 1, found.headers.length).setValues([rowVals]);
+  found.data[found.rowIndex] = rowVals;
+}
+
+function mergeTransactions_(payload) {
+  const opts = payload || {};
+  const primaryId = String(opts.primaryId || '').trim();
+  const secondaryId = String(opts.secondaryId || '').trim();
+  if (!primaryId || !secondaryId || primaryId === secondaryId) throw new Error('請選擇兩筆不同帳目合併');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    ensureTrustFoundation_();
+    const primaryFound = findTransactionRow_(primaryId);
+    const secondaryFound = findTransactionRow_(secondaryId);
+    if (!primaryFound || !secondaryFound) throw new Error('找不到要合併的帳目');
+    const primaryBefore = primaryFound.transaction;
+    const secondaryBefore = secondaryFound.transaction;
+    if (SharedCore.isDeletedTransaction(primaryBefore) || SharedCore.isDeletedTransaction(secondaryBefore)) {
+      throw new Error('回收桶帳目不可合併');
+    }
+    const amountDiff = Math.abs(Number(primaryBefore.amount_hkd) - Number(secondaryBefore.amount_hkd));
+    if (amountDiff > 0.01 && opts.confirmAmountMismatch !== true) {
+      throw new Error('兩筆金額不同，合併前必須明確確認；系統不會自動改金額');
+    }
+    const primaryAfter = Object.assign({}, primaryBefore);
+    if (!primaryAfter.merchant_raw && secondaryBefore.merchant_raw) primaryAfter.merchant_raw = secondaryBefore.merchant_raw;
+    if (!primaryAfter.source_ref && secondaryBefore.source_ref) primaryAfter.source_ref = secondaryBefore.source_ref;
+    if (!primaryAfter.payment_method && secondaryBefore.payment_method) primaryAfter.payment_method = secondaryBefore.payment_method;
+    primaryAfter.note = appendNote_(primaryAfter.note, '已手動合併帳目 ' + secondaryId);
+    touchTransactionMetadata_(primaryBefore, primaryAfter);
+    const secondaryAfter = Object.assign({}, secondaryBefore, {
+      deleted_at: nowHkt_(),
+      deleted_by: 'manual_merge',
+      merged_into_id: primaryId
+    });
+    touchTransactionMetadata_(secondaryBefore, secondaryAfter);
+    writeTransactionRow_(primaryFound, primaryAfter);
+    writeTransactionRow_(secondaryFound, secondaryAfter);
+    const audit = auditTransactionPairs_([
+      { before: primaryBefore, after: normalizeTransactionForOutput_(primaryAfter) },
+      { before: secondaryBefore, after: normalizeTransactionForOutput_(secondaryAfter) }
+    ], {
+      actor: 'user',
+      action: 'merge_transactions',
+      label: '拆開合併'
+    });
+    invalidateBootstrapCache_();
+    return {
+      ok: true,
+      primary: normalizeTransactionForOutput_(primaryAfter),
+      secondary: normalizeTransactionForOutput_(secondaryAfter),
+      undo: audit.undo,
+      actionGroupId: audit.actionGroupId
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function unmergeTransaction_(payload) {
+  const opts = payload || {};
+  const secondaryId = String(opts.secondaryId || opts.id || '').trim();
+  if (!secondaryId) throw new Error('缺少要拆開的帳目');
+  const auditEntries = readObjects_(SHEETS.AUDIT_LOG).filter(function (entry) {
+    return entry.action === 'merge_transactions' && String(entry.entity_id) === secondaryId && !entry.reverted_at;
+  });
+  if (!auditEntries.length) throw new Error('找不到可拆開的合併紀錄');
+  const groupId = auditEntries[auditEntries.length - 1].action_group_id;
+  const result = revertActionGroup_({ actionGroupId: groupId });
+  result.unmerged = true;
+  return result;
+}
+
+function linkRefund_(payload) {
+  const opts = payload || {};
+  const refundId = String(opts.refundId || '').trim();
+  const originalId = String(opts.originalId || '').trim();
+  if (!refundId) throw new Error('缺少退款帳目');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    ensureTrustFoundation_();
+    const refundFound = findTransactionRow_(refundId);
+    if (!refundFound) throw new Error('找不到退款帳目');
+    const refundBefore = refundFound.transaction;
+    if (refundBefore.type !== 'refund') throw new Error('只有退款交易可以連結原消費');
+    let original = null;
+    if (originalId) {
+      const originalFound = findTransactionRow_(originalId);
+      if (!originalFound) throw new Error('找不到原消費帳目');
+      original = originalFound.transaction;
+      if (original.type !== 'expense') throw new Error('退款只能連結支出交易');
+      const allTx = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+      const summary = SharedCore.refundSummaryForTransaction(original, allTx.filter(function (tx) {
+        return String(tx.id) !== refundId;
+      }));
+      if (Math.abs(Number(refundBefore.amount_hkd) || 0) > summary.remainingHkd + 0.01) {
+        throw new Error('退款金額超過原消費剩餘可退金額 HK$' + summary.remainingHkd.toFixed(2));
+      }
+    }
+    const refundAfter = Object.assign({}, refundBefore, { refund_of_tx_id: originalId });
+    touchTransactionMetadata_(refundBefore, refundAfter);
+    writeTransactionRow_(refundFound, refundAfter);
+    const audit = auditTransactionPairs_([
+      { before: refundBefore, after: normalizeTransactionForOutput_(refundAfter) }
+    ], {
+      actor: 'user',
+      action: originalId ? 'link_refund' : 'unlink_refund',
+      label: originalId ? '復原退款連結' : '復原解除退款連結'
+    });
+    invalidateBootstrapCache_();
+    const allTxAfter = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+    return {
+      ok: true,
+      transaction: normalizeTransactionForOutput_(refundAfter),
+      original: original,
+      refundSummary: original ? SharedCore.refundSummaryForTransaction(original, allTxAfter) : null,
+      undo: audit.undo,
+      actionGroupId: audit.actionGroupId
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function checkAndNotifyStatementReminders_() {
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty(TG_PROPS.STATEMENT_REMINDER_ENABLED) !== 'true') return { ok: true, sent: 0, skipped: 0 };
+  const botToken = String(props.getProperty(TG_PROPS.BOT_TOKEN) || '').trim();
+  const chatId = String(props.getProperty(TG_PROPS.CHAT_ID) || '').trim();
+  if (!botToken || !chatId) return { ok: true, sent: 0, skipped: 0 };
+  const today = Utilities.formatDate(new Date(), 'Asia/Hong_Kong', 'yyyy-MM-dd');
+  const sentMap = getJsonSetting_('statement_reminders_sent_json', {});
+  let sent = 0;
+  let skipped = 0;
+  listStatements_({ referenceDate: today }).statements.forEach(function (statement) {
+    const summary = statement.summary || {};
+    if (!statement.due_date || summary.status === 'paid' || summary.status === 'ignored') return;
+    const days = Math.round((new Date(statement.due_date + 'T00:00:00+08:00').getTime() -
+      new Date(today + 'T00:00:00+08:00').getTime()) / 86400000);
+    if (days !== 3 && days !== 0) return;
+    const key = statement.id + ':' + statement.due_date + ':' + days;
+    if (sentMap[key]) {
+      skipped += 1;
+      return;
+    }
+    const amount = Number(statement.statement_total_hkd) > 0
+      ? Number(statement.statement_total_hkd)
+      : Number(summary.recordedTotalHkd) || 0;
+    sendTelegramMessage_(botToken, chatId, [
+      '💳 <b>信用卡還款提醒</b>',
+      '帳戶：<b>' + escapeTelegramHtml_(summary.accountName || statement.account_id) + '</b>',
+      '到期日：' + escapeTelegramHtml_(statement.due_date) + (days === 0 ? '（今日）' : '（3 日後）'),
+      '金額：<b>HK$' + amount.toFixed(2) + '</b>'
+    ].join('\n'));
+    sentMap[key] = nowHkt_();
+    sent += 1;
+  });
+  setJsonSetting_('statement_reminders_sent_json', sentMap);
+  return { ok: true, sent: sent, skipped: skipped };
+}
+
+
 function settleSplit_(payload) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
@@ -4555,7 +6932,9 @@ const TG_PROPS = {
   SCOPE: 'TG_NOTIFY_SCOPE',
   SKIP_TRANSFERS: 'TG_SKIP_TRANSFERS',
   BUDGET_ALERT_ENABLED: 'TG_BUDGET_ALERT_ENABLED',
-  BUDGET_ALERTS_SENT: 'TG_BUDGET_ALERTS_SENT'
+  BUDGET_ALERTS_SENT: 'TG_BUDGET_ALERTS_SENT',
+  STATEMENT_REMINDER_ENABLED: 'TG_STATEMENT_REMINDER_ENABLED',
+  STATEMENT_REMINDERS_SENT: 'TG_STATEMENT_REMINDERS_SENT'
 };
 
 function maskChatId_(chatId) {
@@ -4582,6 +6961,7 @@ function getNotificationSettingsSummary_() {
     scope: props.getProperty(TG_PROPS.SCOPE) === 'review_only' ? 'review_only' : 'all',
     skipTransfers: props.getProperty(TG_PROPS.SKIP_TRANSFERS) !== 'false',
     budgetAlertEnabled: configured && props.getProperty(TG_PROPS.BUDGET_ALERT_ENABLED) === 'true',
+    statementReminderEnabled: configured && props.getProperty(TG_PROPS.STATEMENT_REMINDER_ENABLED) === 'true',
     configured: configured,
     chatIdMasked: maskChatId_(chatId)
   };
@@ -4595,7 +6975,8 @@ function saveNotificationSettings_(payload) {
     props.deleteProperty(TG_PROPS.CHAT_ID);
     props.setProperties({
       [TG_PROPS.ENABLED]: 'false',
-      [TG_PROPS.BUDGET_ALERT_ENABLED]: 'false'
+      [TG_PROPS.BUDGET_ALERT_ENABLED]: 'false',
+      [TG_PROPS.STATEMENT_REMINDER_ENABLED]: 'false'
     });
     invalidateBootstrapCache_();
     return { ok: true, notifications: getNotificationSettingsSummary_() };
@@ -4622,8 +7003,11 @@ function saveNotificationSettings_(payload) {
   const nextBudgetAlert = (payload && payload.budgetAlertEnabled !== undefined)
     ? Boolean(payload.budgetAlertEnabled)
     : props.getProperty(TG_PROPS.BUDGET_ALERT_ENABLED) === 'true';
+  const nextStatementReminder = (payload && payload.statementReminderEnabled !== undefined)
+    ? Boolean(payload.statementReminderEnabled)
+    : props.getProperty(TG_PROPS.STATEMENT_REMINDER_ENABLED) === 'true';
 
-  if ((nextEnabled || nextBudgetAlert) && (!finalToken || !finalChatId)) {
+  if ((nextEnabled || nextBudgetAlert || nextStatementReminder) && (!finalToken || !finalChatId)) {
     throw new Error('請先填入 Telegram Bot Token 同 Chat ID');
   }
 
@@ -4641,6 +7025,9 @@ function saveNotificationSettings_(payload) {
   }
   if (payload && payload.budgetAlertEnabled !== undefined) {
     updates[TG_PROPS.BUDGET_ALERT_ENABLED] = nextBudgetAlert ? 'true' : 'false';
+  }
+  if (payload && payload.statementReminderEnabled !== undefined) {
+    updates[TG_PROPS.STATEMENT_REMINDER_ENABLED] = nextStatementReminder ? 'true' : 'false';
   }
 
   if (Object.keys(updates).length > 0) {

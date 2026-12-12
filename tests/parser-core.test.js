@@ -37,7 +37,23 @@ import {
   parseTagsList,
   resolveAnalyticsPeriod,
   stripEmailBoilerplate,
-  summarizeNetSpend
+  buildBackupPayload,
+  categoryContributionBreakdown,
+  computeBudgetPace,
+  computeCashFlowForecast,
+  computeMonthCloseChecklist,
+  computeStatementSummary,
+  detectCsvMapping,
+  filterTransactions,
+  generateStatementCycles,
+  normalizeCategoryAllocations,
+  parseCsvText,
+  planCsvImport,
+  planRestore,
+  refundSummaryForTransaction,
+  summarizeFilteredTransactions,
+  summarizeNetSpend,
+  validateBackupPayload
 } from '../assets/js/parser-core.js';
 import {
   DEFAULT_CATEGORIES,
@@ -1435,6 +1451,159 @@ await asyncTest('Demo verify, category change and AA settlement expose audit-bac
     } else {
       delete globalThis.localStorage;
     }
+  }
+});
+
+
+// 64. M6.5 allocations, AA/refund proportional stats and refund summary
+test('category allocations validate and split AA/refund proportionally', () => {
+  const tx = { id:'alloc1', type:'expense', date:'2026-12-01', category:'餐飲', amount_hkd:600, recovered_hkd:200, category_allocations_json:JSON.stringify([{category:'餐飲',amount_hkd:420},{category:'日用品',amount_hkd:180}]) };
+  assertTrue(normalizeCategoryAllocations(tx.category_allocations_json, 600, '餐飲').valid);
+  assertEqual(normalizeCategoryAllocations([{category:'餐飲',amount_hkd:100}], 600, '餐飲').valid, false);
+  const parts = categoryContributionBreakdown(tx);
+  assertEqual(parts.find((x)=>x.category==='餐飲').amount_hkd, 280);
+  assertEqual(parts.find((x)=>x.category==='日用品').amount_hkd, 120);
+  const refund = { id:'ref1', type:'refund', date:'2026-12-02', category:'餐飲', amount_hkd:60, refund_of_tx_id:'alloc1', category_allocations_json:JSON.stringify([{category:'餐飲',amount_hkd:42},{category:'日用品',amount_hkd:18}]) };
+  const summary = summarizeNetSpend([tx, refund], '2026-12');
+  assertEqual(summary.byCategory['餐飲'], 238);
+  assertEqual(summary.byCategory['日用品'], 102);
+  const refundInfo = refundSummaryForTransaction(tx, [tx, refund]);
+  assertEqual(refundInfo.refundedHkd, 60);
+  assertEqual(refundInfo.remainingHkd, 540);
+});
+
+// 65. M6.5 global filters and totals
+test('global filters cover scope account type status amount allocation and AA', () => {
+  const accounts=[{id:'card1',name:'HSBC 信用卡',type:'credit_card',aliases:'HSBC'}];
+  const rows=[
+    {id:'a',type:'expense',date:'2026-11-01',merchant:'Old',category:'餐飲',amount_hkd:500,payment_method:'HSBC 信用卡',status:'verified',split_expected_hkd:100,recovered_hkd:0,category_allocations_json:'[{"category":"餐飲","amount_hkd":300},{"category":"日用品","amount_hkd":200}]'},
+    {id:'b',type:'income',date:'2026-12-01',merchant:'Salary',category:'收入',amount_hkd:1000,status:'verified'},
+    {id:'c',type:'expense',date:'2026-12-02',merchant:'Deleted',category:'餐飲',amount_hkd:999,deleted_at:'2026-12-03'}
+  ];
+  assertEqual(filterTransactions(rows,{scope:'all',category:'日用品',accountId:'card1',type:'expense',status:'verified',minAmountHkd:400,aa:'pending'},{yearMonth:'2026-12',accounts}).length,1);
+  assertEqual(filterTransactions(rows,{scope:'range',startDate:'2026-12-01',endDate:'2026-12-31'},{yearMonth:'2026-12',accounts}).length,1);
+  const totals=summarizeFilteredTransactions(rows);
+  assertEqual(totals.count,2); assertEqual(totals.incomeHkd,1000); assertEqual(totals.expenseHkd,500);
+});
+
+// 66. M6.2 backup schema, secret exclusion, validation and restore planning
+test('backup v2 excludes secrets and restore preview reports conflicts', () => {
+  const data={transactions:[{id:'t1',type:'expense',date:'2026-12-01',category:'未知分類',amount_hkd:10,api_token:'secret'}],merchantRules:[],budgets:[],recurring:[],accounts:[],categories:[{id:'餐飲'}],statements:[],savedViews:[{id:'v1',name:'View'}],settings:{notifications:{enabled:true,botToken:'secret',chatId:'123'},pinHash:'secret',defaultTripTag:'東京'}};
+  const backup=buildBackupPayload(data,{exportedAt:'2026-12-13T00:00:00+08:00'});
+  assertEqual(backup.schemaVersion,2);
+  assertTrue(!JSON.stringify(backup).includes('secret'));
+  assertTrue(validateBackupPayload(backup).valid);
+  const tampered=JSON.parse(JSON.stringify(backup)); tampered.data.transactions[0].amount_hkd=11;
+  assertEqual(validateBackupPayload(tampered).valid,false);
+  const plan=planRestore({transactions:[{id:'t1',type:'expense',date:'2026-12-01',category:'餐飲',amount_hkd:9}],categories:[{id:'餐飲'}],accounts:[]},backup,'merge');
+  assertTrue(plan.counts.conflict>=1);
+  assertTrue(plan.unknownCategories.includes('未知分類'));
+});
+
+// 67. M6.2 CSV parsing/mapping/import duplicates
+test('CSV import parses quotes, detects Auto Ledger headers and dedupes', () => {
+  const csv='日期,商戶,帳單總額(HKD),分類,交易ID,分類分配\n2026-12-01,"Shop, A",600,餐飲,csv1,"餐飲:420;日用品:180"\n2026-12-01,"Shop, A",600,餐飲,csv1,"餐飲:420;日用品:180"\nbad,Bad,10,餐飲,csv2,';
+  const parsed=parseCsvText(csv);
+  const mapping=detectCsvMapping(parsed.headers);
+  assertEqual(mapping.date,'日期'); assertEqual(mapping.amount,'帳單總額(HKD)');
+  const plan=planCsvImport(parsed.records,mapping,[],{});
+  assertEqual(plan.createCount,1); assertEqual(plan.duplicateCount,1); assertEqual(plan.invalidCount,1);
+  assertEqual(plan.rows.find((r)=>r.action==='create').transaction.status,'needs_review');
+  assertTrue(plan.rows.find((r)=>r.action==='create').transaction.category_allocations_json.includes('日用品'));
+  const existingPlan=planCsvImport(parsed.records,mapping,[{id:'csv1',type:'expense',date:'2026-12-01',merchant:'Shop, A',amount_hkd:600}],{});
+  assertEqual(existingPlan.createCount,0);
+});
+
+// 68. M6.3 cash flow, recurring income, no double count, leap/day31/no budget/no history
+test('cash flow forecast is budget-first and avoids recurring/card double counting', () => {
+  const forecast=computeCashFlowForecast({
+    referenceDate:'2026-12-13', yearMonth:'2026-12',
+    transactions:[
+      {id:'salary',type:'income',date:'2026-12-06',merchant:'公司出糧',category:'收入',amount_hkd:36500,status:'verified'},
+      {id:'rent',type:'expense',date:'2026-12-01',merchant:'租金',category:'居住',amount_hkd:10000,status:'verified'},
+      {id:'cardpay',type:'transfer',date:'2026-12-10',merchant:'信用卡還款',category:'內部轉帳',amount_hkd:8000,status:'verified'}
+    ],
+    budgets:[{category:'餐飲',monthly_limit_hkd:6000},{category:'居住',monthly_limit_hkd:10000}],
+    recurring:[
+      {id:'inc',name:'公司出糧',type:'income',category:'收入',day_of_month:6,amount:36500,currency:'HKD',active:true},
+      {id:'rent',name:'租金',type:'expense',category:'居住',day_of_month:1,amount:10000,currency:'HKD',active:true},
+      {id:'sub',name:'訂閱',type:'expense',category:'訂閱服務',day_of_month:20,amount:100,currency:'HKD',active:true}
+    ],
+    accounts:[], statements:[], taxReserve:{mode:'none',value:0}
+  });
+  assertEqual(forecast.expectedIncomeRemainingHkd,0);
+  assertEqual(forecast.remainingRecurringExpenseHkd,100);
+  assertEqual(forecast.safeToSpendBasis,'budget');
+  assertTrue(forecast.timeline.some((e)=>e.kind==='recurring_expense'));
+  const leap=computeCashFlowForecast({referenceDate:'2028-02-28',yearMonth:'2028-02',transactions:[],budgets:[],recurring:[{id:'d31',name:'月尾',type:'expense',category:'其他',day_of_month:31,amount:100,currency:'HKD',active:true}],accounts:[],statements:[]});
+  assertTrue(leap.timeline.some((e)=>e.date==='2028-02-29'));
+  assertEqual(leap.safeToSpendBasis,'income_target');
+  assertTrue(leap.confidenceScore<70);
+  const pace=computeBudgetPace([{id:'x',type:'expense',date:'2026-12-01',category:'餐飲',amount_hkd:3000}], [{category:'餐飲',monthly_limit_hkd:6000}], '2026-12-13');
+  assertEqual(pace[0].spentHkd,3000);
+});
+
+// 69. M6.4 statements and month close
+test('statement reconciliation uses gross/refund/adjustment not AA net', () => {
+  const accounts=[{id:'card1',name:'HSBC 信用卡',type:'credit_card',statement_day:15,due_day:5,aliases:'HSBC',active:true}];
+  const txs=[
+    {id:'s1',type:'expense',date:'2026-11-20',merchant:'Shop',category:'購物',amount_hkd:1000,recovered_hkd:400,payment_method:'HSBC 信用卡',status:'verified'},
+    {id:'s2',type:'refund',date:'2026-11-21',merchant:'Shop',category:'購物',amount_hkd:100,payment_method:'HSBC 信用卡',status:'verified'},
+    {id:'s3',type:'expense',date:'2026-11-22',merchant:'對帳調整',category:'其他',amount_hkd:20,note:'[對帳調整] 年費',payment_method:'HSBC 信用卡',status:'verified'}
+  ];
+  const cycles=generateStatementCycles(accounts,[{id:'stmt1',account_id:'card1',cycle_start_date:'2026-11-16',cycle_end_date:'2026-12-15',statement_date:'2026-12-15',due_date:'2027-01-05',statement_total_hkd:920,status:'open'}],txs,'2026-12-16');
+  const stmt=cycles.find((x)=>x.id==='stmt1');
+  assertEqual(stmt.recorded_total_hkd,920);
+  assertEqual(stmt.personal_net_hkd,520);
+  assertEqual(stmt.status,'reconciled');
+  const summary=computeStatementSummary({...stmt,statement_total_hkd:1000},txs,accounts,'2026-12-16');
+  assertEqual(summary.difference_hkd,80);
+  assertTrue(summary.difference_checklist.length>0);
+  const close=computeMonthCloseChecklist({transactions:txs,accounts,statements:[{id:'stmt1',account_id:'card1',cycle_start_date:'2026-11-16',cycle_end_date:'2026-12-15',statement_date:'2026-12-15',due_date:'2027-01-05',statement_total_hkd:920,status:'open'}],recurring:[],budgets:[],yearMonth:'2026-11',referenceDate:'2026-12-16',lastBackupAt:'2026-12-15T00:00:00+08:00',manualChecks:{pending_aa:true,budget_reviewed:true}});
+  assertTrue(close.items.find((x)=>x.id==='backup_recent').done);
+  assertTrue(close.items.find((x)=>x.id==='pending_aa').done);
+});
+
+// 70. M6.2-6.5 Demo backup/import/merge/refund/statement parity
+await asyncTest('Demo backup restore import merge refund and statements work end to end', async () => {
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const mem = new Map();
+  Object.defineProperty(globalThis, 'localStorage', { configurable:true, value:{ getItem:(k)=>mem.has(k)?mem.get(k):null, setItem:(k,v)=>mem.set(k,String(v)), removeItem:(k)=>mem.delete(k) } });
+  try {
+    resetDemoState();
+    const boot=await LedgerApi.bootstrap();
+    assertTrue(boot.statements.length>0);
+    assertTrue(boot.savedViews.length>0);
+    const backupRes=await LedgerApi.exportBackup({includeTrash:true});
+    assertEqual(backupRes.backup.schemaVersion,2);
+    assertTrue(backupRes.backup.data.transactions.some((tx)=>tx.deleted_at));
+    const preview=await LedgerApi.previewRestore(backupRes.backup,'merge');
+    assertTrue(preview.preview.counts.same>0);
+    const csv='日期,商戶,帳單總額(HKD),分類\n2026-12-12,Import Shop,123,餐飲';
+    const parsed=parseCsvText(csv);
+    const payload={headers:parsed.headers,records:parsed.records,mapping:detectCsvMapping(parsed.headers)};
+    const importPreview=await LedgerApi.previewImport(payload);
+    assertEqual(importPreview.preview.createCount,1);
+    const imported=await LedgerApi.applyImport(payload);
+    assertEqual(imported.createdCount,1);
+    await LedgerApi.revertActionGroup(imported.undo.actionGroupId);
+    assertTrue(!(await LedgerApi.bootstrap()).transactions.some((tx)=>tx.merchant==='Import Shop'));
+    const expenses=(await LedgerApi.bootstrap()).transactions.filter((tx)=>tx.type==='expense'&&Number(tx.amount_hkd)>0).slice(0,2);
+    const merged=await LedgerApi.mergeTransactions(expenses[0].id,expenses[1].id,{confirmAmountMismatch:true});
+    assertTrue(!(await LedgerApi.bootstrap()).transactions.some((tx)=>tx.id===expenses[1].id));
+    const unmerged=await LedgerApi.unmergeTransaction(expenses[1].id);
+    assertTrue((await LedgerApi.bootstrap()).transactions.some((tx)=>tx.id===expenses[1].id));
+    const refund=(await LedgerApi.bootstrap()).transactions.find((tx)=>tx.type==='refund');
+    const original=(await LedgerApi.bootstrap()).transactions.find((tx)=>tx.type==='expense'&&Number(tx.amount_hkd)>=Number(refund.amount_hkd));
+    await LedgerApi.linkRefund(refund.id,original.id);
+    assertEqual((await LedgerApi.bootstrap()).transactions.find((tx)=>tx.id===refund.id).refund_of_tx_id,original.id);
+    await LedgerApi.linkRefund(refund.id,'');
+    const statements=await LedgerApi.listStatements('2026-12-13');
+    assertTrue(statements.statements.length>0);
+    const saved=await LedgerApi.saveStatement({...statements.statements[0],statement_total_hkd:statements.statements[0].recorded_total_hkd});
+    assertTrue(Boolean(saved.statement.id));
+  } finally {
+    if (prevDescriptor) Object.defineProperty(globalThis,'localStorage',prevDescriptor); else delete globalThis.localStorage;
   }
 });
 

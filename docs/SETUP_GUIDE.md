@@ -10,7 +10,7 @@
 2. 選單列按 **擴充功能 (Extensions) → Apps Script**。
 3. 刪除預設程式碼，將本專案 [gas/Code.gs](../gas/Code.gs) 的全部內容貼上並按 **儲存 (⌘S)**。
 4. 於上方函式下拉選單選擇 `setupSpreadsheet`，按 **執行 (Run)**（首次會要求授權存取你的 Google Sheets 與 Gmail，按進階 → 前往專案 → 允許）。
-   - 執行後，試算表會自動建立 `Transactions`、`MerchantRules`、`Budgets`、`Recurring`、`Settings` 5 個工作表，並預置 40+ 香港常見商戶規則。
+   - 執行後，試算表會自動建立 `Transactions`、`MerchantRules`、`Budgets`、`Recurring`、`Settings`、`Accounts`、`Categories`、`AutomationEvents`、`AuditLog`、`Statements` 等工作表，並預置 40+ 香港常見商戶規則。
 5. 設定安全金鑰：
    - 左側選單按 **專案設定 (Project Settings)** → 捲到底部 **指令碼屬性 (Script Properties)** → 新增：
      - `API_TOKEN`：自訂一組完整權限密碼（例如 `al_2026_mysecret`），供 Web Dashboard 讀寫設定使用。
@@ -107,3 +107,15 @@
 2. 按右上角 **部署 (Deploy) → 管理部署作業 (Manage deployments)** → 點選鉛筆圖示編輯 → 版本選 **新版本 (New version)** → 按 **部署**（原本的 Web App URL 與 iPhone 捷徑均無需改動）。
 3. （進階本機自動化）如需在桌面版用單一指令更新 Apps Script，可於本機安裝一次 Google 官方工具 `npm i -g @google/clasp` 並執行 `clasp login`，之後只需 `clasp push && clasp deploy -i <DEPLOYMENT_ID>` 即可一鍵部署。
 
+
+
+---
+
+## Milestone 6.2–6.5 使用說明
+
+- **完整備份／還原／CSV 匯入**：前往「匯出與設定 → 資料與備份 → 資料安全中心」。完整備份包含全部交易（含回收桶）、規則、預算、固定項目、帳戶、分類、月結單、已儲存檢視及非秘密設定，不包含 Token、PIN hash 或 Telegram 憑證。還原預設為合併；取代還原必須先下載現況備份並輸入「取代還原」。CSV 匯入會先預覽欄位對應、重複及無效行，預設全部待核對，可整批 Undo。
+- **現金流**：總覽顯示 safe-to-spend（估算）、預計月尾淨結餘及未來 14 日事件。固定收入可在「分析洞察 → 固定收入、支出與訂閱追蹤」新增，但只作預測，實際入帳後才計入收入。
+- **月結單對帳**：先在設定為信用卡填截數日及還款日，再到「分析洞察 → 信用卡月結單對帳」輸入銀行月結單總額；差額可建立明確調整交易，還款只連結轉帳，不重複計消費。Telegram 到期提醒預設關閉，可在自動化設定開啟。
+- **搜尋與修正**：帳目明細支援全部歷史／日期範圍、帳戶、類型、狀態、AA、金額及儲存檢視；編輯交易可做多分類分配及退款連結；批量選取兩筆可手動合併，回收桶可取消合併。
+- **私隱與離線**：頂欄眼睛按鈕可隱藏金額；設定可選自動鎖定時間。離線新增／編輯／刪除會進入 Outbox，回復網絡後自動重試，衝突可在資料安全中心處理。
+- **收據附件**：Google Drive 原圖保留尚未啟用，需先確認資料夾、權限及保留期；目前不會上載原圖或把 base64 存入 Sheets。

@@ -5,14 +5,16 @@ import {
   computeRangeStats,
   computeRecurringSchedule,
   computeSplitSummary,
+  computeMonthCloseChecklist,
   computeTripRollups,
   convertToHkd,
+  generateStatementCycles,
   resolveAnalyticsPeriod
 } from '../parser-core.js';
 import { exportCsv, exportExcel } from '../exporter.js';
 import { LedgerApi } from '../api.js';
 import { renderCategoryTrendChart, renderPaymentMethodChart, renderSixMonthChart } from '../charts.js';
-import { ensureHistoryLoaded, escapeHtml, setView, showToast, state } from '../state.js';
+import { ensureHistoryLoaded, escapeHtml, renderCurrentView, setView, showToast, state } from '../state.js';
 import { openConfirmModal, openRecurringModal } from '../components/modals.js';
 import { openAccountModal, openSettleSplitModal } from '../components/m3-modals.js';
 
@@ -39,6 +41,20 @@ export function renderAnalytics(root) {
   const splitSummary = computeSplitSummary(state.transactions);
   const trips = computeTripRollups(state.transactions);
   const accTypeLabels = { credit_card: '信用卡', wallet: '電子錢包', cash: '現金 / 銀行' };
+  const statementCycles = generateStatementCycles(accounts, state.statements || [], state.transactions, todayStr);
+  const monthClose = computeMonthCloseChecklist({
+    transactions: state.transactions,
+    statements: state.statements || [],
+    accounts,
+    recurring: state.recurring,
+    budgets: state.budgets,
+    yearMonth: anchorYm,
+    referenceDate: todayStr,
+    lastBackupAt: state.lastBackupAt,
+    manualChecks: state.monthCloseChecks || {}
+  });
+  const transferOptions = state.transactions.filter((t) => t.type === 'transfer' && !t.deleted_at).slice(0, 80);
+  const statementStatusLabels = { open: '未截數', ready_to_reconcile: '待對帳', reconciled: '已對帳', paid: '已還款', overdue: '已逾期', ignored: '已忽略' };
 
   const trendTitle =
     period.preset === 'ytd'
@@ -210,14 +226,14 @@ export function renderAnalytics(root) {
     <div class="card" style="margin-top:16px;">
       <div class="card-header">
         <div>
-          <h3 class="card-title">固定支出與訂閱追蹤</h3>
-          <span class="card-subtitle">每月支出約 ${formatHKD(recSchedule.monthlyExpenseHkd, { decimals: 0 })} · 年度約 ${formatHKD(recSchedule.annualExpenseHkd, { decimals: 0 })}${recSchedule.monthlyInvestmentHkd > 0 ? ` · 月供投資 ${formatHKD(recSchedule.monthlyInvestmentHkd, { decimals: 0 })} (年 ${formatHKD(recSchedule.annualInvestmentHkd, { decimals: 0 })})` : ''}</span>
+          <h3 class="card-title">固定收入、支出與訂閱追蹤</h3>
+          <span class="card-subtitle">固定收入每月約 ${formatHKD(recSchedule.monthlyIncomeHkd || 0, { decimals: 0 })}（只作預測，唔會自動入帳）· 每月支出約 ${formatHKD(recSchedule.monthlyExpenseHkd, { decimals: 0 })} · 年度約 ${formatHKD(recSchedule.annualExpenseHkd, { decimals: 0 })}${recSchedule.monthlyInvestmentHkd > 0 ? ` · 月供投資 ${formatHKD(recSchedule.monthlyInvestmentHkd, { decimals: 0 })} (年 ${formatHKD(recSchedule.annualInvestmentHkd, { decimals: 0 })})` : ''}</span>
         </div>
-        <button id="btn-add-recurring" class="btn btn-sm btn-primary" type="button">+ 新增訂閱</button>
+        <button id="btn-add-recurring" class="btn btn-sm btn-primary" type="button">+ 新增固定項目</button>
       </div>
 
       <div class="upcoming-rec-box" id="analytics-upcoming-recurring">
-        <div style="font-size:12px;font-weight:700;color:var(--text-secondary);margin-bottom:8px;">未來 14 日即將扣款（${recSchedule.upcoming.length} 項）</div>
+        <div style="font-size:12px;font-weight:700;color:var(--text-secondary);margin-bottom:8px;">未來 14 日即將收入／扣款（${recSchedule.upcoming.length} 項）</div>
         ${
           recSchedule.upcoming.length
             ? `
@@ -228,7 +244,7 @@ export function renderAnalytics(root) {
                   <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
                     <span class="tag ${u.daysUntil <= 2 ? 'review' : 'fx'} num">${u.daysUntil === 0 ? '今天' : `${u.daysUntil} 日後 (${u.nextDate.slice(5)})`}</span>
                     <strong style="font-size:12.5px;">${escapeHtml(u.name)}</strong>
-                    ${u.type === 'investment' ? '<span class="tag investment">投資</span>' : ''}
+                    ${u.type === 'investment' ? '<span class="tag investment">投資</span>' : u.type === 'income' ? '<span class="tag aa">預計收入</span>' : ''}
                   </div>
                   <span class="num" style="font-weight:700;font-size:12.5px;">${formatHKD(u.amountHkd, { decimals: 0 })}</span>
                 </div>
@@ -246,7 +262,7 @@ export function renderAnalytics(root) {
             ? state.recurring
                 .map((r) => {
                   const isPaused = r.active === false || String(r.active).toLowerCase() === 'false';
-                  const isInv = r.type === 'investment';
+                  const isInv = r.type === 'investment'; const isIncome = r.type === 'income';
                   const cur = String(r.currency || 'HKD').toUpperCase();
                   const isFx = cur !== 'HKD';
                   const hkdEst = convertToHkd(r.amount, cur, state.fxRates).amount_hkd;
@@ -255,7 +271,7 @@ export function renderAnalytics(root) {
                     <div style="min-width:0;">
                       <div style="font-weight:600;font-size:13.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                         <span>${escapeHtml(r.name)}</span>
-                        ${isInv ? '<span class="tag investment">投資儲蓄</span>' : ''}
+                        ${isInv ? '<span class="tag investment">投資儲蓄</span>' : isIncome ? '<span class="tag aa">固定收入 · 只作預測</span>' : ''}
                         ${isPaused ? '<span class="tag paused">已暫停</span>' : ''}
                         ${isFx ? `<span class="tag fx">${escapeHtml(cur)}</span>` : ''}
                       </div>
@@ -274,8 +290,52 @@ export function renderAnalytics(root) {
                 `;
                 })
                 .join('')
-            : '<div class="empty-state" style="padding:20px 0;">未有固定支出項目，點擊右上角「+ 新增訂閱」建立每月自動入帳。</div>'
+            : '<div class="empty-state" style="padding:20px 0;">未有固定支出項目，點擊右上角「+ 新增固定項目」建立每月自動入帳。</div>'
         }
+      </div>
+    </div>
+
+    <div class="card" id="analytics-statements" style="margin-top:16px;">
+      <div class="card-header"><div><h3 class="card-title">信用卡月結單對帳</h3><span class="card-subtitle">以卡面總額對帳：總消費 − 退款 + 對帳調整；AA 個人淨額唔會影響月結單總額。還款只連結轉帳，唔會重複計消費。</span></div></div>
+      <div class="statement-grid">
+      ${statementCycles.length ? statementCycles.map((st) => {
+        const acc = accounts.find((a) => a.id === st.account_id) || {};
+        const diff = st.difference_hkd;
+        return `<article class="statement-card status-${escapeHtml(st.status)}" data-statement-card="${escapeHtml(st.id)}">
+          <div class="statement-head"><div><strong>${escapeHtml(acc.name || st.account_id)}</strong><div class="statement-meta">${escapeHtml(st.cycle_start_date)} 至 ${escapeHtml(st.cycle_end_date)} · 截數 ${escapeHtml(st.statement_date)} · 到期 ${escapeHtml(st.due_date || '未設定')}</div></div><span class="tag ${st.status === 'overdue' ? 'review' : st.status === 'paid' || st.status === 'reconciled' ? 'aa' : 'fx'}">${escapeHtml(statementStatusLabels[st.status] || st.status)}</span></div>
+          <div class="statement-figures num">
+            <span>總消費 ${formatHKD(st.gross_spend_hkd || 0, { decimals: 0 })}</span>
+            <span>退款 −${formatHKD(st.refund_hkd || 0, { decimals: 0 })}</span>
+            <span>調整 ${formatHKD(st.adjustment_hkd || 0, { signed: true, decimals: 0 })}</span>
+            <strong>已記錄 ${formatHKD(st.recorded_total_hkd || 0, { decimals: 0 })}</strong>
+            <span>個人淨額 ${formatHKD(st.personal_net_hkd || 0, { decimals: 0 })}</span>
+          </div>
+          <div class="form-grid statement-form">
+            <div class="form-field"><label class="field-label" for="stmt-total-${escapeHtml(st.id)}">月結單總額 (HKD)</label><input id="stmt-total-${escapeHtml(st.id)}" class="input num" type="number" step="0.01" value="${st.statement_total_hkd === '' || st.statement_total_hkd === null || st.statement_total_hkd === undefined ? '' : Number(st.statement_total_hkd)}" placeholder="輸入銀行月結單總額" /></div>
+            <div class="form-field"><label class="field-label" for="stmt-note-${escapeHtml(st.id)}">備註</label><input id="stmt-note-${escapeHtml(st.id)}" class="input" value="${escapeHtml(st.note || '')}" placeholder="例如年費、回贈" /></div>
+            <div class="form-field"><label class="field-label" for="stmt-paid-tx-${escapeHtml(st.id)}">已還款轉帳（選填）</label><select id="stmt-paid-tx-${escapeHtml(st.id)}" class="input"><option value="">未連結</option>${transferOptions.map((t) => `<option value="${escapeHtml(t.id)}" ${st.paid_tx_id === t.id ? 'selected' : ''}>${escapeHtml(t.date || '')} ${escapeHtml(t.merchant || '轉帳')} ${formatHKD(t.amount_hkd || 0, { decimals: 0 })}</option>`).join('')}</select></div>
+          </div>
+          ${diff !== null && diff !== undefined && Math.abs(diff) > 0.01 ? `<div class="statement-diff"><strong>差額 ${formatHKD(diff, { signed: true })}</strong><ul>${(st.difference_checklist || []).map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul></div>` : diff !== null && diff !== undefined ? '<div class="statement-ok">已記錄總額同月結單一致。</div>' : ''}
+          <div class="statement-actions">
+            <button class="btn btn-sm" type="button" data-save-statement="${escapeHtml(st.id)}">儲存／對帳</button>
+            ${diff !== null && diff !== undefined && Math.abs(diff) > 0.01 ? `<button class="btn btn-sm" type="button" data-adjust-statement="${escapeHtml(st.id)}">建立差額調整</button>` : ''}
+            <button class="btn btn-sm btn-primary" type="button" data-pay-statement="${escapeHtml(st.id)}">${st.status === 'paid' ? '已還款' : '標記已還款'}</button>
+            <button class="btn btn-sm" type="button" data-ignore-statement="${escapeHtml(st.id)}">${st.status === 'ignored' ? '取消忽略' : '忽略此期'}</button>
+          </div>
+        </article>`;
+      }).join('') : '<div class="empty-state">未有已設定截數日嘅信用卡帳戶；喺設定加入帳戶後會自動產生上一期同本期月結單。</div>'}
+      </div>
+    </div>
+
+    <div class="card" id="analytics-month-close" style="margin-top:16px;">
+      <div class="card-header"><div><h3 class="card-title">${escapeHtml(anchorYm)} 月尾結帳清單</h3><span class="card-subtitle">已完成 ${monthClose.completedCount}/${monthClose.totalCount}（${monthClose.completionPct}%）· 系統項目按資料自動判斷，主觀項目可手動確認</span></div><span class="tag ${monthClose.completionPct === 100 ? 'aa' : 'fx'} num">${monthClose.completionPct}%</span></div>
+      <div class="month-close-list">
+      ${monthClose.items.map((item) => `<div class="month-close-item ${item.done ? 'done' : ''}">
+        <span class="month-close-check" aria-hidden="true">${item.done ? '✓' : '○'}</span>
+        <div class="month-close-main"><strong>${escapeHtml(item.label)}</strong><small>${escapeHtml(item.detail || '')}</small></div>
+        ${item.manual ? `<label class="month-close-manual"><input type="checkbox" data-month-close-check="${escapeHtml(item.id)}" ${item.done ? 'checked' : ''} /> 已確認</label>` : ''}
+        ${item.action ? `<button class="btn btn-sm" type="button" data-month-close-action="${escapeHtml(item.action)}">${item.action === 'ledger_review' ? '去核對' : item.action === 'analytics_aa' ? '睇 AA' : item.action === 'settings_backup' ? '去備份' : '處理'}</button>` : ''}
+      </div>`).join('')}
       </div>
     </div>
 
@@ -450,6 +510,54 @@ export function renderAnalytics(root) {
       }
     </div>
   `;
+
+
+  const refreshStatements = async () => {
+    try { const res = await LedgerApi.listStatements(todayStr); state.statements = res.statements || state.statements; } catch (_) {}
+    renderCurrentView();
+  };
+  const statementPayload = (id) => {
+    const st = statementCycles.find((item) => item.id === id);
+    const totalRaw = document.getElementById(`stmt-total-${id}`)?.value;
+    return { ...st, statement_total_hkd: totalRaw === '' ? '' : Number(totalRaw), note: document.getElementById(`stmt-note-${id}`)?.value || '', paid_tx_id: document.getElementById(`stmt-paid-tx-${id}`)?.value || '' };
+  };
+  root.querySelectorAll('[data-save-statement]').forEach((btn) => btn.addEventListener('click', async () => {
+    try { await LedgerApi.saveStatement(statementPayload(btn.dataset.saveStatement)); showToast('月結單已儲存'); await refreshStatements(); }
+    catch (err) { showToast(err.message || '儲存月結單失敗', 'error'); }
+  }));
+  root.querySelectorAll('[data-pay-statement]').forEach((btn) => btn.addEventListener('click', async () => {
+    try { await LedgerApi.saveStatement(statementPayload(btn.dataset.payStatement), { markPaid: true }); showToast('已標記還款，消費唔會重複計算'); await refreshStatements(); }
+    catch (err) { showToast(err.message || '標記還款失敗', 'error'); }
+  }));
+  root.querySelectorAll('[data-ignore-statement]').forEach((btn) => btn.addEventListener('click', async () => {
+    const st = statementCycles.find((item) => item.id === btn.dataset.ignoreStatement);
+    try { await LedgerApi.saveStatement({ ...statementPayload(btn.dataset.ignoreStatement), status: st && st.status === 'ignored' ? 'open' : 'ignored' }); await refreshStatements(); }
+    catch (err) { showToast(err.message || '更新月結單失敗', 'error'); }
+  }));
+  root.querySelectorAll('[data-adjust-statement]').forEach((btn) => btn.addEventListener('click', async () => {
+    const reason = window.prompt('請輸入對帳調整原因（會寫入交易備註及 Audit Log）');
+    if (!reason) return;
+    try {
+      await LedgerApi.saveStatement(statementPayload(btn.dataset.adjustStatement));
+      const res = await LedgerApi.createStatementAdjustment(btn.dataset.adjustStatement, reason);
+      if (res.transaction) state.transactions.unshift(res.transaction);
+      showToast('已建立明確對帳調整交易'); await refreshStatements();
+    } catch (err) { showToast(err.message || '建立調整失敗', 'error'); }
+  }));
+  root.querySelectorAll('[data-month-close-check]').forEach((input) => input.addEventListener('change', async () => {
+    try {
+      const res = await LedgerApi.saveMonthCloseCheck(anchorYm, input.dataset.monthCloseCheck, input.checked);
+      state.monthCloseChecks = res.monthCloseChecks || state.monthCloseChecks;
+      renderCurrentView();
+    } catch (err) { showToast(err.message || '儲存結帳確認失敗', 'error'); }
+  }));
+  root.querySelectorAll('[data-month-close-action]').forEach((btn) => btn.addEventListener('click', () => {
+    const action = btn.dataset.monthCloseAction;
+    if (action === 'ledger_review') { state.filters.onlyReview = true; state.filters.scope = 'month'; setView('ledger'); }
+    else if (action === 'analytics_aa') { state.filters.aa = 'pending'; state.filters.scope = 'all'; setView('ledger'); }
+    else if (action === 'settings_backup') { state.settingsGroup = 'data'; setView('settings'); }
+    else if (action === 'analytics_statements') document.getElementById('analytics-statements')?.scrollIntoView({ behavior: 'smooth' });
+  }));
 
   renderSixMonthChart(document.getElementById('chart-six-month'), periodMonthsSeries);
   renderCategoryTrendChart(document.getElementById('chart-category-trend'), categoryTrend);
