@@ -61,6 +61,10 @@ async function loadInitialData() {
     state.outbox = data.outbox || [];
     updateTopbarChrome();
     renderCurrentView();
+    const cleanupCount = Number(data.recurringDuplicateCleanup && data.recurringDuplicateCleanup.count) || 0;
+    if (cleanupCount > 0) {
+      showToast(`已軟刪除 ${cleanupCount} 筆今日重複固定支出，可喺回收桶還原`);
+    }
     if (state.outbox.length && navigator.onLine) {
       LedgerApi.flushOutbox().then(async (res) => {
         state.outbox = res.outbox || [];

@@ -574,6 +574,7 @@ export const LedgerApi = {
         lastBackupAt: demo.lastBackupAt || '',
         savedViews: loadSavedViewsLocal().length ? loadSavedViewsLocal() : (demo.savedViews || []),
         monthCloseChecks: demo.monthCloseChecks || {},
+        recurringDuplicateCleanup: { count: 0, deletedCount: 0, deletions: [], kept: [] },
         outbox: loadOutbox(),
         loadedSince: since || 'all',
         hasOlderTransactions: false,
@@ -610,7 +611,11 @@ export const LedgerApi = {
         lastSync: data.lastSync || ''
       };
       localStorage.setItem(STORAGE_KEYS.LIVE_CACHE, JSON.stringify(state));
-      return { ...state, mode: 'live' };
+      return {
+        ...state,
+        recurringDuplicateCleanup: data.recurringDuplicateCleanup || { count: 0, deletedCount: 0, deletions: [], kept: [] },
+        mode: 'live'
+      };
     } catch (err) {
       // Fallback to cached live data if momentarily offline
       const cached = localStorage.getItem(STORAGE_KEYS.LIVE_CACHE);
@@ -636,6 +641,7 @@ export const LedgerApi = {
           lastBackupAt: parsed.lastBackupAt || '',
           savedViews: parsed.savedViews || loadSavedViewsLocal(),
           monthCloseChecks: parsed.monthCloseChecks || {},
+          recurringDuplicateCleanup: { count: 0, deletedCount: 0, deletions: [], kept: [] },
           outbox: loadOutbox(),
           lastSync: parsed.lastSync || '',
           mode: 'live',

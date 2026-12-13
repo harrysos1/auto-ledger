@@ -58,7 +58,8 @@ import {
   findRecurringOccurrenceTransaction,
   isRecurringOccurrenceLogged,
   mergeRecurringDefinitions,
-  planRecurringDailyRun
+  planRecurringDailyRun,
+  planDuplicateRecurringCleanup
 } from './shared-core.js';
 
 export {
@@ -120,7 +121,8 @@ export {
   findRecurringOccurrenceTransaction,
   isRecurringOccurrenceLogged,
   mergeRecurringDefinitions,
-  planRecurringDailyRun
+  planRecurringDailyRun,
+  planDuplicateRecurringCleanup
 };
 
 /**

@@ -59,7 +59,8 @@ import {
   mergeRecurringDefinitions,
   planRecurringDailyRun,
   recurringOccurrenceDate,
-  recurringOccurrenceRef
+  recurringOccurrenceRef,
+  planDuplicateRecurringCleanup
 } from '../assets/js/parser-core.js';
 import {
   DEFAULT_CATEGORIES,
@@ -1665,6 +1666,59 @@ test('planRecurringDailyRun uses scheduled occurrence date and prevents duplicat
   assertEqual(recurringOccurrenceDate({day_of_month:31},'2028-02'),'2028-02-29');
   const repeated = planRecurringDailyRun([{ ...rec, last_run_ym:'' }],[{ id:'tx_created', date:'2026-12-01', source:'recurring', type:'expense', merchant:'家用', category:'居住水電', amount_orig:4500, currency:'HKD', amount_hkd:4500, payment_method:'Cash', source_ref:recurringOccurrenceRef(rec,'2026-12'), client_mutation_id:recurringOccurrenceRef(rec,'2026-12') }],'2026-12-13');
   assertEqual(repeated.createCount,0);
+});
+
+
+// 75. One-time 2026-12-13 duplicate recurring cleanup keeps originals only
+test('planDuplicateRecurringCleanup keeps Dec 1 original and deletes Dec 13 recurring duplicate', () => {
+  const rec = { id:'rec_netflix', name:'Netflix 標準方案', day_of_month:1, amount:108, currency:'HKD', category:'訂閱服務', type:'expense', payment_method:'HSBC 信用卡', active:true, last_run_ym:'2026-11' };
+  const original = { id:'tx_original', date:'2026-12-01', timestamp:'2026-12-01T08:00:00+08:00', created_at:'2026-12-01T08:00:00+08:00', source:'recurring', type:'expense', merchant:'Netflix', category:'訂閱服務', amount_orig:108, currency:'HKD', amount_hkd:108, payment_method:'HSBC 信用卡', source_ref:'recurring_rec_old_2026-12' };
+  const duplicate = { ...original, id:'tx_duplicate', date:'2026-12-13', timestamp:'2026-12-13T08:00:00+08:00', created_at:'2026-12-13T08:00:00+08:00', merchant:'Netflix 標準方案', source_ref:recurringOccurrenceRef(rec,'2026-12'), client_mutation_id:recurringOccurrenceRef(rec,'2026-12') };
+  const plan = planDuplicateRecurringCleanup([rec],[original,duplicate]);
+  assertEqual(plan.count,1);
+  assertEqual(plan.deleteIds[0],'tx_duplicate');
+  assertEqual(plan.kept[0].id,'tx_original');
+  assertEqual(plan.repairRecurringIds[0],'rec_netflix');
+  const afterSoftDelete = [original,{ ...duplicate, deleted_at:'2026-12-13T12:30:00+08:00', deleted_by:'system' }];
+  assertEqual(planDuplicateRecurringCleanup([rec],afterSoftDelete).count,0);
+});
+
+test('planDuplicateRecurringCleanup handles same-day duplicates and manual/bank originals', () => {
+  const rec = { id:'rec_rent', name:'家用', day_of_month:13, amount:4500, currency:'HKD', category:'居住水電', type:'expense', payment_method:'Cash', active:true };
+  const first = { id:'tx_first', date:'2026-12-13', timestamp:'2026-12-13T08:00:00+08:00', created_at:'2026-12-13T08:00:00+08:00', source:'recurring', type:'expense', merchant:'家用', category:'居住水電', amount_orig:4500, currency:'HKD', amount_hkd:4500, payment_method:'Cash', source_ref:recurringOccurrenceRef(rec,'2026-12') };
+  const second = { ...first, id:'tx_second', timestamp:'2026-12-13T08:05:00+08:00', created_at:'2026-12-13T08:05:00+08:00' };
+  const sameDay = planDuplicateRecurringCleanup([rec],[second,first]);
+  assertEqual(sameDay.count,1);
+  assertEqual(sameDay.kept[0].id,'tx_first');
+  assertEqual(sameDay.deleteIds[0],'tx_second');
+
+  const manualRec = { ...rec, id:'rec_house', day_of_month:1 };
+  const manualOriginal = { ...first, id:'tx_manual', date:'2026-12-01', timestamp:'2026-12-01T09:00:00+08:00', created_at:'2026-12-01T09:00:00+08:00', source:'manual', source_ref:'' };
+  const recurringDuplicate = { ...first, id:'tx_rec_dup', source_ref:recurringOccurrenceRef(manualRec,'2026-12') };
+  const manualPlan = planDuplicateRecurringCleanup([manualRec],[manualOriginal,recurringDuplicate]);
+  assertEqual(manualPlan.count,1);
+  assertEqual(manualPlan.kept[0].id,'tx_manual');
+  assertEqual(manualPlan.deleteIds[0],'tx_rec_dup');
+});
+
+test('planDuplicateRecurringCleanup leaves distinct, ambiguous, income and no-original rows untouched', () => {
+  const netflix = { id:'rec_netflix', name:'Netflix', day_of_month:1, amount:108, currency:'HKD', category:'訂閱服務', type:'expense', payment_method:'HSBC 信用卡', active:true };
+  const spotify = { id:'rec_spotify', name:'Spotify', day_of_month:1, amount:108, currency:'HKD', category:'訂閱服務', type:'expense', payment_method:'HSBC 信用卡', active:true };
+  const netflixOriginal = { id:'tx_netflix', date:'2026-12-01', timestamp:'2026-12-01T08:00:00+08:00', created_at:'2026-12-01T08:00:00+08:00', source:'recurring', type:'expense', merchant:'Netflix', category:'訂閱服務', amount_orig:108, currency:'HKD', amount_hkd:108, payment_method:'HSBC 信用卡' };
+  const spotifyDec13 = { ...netflixOriginal, id:'tx_spotify', date:'2026-12-13', timestamp:'2026-12-13T08:00:00+08:00', created_at:'2026-12-13T08:00:00+08:00', merchant:'Spotify' };
+  assertEqual(planDuplicateRecurringCleanup([netflix,spotify],[netflixOriginal,spotifyDec13]).count,0);
+
+  const onlyDuplicate = { ...netflixOriginal, id:'tx_only', date:'2026-12-13', timestamp:'2026-12-13T08:00:00+08:00', created_at:'2026-12-13T08:00:00+08:00' };
+  assertEqual(planDuplicateRecurringCleanup([netflix],[onlyDuplicate]).count,0);
+  const deletedOriginal = { ...netflixOriginal, deleted_at:'2026-12-13T07:00:00+08:00' };
+  assertEqual(planDuplicateRecurringCleanup([netflix],[deletedOriginal,onlyDuplicate]).count,0);
+
+  const income = { id:'rec_salary', name:'薪金', day_of_month:1, amount:30000, currency:'HKD', category:'收入', type:'income', payment_method:'HSBC FPS', active:true };
+  const incomeRows = [
+    { id:'tx_income_1', date:'2026-12-01', source:'recurring', type:'income', merchant:'薪金', category:'收入', amount_orig:30000, currency:'HKD', amount_hkd:30000, payment_method:'HSBC FPS' },
+    { id:'tx_income_2', date:'2026-12-13', timestamp:'2026-12-13T08:00:00+08:00', created_at:'2026-12-13T08:00:00+08:00', source:'recurring', type:'income', merchant:'薪金', category:'收入', amount_orig:30000, currency:'HKD', amount_hkd:30000, payment_method:'HSBC FPS' }
+  ];
+  assertEqual(planDuplicateRecurringCleanup([income],incomeRows).count,0);
 });
 
 

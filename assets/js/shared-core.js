@@ -2117,6 +2117,242 @@ export function planRecurringDailyRun(recurringList, transactions, referenceDate
   };
 }
 
+
+function recurringCleanupDatePart_(value) {
+  var raw = String(value || '').trim();
+  var match = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : '';
+}
+
+function recurringCleanupCreatedKey_(tx) {
+  return String((tx && (tx.created_at || tx.timestamp)) || ((tx && tx.date) || '')).trim();
+}
+
+function recurringCleanupIsRecurringSource_(tx) {
+  return Boolean(tx) && (tx.source === 'recurring' || /^recurring[_:]/.test(String(tx.source_ref || '')) ||
+    /^recurring[_:]/.test(String(tx.client_mutation_id || '')));
+}
+
+function recurringCleanupMatch_(item, yearMonth, tx) {
+  if (!item || !tx || isDeletedTransaction(tx)) return null;
+  var ym = normalizeRecurringYearMonth(yearMonth);
+  var txDate = recurringCleanupDatePart_(tx.date);
+  if (!ym || txDate.indexOf(ym) !== 0) return null;
+  var expectedType = String(item.type || 'expense');
+  if (expectedType === 'income' || String(tx.type || 'expense') !== expectedType) return null;
+
+  var exactRef = recurringOccurrenceRef(item, ym);
+  var signatureRef = 'recurring_sig_' + backupChecksum(recurringDefinitionSignature(item)).replace(/[^a-z0-9-]/gi, '') + '_' + ym;
+  var exact = String(tx.source_ref || '') === exactRef || String(tx.source_ref || '') === signatureRef ||
+    String(tx.client_mutation_id || '') === exactRef || String(tx.client_mutation_id || '') === signatureRef;
+  var amount = recurringAmountMatch_(item, tx);
+  if (!exact && !amount.exactOrig && !amount.exactHkd) return null;
+
+  var nameMatch = recurringNamesLikelySame_(item.name, tx.merchant) ||
+    recurringNamesLikelySame_(item.name, tx.merchant_raw);
+  var categoryMatch = String(tx.category || '') === recurringCategoryForType_(item);
+  var paymentMatch = recurringPaymentLikelySame_(item.payment_method, tx.payment_method);
+  var occurrenceDate = recurringOccurrenceDate(item, ym);
+  var dateDiff = Math.abs(diffDaysYmd_(occurrenceDate, txDate));
+  var recurringSource = recurringCleanupIsRecurringSource_(tx);
+
+  if (!exact) {
+    // Cleanup deletes data, so it is deliberately stricter than daily-run
+    // suppression: a similar amount/category alone is never enough.
+    if (!nameMatch) return null;
+    if (!categoryMatch && paymentMatch !== true) return null;
+    if (!recurringSource && (!categoryMatch || (paymentMatch !== true && dateDiff > 5))) return null;
+  }
+
+  var score = exact ? 140 : 0;
+  if (amount.exactOrig) score += 35;
+  else if (amount.exactHkd) score += 30;
+  else if (amount.closeHkd) score += 12;
+  if (nameMatch) score += 40;
+  if (categoryMatch) score += 15;
+  if (paymentMatch === true) score += 10;
+  else if (paymentMatch === null) score += 3;
+  if (dateDiff === 0) score += 15;
+  else if (dateDiff <= 3) score += 8;
+  else if (dateDiff <= 7) score += 3;
+  if (recurringSource) score += 5;
+
+  return {
+    transaction: tx,
+    exact: exact,
+    recurringSource: recurringSource,
+    nameMatch: nameMatch,
+    categoryMatch: categoryMatch,
+    paymentMatch: paymentMatch,
+    dateDiff: dateDiff,
+    score: score,
+    reason: exact ? 'exact_source_ref' : (recurringSource ? 'recurring_equivalent' : 'manual_or_bank_equivalent')
+  };
+}
+
+function recurringCleanupKeepCompare_(occurrenceDate) {
+  return function (a, b) {
+    var aTx = a.transaction;
+    var bTx = b.transaction;
+    var aDate = recurringCleanupDatePart_(aTx.date);
+    var bDate = recurringCleanupDatePart_(bTx.date);
+    var aScheduled = aDate === occurrenceDate ? 0 : 1;
+    var bScheduled = bDate === occurrenceDate ? 0 : 1;
+    if (aScheduled !== bScheduled) return aScheduled - bScheduled;
+    if (aDate !== bDate) return aDate < bDate ? -1 : 1;
+    var aCreated = recurringCleanupCreatedKey_(aTx);
+    var bCreated = recurringCleanupCreatedKey_(bTx);
+    if (aCreated !== bCreated) return aCreated < bCreated ? -1 : 1;
+    if (a.recurringSource !== b.recurringSource) return a.recurringSource ? 1 : -1;
+    if (a.score !== b.score) return b.score - a.score;
+    return String(aTx.id || '').localeCompare(String(bTx.id || ''));
+  };
+}
+
+/**
+ * Plan the approved one-time cleanup for duplicate monthly recurring rows
+ * created/dated on the incident date. This is intentionally narrow: only
+ * later recurring-source duplicates are returned for soft deletion, and only
+ * when an original/earliest equivalent occurrence can be identified.
+ */
+export function planDuplicateRecurringCleanup(recurringList, transactions, options) {
+  var opts = options || {};
+  var yearMonth = normalizeRecurringYearMonth(opts.yearMonth || '2026-12') || '2026-12';
+  var duplicateDate = recurringCleanupDatePart_(opts.duplicateDate || '2026-12-13') || '2026-12-13';
+  var txList = Array.isArray(transactions) ? transactions : [];
+  var groups = [];
+  var groupBySignature = {};
+
+  (recurringList || []).forEach(function (rawItem, index) {
+    var item = rawItem || {};
+    if (String(item.type || 'expense') === 'income') return;
+    var signature = recurringDefinitionSignature(item);
+    if (!groupBySignature[signature]) {
+      groupBySignature[signature] = {
+        signature: signature,
+        item: item,
+        definitions: [],
+        occurrenceDate: recurringOccurrenceDate(item, yearMonth),
+        candidates: []
+      };
+      groups.push(groupBySignature[signature]);
+    }
+    groupBySignature[signature].definitions.push({ item: item, index: index });
+  });
+
+  var matchesByTxId = {};
+  groups.forEach(function (group) {
+    txList.forEach(function (tx) {
+      var match = recurringCleanupMatch_(group.item, yearMonth, tx);
+      if (!match || !tx.id) return;
+      match.group = group;
+      group.candidates.push(match);
+      var txId = String(tx.id);
+      if (!matchesByTxId[txId]) matchesByTxId[txId] = [];
+      matchesByTxId[txId].push(match);
+    });
+  });
+
+  // A transaction that plausibly belongs to two different definitions is
+  // ambiguous for deletion purposes, unless one match is exact.
+  var ambiguousTxIds = {};
+  Object.keys(matchesByTxId).forEach(function (txId) {
+    var matches = matchesByTxId[txId].slice().sort(function (a, b) { return b.score - a.score; });
+    if (matches.length > 1 && !matches[0].exact && matches[0].score - matches[1].score < 10) {
+      ambiguousTxIds[txId] = true;
+    }
+  });
+
+  var deletions = [];
+  var kept = [];
+  var repairRecurringIds = [];
+  var repairSeen = {};
+
+  groups.forEach(function (group) {
+    var candidates = group.candidates.filter(function (match) {
+      return !ambiguousTxIds[String(match.transaction.id)];
+    });
+    if (candidates.length < 2) return;
+
+    function isIncidentDuplicate(match) {
+      if (!match.recurringSource) return false;
+      var tx = match.transaction;
+      return recurringCleanupDatePart_(tx.date) === duplicateDate ||
+        recurringCleanupDatePart_(tx.created_at) === duplicateDate ||
+        recurringCleanupDatePart_(tx.timestamp) === duplicateDate;
+    }
+
+    var incident = candidates.filter(isIncidentDuplicate);
+    if (!incident.length) return;
+    var nonIncident = candidates.filter(function (match) { return !isIncidentDuplicate(match); });
+    var compare = recurringCleanupKeepCompare_(group.occurrenceDate);
+    var keeper = null;
+    if (nonIncident.length) {
+      keeper = nonIncident.slice().sort(compare)[0];
+    } else if (incident.length >= 2) {
+      keeper = incident.slice().sort(compare)[0];
+    }
+    if (!keeper) return;
+
+    var groupDeletions = incident.filter(function (match) {
+      return String(match.transaction.id) !== String(keeper.transaction.id);
+    });
+    if (!groupDeletions.length) return;
+
+    kept.push({
+      id: String(keeper.transaction.id),
+      merchant: String(keeper.transaction.merchant || group.item.name || ''),
+      date: recurringCleanupDatePart_(keeper.transaction.date),
+      amount_hkd: Math.abs(Number(keeper.transaction.amount_hkd) || 0),
+      recurringId: String(group.item.id || ''),
+      recurringName: String(group.item.name || '')
+    });
+
+    group.definitions.forEach(function (entry) {
+      var id = String(entry.item.id || '').trim();
+      if (id && !repairSeen[id]) {
+        repairSeen[id] = true;
+        repairRecurringIds.push(id);
+      }
+    });
+
+    groupDeletions.forEach(function (match) {
+      var tx = match.transaction;
+      deletions.push({
+        id: String(tx.id),
+        merchant: String(tx.merchant || group.item.name || ''),
+        date: recurringCleanupDatePart_(tx.date),
+        created_at: String(tx.created_at || tx.timestamp || ''),
+        amount_orig: Math.abs(Number(tx.amount_orig) || 0),
+        currency: String(tx.currency || 'HKD').toUpperCase(),
+        amount_hkd: Math.abs(Number(tx.amount_hkd) || 0),
+        keptId: String(keeper.transaction.id),
+        keptDate: recurringCleanupDatePart_(keeper.transaction.date),
+        recurringId: String(group.item.id || ''),
+        recurringName: String(group.item.name || ''),
+        occurrenceDate: group.occurrenceDate,
+        reason: match.reason
+      });
+    });
+  });
+
+  deletions.sort(function (a, b) {
+    return String(a.merchant).localeCompare(String(b.merchant)) ||
+      String(a.created_at).localeCompare(String(b.created_at)) ||
+      String(a.id).localeCompare(String(b.id));
+  });
+
+  return {
+    yearMonth: yearMonth,
+    duplicateDate: duplicateDate,
+    count: deletions.length,
+    deleteIds: deletions.map(function (item) { return item.id; }),
+    deletions: deletions,
+    kept: kept,
+    repairRecurringIds: repairRecurringIds
+  };
+}
+
 function recurringAlreadyLogged_(item, occurrenceDate, transactions) {
   if (!item || !occurrenceDate) return null;
   var found = findRecurringOccurrenceTransaction(item, String(occurrenceDate).slice(0, 7), transactions || []);
