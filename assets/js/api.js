@@ -670,11 +670,17 @@ export const LedgerApi = {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
       const state = loadDemoState();
+      const existingExact = (state.transactions || []).find((tx) =>
+        (txPayload.client_mutation_id && String(tx.client_mutation_id || '') === String(txPayload.client_mutation_id)) ||
+        (txPayload.source_ref && String(tx.source_ref || '') === String(txPayload.source_ref)) ||
+        (txPayload.id && String(tx.id || '') === String(txPayload.id))
+      );
+      if (existingExact) return normalizeDemoTx(existingExact);
       const { amount_hkd, fx_rate } = convertToHkd(txPayload.amount_orig, txPayload.currency || 'HKD', fxRates);
       const recovered = Math.min(amount_hkd, Math.max(0, Number(txPayload.recovered_hkd) || 0));
       const splitExpected = Math.round(Math.max(0, Number(txPayload.split_expected_hkd) || 0) * 100) / 100;
       const newTx = {
-        id: `demo_${Date.now()}`,
+        id: txPayload.id || `demo_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         date: formatHktDate(txPayload.date || new Date()),
         timestamp: txPayload.timestamp || new Date().toISOString(),
         source: txPayload.source || 'manual',
@@ -695,6 +701,7 @@ export const LedgerApi = {
         linked_tx_id: String(txPayload.linked_tx_id || '').trim(),
         tags: normalizeTagsString(txPayload.tags || ''),
         split_expected_hkd: splitExpected,
+        source_ref: txPayload.source_ref || '',
         deleted_at: '',
         deleted_by: '',
         classification_source: txPayload.classification_source || (txPayload.source === 'recurring' ? 'recurring' : (txPayload.source === 'import' ? 'import' : 'manual')),
@@ -1165,9 +1172,9 @@ export const LedgerApi = {
     const cfg = getStoredConfig();
     if (cfg.mode !== 'live') {
       const state = loadDemoState();
-      state.recurring = normalizedList;
+      state.recurring = mergeRecurringDefinitions(state.recurring || [], normalizedList).map(normalizeRecurringItem);
       saveDemoState(state);
-      return normalizedList;
+      return state.recurring;
     }
     const res = await callGasApi('saveRecurring', { recurring: normalizedList });
     return (res.recurring || []).map(normalizeRecurringItem);
@@ -1515,7 +1522,7 @@ export const LedgerApi = {
         includeAuditLog: options.includeAuditLog === true,
         exportedAt,
         milestone: '6.5',
-        frontendCache: 'auto-ledger-v18'
+        frontendCache: 'auto-ledger-v20'
       });
       demo.lastBackupAt = exportedAt;
       saveDemoState(demo);
@@ -1563,7 +1570,26 @@ export const LedgerApi = {
       for (const [backupKey, stateKey] of collections) {
         try {
           const incomingList = Array.isArray(incoming[backupKey]) ? incoming[backupKey] : [];
-          if (mode === 'replace') {
+          if (backupKey === 'recurring' && mode === 'replace') {
+            demo.recurring = mergeRecurringDefinitions(demo.recurring || [], incomingList).map(normalizeRecurringItem);
+            completed.push(`recurring:${demo.recurring.length}`);
+          } else if (backupKey === 'recurring') {
+            const mergedIncoming = mergeRecurringDefinitions(demo.recurring || [], incomingList);
+            const finalRecurring = (demo.recurring || []).map((item) => {
+              const match = mergedIncoming.find((candidate) =>
+                String(candidate.id || '') === String(item.id || '') ||
+                recurringDefinitionSignature(candidate) === recurringDefinitionSignature(item)
+              );
+              return { ...item, last_run_ym: maxRecurringYearMonth(item.last_run_ym, match?.last_run_ym) };
+            });
+            const currentIds = new Set(finalRecurring.map((item) => String(item.id || '')));
+            const currentSignatures = new Set(finalRecurring.map((item) => recurringDefinitionSignature(item)));
+            const additions = mergedIncoming.filter((item) =>
+              !currentIds.has(String(item.id || '')) && !currentSignatures.has(recurringDefinitionSignature(item))
+            );
+            demo.recurring = [...finalRecurring, ...structuredClone(additions)].map(normalizeRecurringItem);
+            completed.push(`recurring:+${additions.length}`);
+          } else if (mode === 'replace') {
             demo[stateKey] = structuredClone(incomingList);
             completed.push(`${backupKey}:${incomingList.length}`);
           } else {

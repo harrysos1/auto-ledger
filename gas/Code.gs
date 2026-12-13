@@ -1440,7 +1440,7 @@ function buildBackupPayload(data, options) {
     exportedAt: opts.exportedAt || new Date().toISOString(),
     app: {
       milestone: opts.milestone || '6.5',
-      frontendCache: opts.frontendCache || 'auto-ledger-v18'
+      frontendCache: opts.frontendCache || 'auto-ledger-v20'
     },
     options: {
       includeTrash: includeTrash,
@@ -1894,25 +1894,329 @@ function recurringOccurrenceInMonth_(item, yearMonth) {
   return clampDayYmd_(Number(parts[0]), Number(parts[1]), item && item.day_of_month);
 }
 
+function normalizeRecurringYearMonth(value) {
+  if (value instanceof Date && !isNaN(value.getTime())) {
+    return formatYmdUtc_(value.getTime() + 8 * 3600 * 1000).slice(0, 7);
+  }
+  var raw = String(value || '').trim();
+  if (!raw) return '';
+  var iso = raw.match(/^(\d{4})-(\d{1,2})(?:-\d{1,2})?(?:T.*)?$/);
+  if (iso) {
+    var month = Number(iso[2]);
+    return month >= 1 && month <= 12 ? iso[1] + '-' + ('0' + month).slice(-2) : '';
+  }
+  var slash = raw.match(/^(\d{4})[\/-](\d{1,2})/);
+  if (slash) {
+    var slashMonth = Number(slash[2]);
+    return slashMonth >= 1 && slashMonth <= 12 ? slash[1] + '-' + ('0' + slashMonth).slice(-2) : '';
+  }
+  var parsed = new Date(raw);
+  if (!isNaN(parsed.getTime())) return formatYmdUtc_(parsed.getTime() + 8 * 3600 * 1000).slice(0, 7);
+  return '';
+}
+
+function maxRecurringYearMonth(a, b) {
+  var left = normalizeRecurringYearMonth(a);
+  var right = normalizeRecurringYearMonth(b);
+  if (!left) return right;
+  if (!right) return left;
+  return left >= right ? left : right;
+}
+
+function recurringOccurrenceDate(item, yearMonth) {
+  var ym = normalizeRecurringYearMonth(yearMonth);
+  if (!ym) return '';
+  return recurringOccurrenceInMonth_(item || {}, ym);
+}
+
+function recurringNameTokens_(value) {
+  return merchantTokens(value).filter(function (token) {
+    return ['每月', '固定', '自動', '入帳', '支出', '訂閱', '會籍', '方案', 'monthly', 'subscription'].indexOf(token) === -1;
+  });
+}
+
+function recurringNamesLikelySame_(a, b) {
+  var ta = recurringNameTokens_(a);
+  var tb = recurringNameTokens_(b);
+  if (!ta.length || !tb.length) return false;
+  var ca = ta.join('');
+  var cb = tb.join('');
+  if (ca === cb) return true;
+  var minCompact = /[\u3400-\u9fff]/.test(ca + cb) ? 2 : 4;
+  if (ca.length >= minCompact && cb.length >= minCompact && (ca.indexOf(cb) !== -1 || cb.indexOf(ca) !== -1)) return true;
+  var overlap = 0;
+  ta.forEach(function (token) { if (tb.indexOf(token) !== -1) overlap += 1; });
+  if (!overlap) return false;
+  var smaller = Math.min(ta.length, tb.length);
+  var union = ta.length + tb.length - overlap;
+  if (overlap === smaller) return true;
+  return union > 0 && overlap / union >= 0.6;
+}
+
+function recurringPaymentLikelySame_(a, b) {
+  var left = String(a || '').trim().toLowerCase();
+  var right = String(b || '').trim().toLowerCase();
+  if (!left || !right) return null;
+  if (left === right) return true;
+  var keywords = ['hsbc', 'aeon', 'dbs', 'payme', 'octopus', '八達通', 'fps', '轉數快', 'cash', '現金', '創興', 'chong hing', '渣打', 'standard chartered', '恒生', 'hang seng', '中銀', 'boc', 'citibank', '花旗'];
+  for (var i = 0; i < keywords.length; i++) {
+    if (left.indexOf(keywords[i]) !== -1 && right.indexOf(keywords[i]) !== -1) return true;
+  }
+  if ((left.indexOf('cash') !== -1 || left.indexOf('現金') !== -1) &&
+      (right.indexOf('cash') !== -1 || right.indexOf('現金') !== -1)) return true;
+  return recurringNamesLikelySame_(left, right);
+}
+
+function recurringCategoryForType_(item) {
+  var type = String((item && item.type) || 'expense');
+  if (type === 'investment') return '投資儲蓄';
+  if (type === 'income') return '收入';
+  if (type === 'transfer') return '內部轉帳';
+  return String((item && item.category) || '其他');
+}
+
+function recurringDefinitionSignature(item) {
+  var rec = item || {};
+  return [
+    String(rec.type || 'expense'),
+    String(Math.min(31, Math.max(1, parseInt(rec.day_of_month, 10) || 1))),
+    roundMoney_(Math.abs(Number(rec.amount) || 0)).toFixed(2),
+    String(rec.currency || 'HKD').toUpperCase(),
+    recurringNameTokens_(rec.name).join(''),
+    recurringCategoryForType_(rec),
+    merchantTokens(rec.payment_method).join('')
+  ].join('|');
+}
+
+function recurringOccurrenceRef(item, yearMonth) {
+  var ym = normalizeRecurringYearMonth(yearMonth);
+  if (!ym) return '';
+  var id = String((item && item.id) || '').trim();
+  if (id) return 'recurring_' + id + '_' + ym;
+  return 'recurring_sig_' + backupChecksum(recurringDefinitionSignature(item)).replace(/[^a-z0-9-]/gi, '') + '_' + ym;
+}
+
+function recurringAmountMatch_(item, tx) {
+  var expectedOrig = Math.abs(Number(item && item.amount) || 0);
+  var expectedCurrency = String((item && item.currency) || 'HKD').toUpperCase();
+  var txOrig = Math.abs(Number(tx && tx.amount_orig) || 0);
+  var txCurrency = String((tx && tx.currency) || 'HKD').toUpperCase();
+  var exactOrig = expectedCurrency === txCurrency && Math.abs(expectedOrig - txOrig) <= 0.01;
+  var expectedHkd = recurringAmountHkd_(item, null);
+  var txHkd = Math.abs(Number(tx && tx.amount_hkd) || 0);
+  var hkdDiff = Math.abs(expectedHkd - txHkd);
+  return {
+    exactOrig: exactOrig,
+    exactHkd: hkdDiff <= 0.01,
+    closeHkd: hkdDiff <= Math.max(1, expectedHkd * 0.02),
+    expectedHkd: expectedHkd,
+    txHkd: txHkd,
+    diffHkd: hkdDiff
+  };
+}
+
+function findRecurringOccurrenceTransaction(item, yearMonth, transactions) {
+  var ym = normalizeRecurringYearMonth(yearMonth);
+  if (!item || !ym) return null;
+  var occurrenceDate = recurringOccurrenceDate(item, ym);
+  var expectedType = String(item.type || 'expense');
+  var expectedCategory = recurringCategoryForType_(item);
+  var exactRef = recurringOccurrenceRef(item, ym);
+  var signatureRef = 'recurring_sig_' + backupChecksum(recurringDefinitionSignature(item)).replace(/[^a-z0-9-]/gi, '') + '_' + ym;
+  var list = transactions || [];
+
+  for (var i = 0; i < list.length; i++) {
+    var exactTx = list[i];
+    if (!exactTx) continue;
+    if (String(exactTx.source_ref || '') === exactRef || String(exactTx.source_ref || '') === signatureRef ||
+        String(exactTx.client_mutation_id || '') === exactRef || String(exactTx.client_mutation_id || '') === signatureRef) {
+      return { transaction: exactTx, reason: 'exact_source_ref', exact: true, deleted: isDeletedTransaction(exactTx) };
+    }
+  }
+
+  var best = null;
+  list.forEach(function (tx) {
+    if (!tx || String(tx.date || '').indexOf(ym) !== 0) return;
+    if (String(tx.type || 'expense') !== expectedType) return;
+    var amount = recurringAmountMatch_(item, tx);
+    if (!amount.exactOrig && !amount.closeHkd) return;
+    var recurringSource = tx.source === 'recurring' || /^recurring[_:]/.test(String(tx.source_ref || ''));
+    var deleted = isDeletedTransaction(tx);
+    if (deleted && !recurringSource) return;
+    var nameMatch = recurringNamesLikelySame_(item.name, tx.merchant) ||
+      recurringNamesLikelySame_(item.name, tx.merchant_raw);
+    var categoryMatch = String(tx.category || '') === expectedCategory;
+    var paymentMatch = recurringPaymentLikelySame_(item.payment_method, tx.payment_method);
+    var dateDiff = Math.abs(diffDaysYmd_(occurrenceDate, String(tx.date || '').slice(0, 10)));
+    var score = 0;
+    var reason = '';
+
+    if (recurringSource) {
+      if (amount.exactOrig) score += 35;
+      else if (amount.exactHkd) score += 30;
+      else score += 18;
+      if (nameMatch) score += 35;
+      if (categoryMatch) score += 15;
+      if (paymentMatch === true) score += 10;
+      else if (paymentMatch === null) score += 4;
+      if (dateDiff === 0) score += 15;
+      else if (dateDiff <= 3) score += 10;
+      else if (dateDiff <= 7) score += 4;
+      var strongRecurring = (nameMatch && (categoryMatch || paymentMatch === true || dateDiff <= 7)) ||
+        (categoryMatch && paymentMatch === true && dateDiff <= 3 && (amount.exactOrig || amount.exactHkd));
+      if (!strongRecurring || score < 65) return;
+      reason = deleted ? 'deleted_recurring_occurrence' : 'recurring_equivalent';
+    } else {
+      if (!nameMatch || !categoryMatch) return;
+      if (!amount.exactOrig && !(amount.exactHkd && paymentMatch !== false && dateDiff <= 5)) return;
+      if (paymentMatch === false && dateDiff > 5) return;
+      if (paymentMatch !== true && dateDiff > 5) return;
+      score = 70 + (paymentMatch === true ? 15 : 0) + (dateDiff <= 3 ? 10 : 5) + (amount.exactOrig ? 5 : 0);
+      reason = 'manual_or_bank_equivalent';
+    }
+
+    if (!best || score > best.score) {
+      best = { transaction: tx, reason: reason, exact: false, deleted: deleted, score: score };
+    }
+  });
+  return best;
+}
+
+function isRecurringOccurrenceLogged(item, yearMonth, transactions) {
+  return Boolean(findRecurringOccurrenceTransaction(item, yearMonth, transactions));
+}
+
+function recurringDefinitionsLikelySame_(a, b) {
+  if (!a || !b) return false;
+  if (String(a.id || '') && String(a.id || '') === String(b.id || '')) return true;
+  if (recurringDefinitionSignature(a) === recurringDefinitionSignature(b)) return true;
+  if (String(a.type || 'expense') !== String(b.type || 'expense')) return false;
+  if (Number(a.day_of_month || 1) !== Number(b.day_of_month || 1)) return false;
+  if (!recurringNamesLikelySame_(a.name, b.name)) return false;
+  if (recurringCategoryForType_(a) !== recurringCategoryForType_(b)) return false;
+  var paymentMatch = recurringPaymentLikelySame_(a.payment_method, b.payment_method);
+  if (paymentMatch === false) return false;
+  var amountA = Math.abs(Number(a.amount) || 0);
+  var amountB = Math.abs(Number(b.amount) || 0);
+  var currencyA = String(a.currency || 'HKD').toUpperCase();
+  var currencyB = String(b.currency || 'HKD').toUpperCase();
+  if (currencyA === currencyB && Math.abs(amountA - amountB) <= 0.01) return true;
+  return paymentMatch === true && currencyA === currencyB && amountA > 0 && amountB > 0 &&
+    Math.abs(amountA - amountB) / Math.max(amountA, amountB) <= 0.2;
+}
+
+function mergeRecurringDefinitions(currentList, incomingList) {
+  var current = Array.isArray(currentList) ? currentList : [];
+  var incoming = Array.isArray(incomingList) ? incomingList : [];
+  var usedCurrentIds = {};
+  var usedOutputIds = {};
+
+  function findCurrent(item, exactIdOnly) {
+    var i;
+    if (item && item.id) {
+      for (i = 0; i < current.length; i++) {
+        if (String(current[i].id || '') === String(item.id)) return current[i];
+      }
+    }
+    if (exactIdOnly) return null;
+    for (i = 0; i < current.length; i++) {
+      if (recurringDefinitionSignature(current[i]) === recurringDefinitionSignature(item)) return current[i];
+    }
+    for (i = 0; i < current.length; i++) {
+      if (recurringDefinitionsLikelySame_(current[i], item)) return current[i];
+    }
+    return null;
+  }
+
+  return incoming.map(function (rawItem, index) {
+    var item = Object.assign({}, rawItem || {});
+    var matched = findCurrent(item, false);
+    var matchedId = matched ? String(matched.id || '').trim() : '';
+    var incomingId = String(item.id || '').trim();
+    var nextId = '';
+
+    if (matchedId && !usedCurrentIds[matchedId]) {
+      nextId = matchedId;
+      usedCurrentIds[matchedId] = true;
+    } else if (incomingId && !usedOutputIds[incomingId]) {
+      nextId = incomingId;
+    } else {
+      nextId = 'rec_sig_' + backupChecksum(recurringDefinitionSignature(item)).replace(/[^a-z0-9-]/gi, '').slice(0, 24);
+      if (usedOutputIds[nextId]) nextId += '_' + (index + 1);
+    }
+    usedOutputIds[nextId] = true;
+    item.id = nextId;
+    item.last_run_ym = maxRecurringYearMonth(matched && matched.last_run_ym, item.last_run_ym);
+    return item;
+  });
+}
+
+function planRecurringDailyRun(recurringList, transactions, referenceDate) {
+  var ref = parseYmdParts_(referenceDate) ? String(referenceDate).slice(0, 10) : currentHktYmd_();
+  var ym = ref.slice(0, 7);
+  var seenSignatures = {};
+  var actions = (recurringList || []).map(function (item, index) {
+    var rec = item || {};
+    var occurrenceDate = recurringOccurrenceDate(rec, ym);
+    var base = {
+      index: index,
+      item: rec,
+      yearMonth: ym,
+      occurrenceDate: occurrenceDate,
+      timestamp: occurrenceDate ? occurrenceDate + 'T08:00:00+08:00' : '',
+      sourceRef: recurringOccurrenceRef(rec, ym),
+      clientMutationId: recurringOccurrenceRef(rec, ym),
+      signature: recurringDefinitionSignature(rec),
+      repairLastRunYm: ''
+    };
+    if (rec.active === false || String(rec.active).toLowerCase() === 'false') {
+      base.action = 'skip_inactive';
+      return base;
+    }
+    if (String(rec.type || 'expense') === 'income') {
+      base.action = 'skip_income_forecast_only';
+      return base;
+    }
+    if (!occurrenceDate || occurrenceDate > ref) {
+      base.action = 'skip_future';
+      return base;
+    }
+    if (seenSignatures[base.signature]) {
+      base.action = 'skip_duplicate_definition';
+      base.repairLastRunYm = ym;
+      return base;
+    }
+    seenSignatures[base.signature] = true;
+    var lastRun = normalizeRecurringYearMonth(rec.last_run_ym);
+    if (lastRun >= ym) {
+      base.action = 'skip_already_run';
+      return base;
+    }
+    var existing = findRecurringOccurrenceTransaction(rec, ym, transactions || []);
+    if (existing) {
+      base.action = 'skip_existing';
+      base.existingTransaction = existing.transaction;
+      base.reason = existing.reason;
+      base.repairLastRunYm = ym;
+      return base;
+    }
+    base.action = 'create';
+    base.repairLastRunYm = ym;
+    return base;
+  });
+  return {
+    referenceDate: ref,
+    yearMonth: ym,
+    actions: actions,
+    createCount: actions.filter(function (action) { return action.action === 'create'; }).length,
+    skipCount: actions.filter(function (action) { return action.action !== 'create'; }).length
+  };
+}
+
 function recurringAlreadyLogged_(item, occurrenceDate, transactions) {
   if (!item || !occurrenceDate) return null;
-  var yearMonth = occurrenceDate.slice(0, 7);
-  var expectedType = item.type || 'expense';
-  var expectedAmount = recurringAmountHkd_(item, null);
-  var candidates = (transactions || []).filter(function (tx) {
-    if (!tx || isDeletedTransaction(tx)) return false;
-    if (String(tx.date || '').indexOf(yearMonth) !== 0) return false;
-    if (tx.type !== expectedType) return false;
-    var amountDiff = Math.abs(Math.abs(Number(tx.amount_hkd) || 0) - expectedAmount);
-    if (amountDiff > Math.max(1, expectedAmount * 0.02)) return false;
-    var txText = [tx.merchant, tx.merchant_raw, tx.note].join(' ').toLowerCase();
-    var itemName = String(item.name || '').trim().toLowerCase();
-    var nameMatch = itemName && (txText.indexOf(itemName) !== -1 || itemName.indexOf(String(tx.merchant || '').trim().toLowerCase()) !== -1);
-    var recurringSource = tx.source === 'recurring' || String(tx.source_ref || '').indexOf('recurring:') === 0;
-    var dateDiff = Math.abs(diffDaysYmd_(occurrenceDate, String(tx.date || '').slice(0, 10)));
-    return (recurringSource && (nameMatch || dateDiff <= 3)) || (nameMatch && dateDiff <= 5);
-  });
-  return candidates.length ? candidates[0] : null;
+  var found = findRecurringOccurrenceTransaction(item, String(occurrenceDate).slice(0, 7), transactions || []);
+  return found && !found.deleted ? found.transaction : null;
 }
 
 function computeBudgetPace(transactions, budgets, referenceDate) {
@@ -2567,6 +2871,15 @@ function computeMonthCloseChecklist(input) {
     parseCsvText: parseCsvText,
     detectCsvMapping: detectCsvMapping,
     planCsvImport: planCsvImport,
+    normalizeRecurringYearMonth: normalizeRecurringYearMonth,
+    maxRecurringYearMonth: maxRecurringYearMonth,
+    recurringOccurrenceDate: recurringOccurrenceDate,
+    recurringDefinitionSignature: recurringDefinitionSignature,
+    recurringOccurrenceRef: recurringOccurrenceRef,
+    findRecurringOccurrenceTransaction: findRecurringOccurrenceTransaction,
+    isRecurringOccurrenceLogged: isRecurringOccurrenceLogged,
+    mergeRecurringDefinitions: mergeRecurringDefinitions,
+    planRecurringDailyRun: planRecurringDailyRun,
     computeBudgetPace: computeBudgetPace,
     computeCashFlowForecast: computeCashFlowForecast,
     generateStatementCycles: generateStatementCycles,
@@ -3814,19 +4127,28 @@ function processIncomingTransaction_(payload) {
 function addManualTransactionInternal_(payload) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   ensureColumns_(ss.getSheetByName(SHEETS.TX), TX_REQUIRED_HEADERS, '#0F172A');
+  const existingTransactions = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
   if (payload.client_mutation_id) {
-    const existingMutation = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_).filter(function (tx) {
+    const existingMutation = existingTransactions.filter(function (tx) {
       return String(tx.client_mutation_id || '') === String(payload.client_mutation_id);
     })[0];
     if (existingMutation) {
-      return { ok: true, transaction: existingMutation, idempotent: true };
+      return { ok: true, transaction: existingMutation, idempotent: true, reason: 'exact_client_mutation_id' };
+    }
+  }
+  if (payload.source_ref) {
+    const existingSourceRef = existingTransactions.filter(function (tx) {
+      return String(tx.source_ref || '') === String(payload.source_ref);
+    })[0];
+    if (existingSourceRef) {
+      return { ok: true, transaction: existingSourceRef, idempotent: true, reason: 'exact_source_ref' };
     }
   }
   if (payload.id) {
-    const existingById = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_).filter(function (tx) {
+    const existingById = existingTransactions.filter(function (tx) {
       return String(tx.id || '') === String(payload.id);
     })[0];
-    if (existingById) return { ok: true, transaction: existingById, idempotent: true };
+    if (existingById) return { ok: true, transaction: existingById, idempotent: true, reason: 'exact_id' };
   }
   const converted = convertToHkd_(payload.amount_orig || 0, payload.currency || 'HKD');
   const fx = payload.amount_hkd !== undefined && payload.amount_hkd !== null && payload.amount_hkd !== ''
@@ -3916,20 +4238,25 @@ function addManualTransactionInternal_(payload) {
   return { ok: true, transaction: normalizeTransactionForOutput_(tx) };
 }
 
-function addManualTransaction_(payload) {
+function addManualTransaction_(payload, options) {
   const startedAt = Date.now();
   const source = payload && payload.source === 'recurring' ? 'recurring' : 'manual';
+  const opts = options || {};
+  const lock = opts.alreadyLocked ? null : LockService.getScriptLock();
+  if (lock) lock.waitLock(15000);
   try {
     const result = addManualTransactionInternal_(payload || {});
+    const idempotent = Boolean(result && result.idempotent);
     recordAutomationEvent_({
       source: source,
-      event_type: 'created',
+      event_type: idempotent ? 'skipped' : 'created',
       status: 'success',
       tx_id: result.transaction && result.transaction.id,
       source_ref: (payload && payload.source_ref) || '',
-      added_count: 1,
+      added_count: idempotent ? 0 : 1,
+      skipped_count: idempotent ? 1 : 0,
       duration_ms: Date.now() - startedAt,
-      details: { stage: source === 'recurring' ? 'recurring_created' : 'manual_created' }
+      details: { stage: idempotent ? 'idempotent_skip' : (source === 'recurring' ? 'recurring_created' : 'manual_created'), reason: result.reason || '' }
     });
     return result;
   } catch (err) {
@@ -3943,6 +4270,8 @@ function addManualTransaction_(payload) {
       details: { stage: 'manual_create_failed' }
     });
     throw err;
+  } finally {
+    if (lock) lock.releaseLock();
   }
 }
 
@@ -4367,81 +4696,67 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
 /* ==================== Recurring Check ==================== */
 
 function isRecurringAlreadyLogged_(rec, ym, existingTx) {
-  if (!rec || !ym || !Array.isArray(existingTx)) return false;
-  const recRef = rec.id ? ('recurring_' + rec.id + '_' + ym) : '';
-  const recName = String(rec.name || '').trim();
-  const recAmount = Number(rec.amount) || 0;
-
-  for (let i = 0; i < existingTx.length; i++) {
-    const tx = existingTx[i];
-    if (recRef && tx.source_ref && String(tx.source_ref) === recRef) return true;
-    if (SharedCore.isDeletedTransaction(tx)) continue;
-    if (
-      tx.source === 'recurring' &&
-      String(tx.date || '').indexOf(ym) === 0 &&
-      String(tx.merchant || '').trim() === recName &&
-      Math.abs((Number(tx.amount_orig) || 0) - recAmount) < 0.01
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return SharedCore.isRecurringOccurrenceLogged(rec, ym, existingTx || []);
 }
 
 function runDailyRecurringCheckInternal_() {
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  lock.waitLock(30000);
   try {
-    const now = new Date();
-    const hktStr = Utilities.formatDate(now, 'Asia/Hong_Kong', 'yyyy-MM-dd');
+    const hktStr = Utilities.formatDate(new Date(), 'Asia/Hong_Kong', 'yyyy-MM-dd');
     const ym = hktStr.slice(0, 7);
-    const todayDay = Number(hktStr.slice(8, 10));
-    const y = Number(ym.slice(0, 4));
-    const m = Number(ym.slice(5, 7));
-    const lastDayOfMonth = new Date(y, m, 0).getDate();
 
     ensureTrustFoundation_();
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RECURRING);
     if (!sheet || sheet.getLastRow() <= 1) return { ok: true, added: 0, merged: 0, skipped: 0, failed: 0 };
-    const rows = readObjects_(SHEETS.RECURRING);
-    const existingTx = readObjects_(SHEETS.TX);
+    const rawRows = readObjects_(SHEETS.RECURRING);
+    const rows = SharedCore.mergeRecurringDefinitions(rawRows, rawRows);
+    const existingTx = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
     const rawLastRuns = sheet.getRange(2, 10, sheet.getLastRow() - 1, 1).getValues();
+    const plan = SharedCore.planRecurringDailyRun(rows, existingTx, hktStr);
     let touched = false;
     let added = 0;
     let skipped = 0;
 
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      if (r.active === false || String(r.active).toLowerCase() === 'false') continue;
-
-      const normalizedLastRun = normalizeYearMonth_(r.last_run_ym);
-      if (normalizedLastRun === ym) {
-        const rawCell = rawLastRuns[i] ? rawLastRuns[i][0] : '';
-        if (rawCell instanceof Date || String(rawCell) !== ym) {
-          sheet.getRange(i + 2, 10).setNumberFormat('@').setValue(ym);
-          touched = true;
-        }
-        continue;
-      }
-
-      if (r.type === 'income') {
-        // Fixed income is forecast-only: never auto-create confirmed income.
-        continue;
-      }
-      const targetDay = Math.min(Number(r.day_of_month) || 1, lastDayOfMonth);
-      if (todayDay < targetDay) continue;
-
-      const recRef = 'recurring_' + (r.id || i) + '_' + ym;
-      if (isRecurringAlreadyLogged_(r, ym, existingTx)) {
-        skipped++;
-        sheet.getRange(i + 2, 10).setNumberFormat('@').setValue(ym);
+    function writeLastRun(rowIndex, value) {
+      const next = SharedCore.maxRecurringYearMonth(rows[rowIndex] && rows[rowIndex].last_run_ym, value);
+      if (!next) return;
+      const rawCell = rawLastRuns[rowIndex] ? rawLastRuns[rowIndex][0] : '';
+      if (rawCell instanceof Date || String(rawCell || '') !== next) {
+        sheet.getRange(rowIndex + 2, 10).setNumberFormat('@').setValue(next);
+        rawLastRuns[rowIndex][0] = next;
         touched = true;
-        continue;
       }
+      rows[rowIndex].last_run_ym = next;
+    }
+
+    rows.forEach(function (row, index) {
+      if (String(rawRows[index].id || '') !== String(row.id || '')) {
+        sheet.getRange(index + 2, 1).setValue(row.id);
+        touched = true;
+      }
+      if (SharedCore.normalizeRecurringYearMonth(rawRows[index].last_run_ym) !== SharedCore.normalizeRecurringYearMonth(row.last_run_ym)) {
+        writeLastRun(index, row.last_run_ym);
+      }
+    });
+
+    plan.actions.forEach(function (action) {
+      const r = action.item;
+      if (action.action === 'skip_already_run') {
+        writeLastRun(action.index, ym);
+        skipped++;
+        return;
+      }
+      if (action.action === 'skip_existing' || action.action === 'skip_duplicate_definition') {
+        writeLastRun(action.index, action.repairLastRunYm || ym);
+        skipped++;
+        return;
+      }
+      if (action.action !== 'create') return;
 
       const created = addManualTransaction_({
-        date: hktStr,
-        timestamp: hktStr + 'T08:00:00+08:00',
+        date: action.occurrenceDate,
+        timestamp: action.timestamp,
         source: 'recurring',
         type: r.type || 'expense',
         merchant: r.name,
@@ -4450,22 +4765,26 @@ function runDailyRecurringCheckInternal_() {
         currency: r.currency || 'HKD',
         payment_method: r.payment_method || 'HSBC 信用卡',
         note: '每月固定自動入帳',
-        source_ref: recRef
-      });
+        source_ref: action.sourceRef,
+        client_mutation_id: action.clientMutationId
+      }, { alreadyLocked: true });
+
       if (created && created.transaction) {
         existingTx.push(created.transaction);
-        added++;
+        if (created.idempotent) skipped++;
+        else added++;
       }
-      sheet.getRange(i + 2, 10).setNumberFormat('@').setValue(ym);
-      touched = true;
+      // Even if this write fails, the exact source_ref/client_mutation_id and
+      // equivalent-occurrence checks make the next run skip and repair it.
+      writeLastRun(action.index, ym);
       try {
-        if (created && created.transaction) {
+        if (created && created.transaction && !created.idempotent) {
           notifyNewTransactionIfEnabled_(created.transaction);
         }
       } catch (notifyErr) {
         console.error('Telegram recurring notification error:', notifyErr.message);
       }
-    }
+    });
     if (touched) invalidateBootstrapCache_();
     return { ok: true, added: added, merged: 0, skipped: skipped, failed: 0 };
   } finally {
@@ -5756,28 +6075,39 @@ function replaceBudgets_(budgets) {
 }
 
 function replaceRecurring_(list) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RECURRING);
-  if (sheet.getLastRow() > 1) sheet.getRange(2, 1, sheet.getLastRow() - 1, 10).clearContent();
-  if (list.length) {
-    const rows = list.map(function (r) {
-      return [
-        r.id || 'rec_' + Utilities.getUuid().slice(0, 6),
-        r.name,
-        r.day_of_month,
-        r.amount,
-        r.currency || 'HKD',
-        r.category,
-        r.type || 'expense',
-        r.payment_method || '',
-        r.active !== false,
-        normalizeYearMonth_(r.last_run_ym)
-      ];
-    });
-    sheet.getRange(2, 10, rows.length, 1).setNumberFormat('@');
-    sheet.getRange(2, 1, rows.length, 10).setValues(rows);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const headers = ['id', 'name', 'day_of_month', 'amount', 'currency', 'category', 'type', 'payment_method', 'active', 'last_run_ym'];
+    const sheet = ensureSheet_(ss, SHEETS.RECURRING, headers, '#312E81');
+    ensureColumns_(sheet, headers, '#312E81');
+    const current = readObjects_(SHEETS.RECURRING);
+    const merged = SharedCore.mergeRecurringDefinitions(current, Array.isArray(list) ? list : []);
+    if (sheet.getLastRow() > 1) sheet.getRange(2, 1, sheet.getLastRow() - 1, 10).clearContent();
+    if (merged.length) {
+      const rows = merged.map(function (r) {
+        return [
+          r.id,
+          r.name,
+          r.day_of_month,
+          r.amount,
+          r.currency || 'HKD',
+          r.category,
+          r.type || 'expense',
+          r.payment_method || '',
+          r.active !== false && String(r.active).toLowerCase() !== 'false',
+          SharedCore.normalizeRecurringYearMonth(r.last_run_ym)
+        ];
+      });
+      sheet.getRange(2, 10, rows.length, 1).setNumberFormat('@');
+      sheet.getRange(2, 1, rows.length, 10).setValues(rows);
+    }
+    invalidateBootstrapCache_();
+    return readObjects_(SHEETS.RECURRING);
+  } finally {
+    lock.releaseLock();
   }
-  invalidateBootstrapCache_();
-  return readObjects_(SHEETS.RECURRING);
 }
 
 function replaceAccounts_(list) {
@@ -6178,7 +6508,7 @@ function exportBackup_(payload) {
     includeAuditLog: opts.includeAuditLog === true,
     exportedAt: exportedAt,
     milestone: '6.5',
-    frontendCache: 'auto-ledger-v18'
+    frontendCache: 'auto-ledger-v20'
   });
   setSetting_('last_backup_at', exportedAt);
   setSetting_('last_backup_transaction_count', String(backup.counts.transactions || 0));
@@ -6291,7 +6621,34 @@ function applyRestore_(payload) {
     Object.keys(collectionSheets).forEach(function (collection) {
       try {
         const incomingList = Array.isArray(incoming[collection]) ? incoming[collection] : [];
-        if (mode === 'replace') {
+        if (collection === 'recurring' && mode === 'replace') {
+          const mergedRecurring = SharedCore.mergeRecurringDefinitions(currentByCollection.recurring || [], incomingList);
+          replaceSheetObjects_(collectionSheets[collection], mergedRecurring);
+          completed.push(collection + ':' + mergedRecurring.length);
+        } else if (collection === 'recurring') {
+          const mergedIncoming = SharedCore.mergeRecurringDefinitions(currentByCollection.recurring || [], incomingList);
+          const finalRecurring = (currentByCollection.recurring || []).map(function (item) {
+            const match = mergedIncoming.filter(function (candidate) {
+              return String(candidate.id || '') === String(item.id || '') ||
+                SharedCore.recurringDefinitionSignature(candidate) === SharedCore.recurringDefinitionSignature(item);
+            })[0];
+            return Object.assign({}, item, {
+              last_run_ym: SharedCore.maxRecurringYearMonth(item.last_run_ym, match && match.last_run_ym)
+            });
+          });
+          const currentIds = {};
+          const currentSignatures = {};
+          finalRecurring.forEach(function (item) {
+            currentIds[String(item.id || '')] = true;
+            currentSignatures[SharedCore.recurringDefinitionSignature(item)] = true;
+          });
+          const recurringAdditions = mergedIncoming.filter(function (item) {
+            return !currentIds[String(item.id || '')] &&
+              !currentSignatures[SharedCore.recurringDefinitionSignature(item)];
+          });
+          replaceSheetObjects_(collectionSheets[collection], finalRecurring.concat(recurringAdditions));
+          completed.push(collection + ':+' + recurringAdditions.length);
+        } else if (mode === 'replace') {
           replaceSheetObjects_(collectionSheets[collection], incomingList);
           completed.push(collection + ':' + incomingList.length);
         } else {

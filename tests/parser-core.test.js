@@ -53,7 +53,13 @@ import {
   refundSummaryForTransaction,
   summarizeFilteredTransactions,
   summarizeNetSpend,
-  validateBackupPayload
+  validateBackupPayload,
+  findRecurringOccurrenceTransaction,
+  isRecurringOccurrenceLogged,
+  mergeRecurringDefinitions,
+  planRecurringDailyRun,
+  recurringOccurrenceDate,
+  recurringOccurrenceRef
 } from '../assets/js/parser-core.js';
 import {
   DEFAULT_CATEGORIES,
@@ -1605,6 +1611,60 @@ await asyncTest('Demo backup restore import merge refund and statements work end
   } finally {
     if (prevDescriptor) Object.defineProperty(globalThis,'localStorage',prevDescriptor); else delete globalThis.localStorage;
   }
+});
+
+
+// 71. Recurring duplicate prevention: last_run reset, changed ID/name, manual equivalent, deleted exact ref
+test('recurring occurrence detection survives last_run reset and definition changes', () => {
+  const rec = { id:'rec_netflix_new', name:'Netflix 標準方案', day_of_month:1, amount:108, currency:'HKD', category:'訂閱服務', type:'expense', payment_method:'HSBC 信用卡', active:true, last_run_ym:'' };
+  const existingRecurring = [{ id:'tx_old', date:'2026-12-01', timestamp:'2026-12-01T08:00:00+08:00', source:'recurring', type:'expense', merchant:'Netflix', category:'訂閱服務', amount_orig:108, currency:'HKD', amount_hkd:108, payment_method:'HSBC 信用卡', source_ref:'recurring_rec_netflix_old_2026-12' }];
+  assertTrue(isRecurringOccurrenceLogged(rec,'2026-12',existingRecurring));
+  assertEqual(planRecurringDailyRun([rec],existingRecurring,'2026-12-13').actions[0].action,'skip_existing');
+  assertEqual(planRecurringDailyRun([rec],existingRecurring,'2026-12-13').actions[0].repairLastRunYm,'2026-12');
+
+  const manual = [{ id:'tx_manual', date:'2026-12-02', source:'manual', type:'expense', merchant:'NETFLIX.COM', merchant_raw:'Netflix', category:'訂閱服務', amount_orig:108, currency:'HKD', amount_hkd:108, payment_method:'HSBC 信用卡' }];
+  assertEqual(findRecurringOccurrenceTransaction(rec,'2026-12',manual).reason,'manual_or_bank_equivalent');
+
+  const deletedExact = [{ ...existingRecurring[0], source_ref:recurringOccurrenceRef(rec,'2026-12'), deleted_at:'2026-12-13T09:00:00+08:00' }];
+  const deletedFound = findRecurringOccurrenceTransaction(rec,'2026-12',deletedExact);
+  assertTrue(deletedFound.exact && deletedFound.deleted);
+  assertEqual(planRecurringDailyRun([rec],deletedExact,'2026-12-13').createCount,0);
+});
+
+// 72. Recurring duplicate prevention: distinct same-amount subscriptions are not suppressed
+test('recurring occurrence detection does not suppress distinct same-amount subscriptions', () => {
+  const rec = { id:'rec_spotify', name:'Spotify', day_of_month:1, amount:108, currency:'HKD', category:'訂閱服務', type:'expense', payment_method:'HSBC 信用卡', active:true, last_run_ym:'' };
+  const other = [{ id:'tx_netflix', date:'2026-12-01', source:'email', type:'expense', merchant:'Netflix', category:'訂閱服務', amount_orig:108, currency:'HKD', amount_hkd:108, payment_method:'HSBC 信用卡' }];
+  assertEqual(findRecurringOccurrenceTransaction(rec,'2026-12',other),null);
+  assertEqual(planRecurringDailyRun([rec],other,'2026-12-13').createCount,1);
+});
+
+// 73. Recurring save merge preserves stable ID and never regresses last_run_ym
+test('mergeRecurringDefinitions preserves stable ID and latest last_run_ym', () => {
+  const current = [{ id:'rec_stable', name:'Netflix', day_of_month:1, amount:108, currency:'HKD', category:'訂閱服務', type:'expense', payment_method:'HSBC 信用卡', active:true, last_run_ym:'2026-12' }];
+  const staleChangedId = [{ id:'rec_changed', name:'Netflix 標準方案', day_of_month:1, amount:108, currency:'HKD', category:'訂閱服務', type:'expense', payment_method:'HSBC 信用卡', active:true, last_run_ym:'' }];
+  const merged = mergeRecurringDefinitions(current,staleChangedId);
+  assertEqual(merged[0].id,'rec_stable');
+  assertEqual(merged[0].last_run_ym,'2026-12');
+  const older = mergeRecurringDefinitions(current,[{ ...current[0], last_run_ym:'2026-11' }]);
+  assertEqual(older[0].last_run_ym,'2026-12');
+});
+
+// 74. Recurring catch-up uses scheduled date, clamps day 31, duplicate definitions and income forecast-only
+test('planRecurringDailyRun uses scheduled occurrence date and prevents duplicate definitions', () => {
+  const rec = { id:'rec_rent', name:'家用', day_of_month:1, amount:4500, currency:'HKD', category:'居住水電', type:'expense', payment_method:'Cash', active:true, last_run_ym:'2026-11' };
+  const duplicate = { ...rec, id:'rec_rent_copy', last_run_ym:'' };
+  const income = { id:'rec_salary', name:'薪金', day_of_month:1, amount:30000, currency:'HKD', category:'收入', type:'income', payment_method:'HSBC FPS', active:true, last_run_ym:'' };
+  const plan = planRecurringDailyRun([rec,duplicate,income],[],'2026-12-13');
+  assertEqual(plan.createCount,1);
+  assertEqual(plan.actions[0].occurrenceDate,'2026-12-01');
+  assertEqual(plan.actions[0].timestamp,'2026-12-01T08:00:00+08:00');
+  assertEqual(plan.actions[1].action,'skip_duplicate_definition');
+  assertEqual(plan.actions[2].action,'skip_income_forecast_only');
+  assertEqual(recurringOccurrenceDate({day_of_month:31},'2026-02'),'2026-02-28');
+  assertEqual(recurringOccurrenceDate({day_of_month:31},'2028-02'),'2028-02-29');
+  const repeated = planRecurringDailyRun([{ ...rec, last_run_ym:'' }],[{ id:'tx_created', date:'2026-12-01', source:'recurring', type:'expense', merchant:'家用', category:'居住水電', amount_orig:4500, currency:'HKD', amount_hkd:4500, payment_method:'Cash', source_ref:recurringOccurrenceRef(rec,'2026-12'), client_mutation_id:recurringOccurrenceRef(rec,'2026-12') }],'2026-12-13');
+  assertEqual(repeated.createCount,0);
 });
 
 

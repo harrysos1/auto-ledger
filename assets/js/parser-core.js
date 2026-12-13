@@ -49,7 +49,16 @@ import {
   computeCashFlowForecast,
   generateStatementCycles,
   computeStatementSummary,
-  computeMonthCloseChecklist
+  computeMonthCloseChecklist,
+  normalizeRecurringYearMonth,
+  maxRecurringYearMonth,
+  recurringOccurrenceDate,
+  recurringDefinitionSignature,
+  recurringOccurrenceRef,
+  findRecurringOccurrenceTransaction,
+  isRecurringOccurrenceLogged,
+  mergeRecurringDefinitions,
+  planRecurringDailyRun
 } from './shared-core.js';
 
 export {
@@ -102,7 +111,16 @@ export {
   computeCashFlowForecast,
   generateStatementCycles,
   computeStatementSummary,
-  computeMonthCloseChecklist
+  computeMonthCloseChecklist,
+  normalizeRecurringYearMonth,
+  maxRecurringYearMonth,
+  recurringOccurrenceDate,
+  recurringDefinitionSignature,
+  recurringOccurrenceRef,
+  findRecurringOccurrenceTransaction,
+  isRecurringOccurrenceLogged,
+  mergeRecurringDefinitions,
+  planRecurringDailyRun
 };
 
 /**
@@ -517,26 +535,8 @@ export function normalizeYearMonth(val) {
  * Check whether a recurring rule has already been logged for yearMonth in existing transactions.
  */
 export function isRecurringAlreadyLogged(rec, yearMonth, existingTxList = []) {
-  if (!rec || !yearMonth || !Array.isArray(existingTxList)) return false;
-  const recRef = rec.id ? `recurring_${rec.id}_${yearMonth}` : '';
-  const recName = String(rec.name || '').trim();
-  const recAmount = Number(rec.amount) || 0;
-
-  for (const tx of existingTxList) {
-    if (recRef && tx.source_ref && String(tx.source_ref) === recRef) return true;
-    if (isDeletedTransaction(tx)) continue;
-    if (
-      tx.source === 'recurring' &&
-      String(tx.date || '').startsWith(yearMonth) &&
-      String(tx.merchant || '').trim() === recName &&
-      Math.abs((Number(tx.amount_orig) || 0) - recAmount) < 0.01
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return isRecurringOccurrenceLogged(rec, yearMonth, existingTxList);
 }
-
 export function stripBalanceSuffix(text) {
   return String(text || '').replace(
     /(?:your\s+)?(?:(?:remaining|new|current|available)(?:\s+(?:balance|value))?|balance|剩餘餘額|餘額|餘值)(?:\s+is)?\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*[\d,.]+[\s\S]*/i,
