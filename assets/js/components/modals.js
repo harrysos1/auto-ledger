@@ -270,7 +270,8 @@ function attachMathInput(inputEl, { prefix = 'HK$', allowToolbar = true } = {}) 
       return;
     }
     const val = evaluateSimpleMath(raw);
-    preview.textContent = val !== null ? `= ${prefix ? `${prefix} ` : ''}${val.toFixed(2)}` : '算式無效';
+    const prefixText = typeof prefix === 'function' ? prefix() : prefix;
+    preview.textContent = val !== null ? `= ${prefixText ? `${prefixText} ` : ''}${val.toFixed(2)}` : '算式無效';
     preview.classList.toggle('is-error', val === null);
   }
 
@@ -1563,6 +1564,27 @@ export function openRecurringModal(existingRec = null) {
   const initialCat = (existingRec && existingRec.category && !['投資儲蓄', '收入'].includes(existingRec.category))
     ? existingRec.category
     : '訂閱服務';
+  const initialMethod = String((existingRec && existingRec.payment_method) || 'HSBC 信用卡').trim() || 'HSBC 信用卡';
+  const methodOptions = [];
+  const seenMethods = new Set();
+  [
+    initialMethod,
+    ...getAccountMethodOptions(state.accounts),
+    'HSBC FPS',
+    '轉數快 FPS',
+    'Apple Pay',
+    'PayMe',
+    '八達通',
+    '現金',
+    'Cash',
+    '銀行自動轉帳'
+  ].forEach((method) => {
+    const clean = String(method || '').trim();
+    const key = clean.toLowerCase();
+    if (!clean || seenMethods.has(key)) return;
+    seenMethods.add(key);
+    methodOptions.push(clean);
+  });
 
   openModal(`
     <div class="modal-header">
@@ -1591,7 +1613,7 @@ export function openRecurringModal(existingRec = null) {
       </div>
       <div class="form-field">
         <label class="field-label" id="rec-amt-label" for="rec-amt">金額 (${escapeHtml(selectedCurrency)})</label>
-        <input id="rec-amt" class="input num" type="number" step="0.01" placeholder="88" value="${existingRec ? existingRec.amount : ''}" />
+        <input id="rec-amt" class="input num" type="text" inputmode="decimal" placeholder="88 或 253/2" value="${existingRec ? existingRec.amount : ''}" />
       </div>
       <div class="form-field" id="rec-cat-wrap" style="${recType !== 'expense' ? 'display:none;' : ''}">
         <label class="field-label" for="rec-cat">分類</label>
@@ -1601,7 +1623,9 @@ export function openRecurringModal(existingRec = null) {
       </div>
       <div class="form-field">
         <label class="field-label" for="rec-method">付款方式</label>
-        <input id="rec-method" class="input" value="${escapeHtml((existingRec && existingRec.payment_method) || 'HSBC 信用卡')}" />
+        <select id="rec-method" class="input">
+          ${methodOptions.map((method) => `<option value="${escapeHtml(method)}" ${method === initialMethod ? 'selected' : ''}>${escapeHtml(method)}</option>`).join('')}
+        </select>
       </div>
     </div>
 
@@ -1632,7 +1656,7 @@ export function openRecurringModal(existingRec = null) {
   });
 
   const updateRecFxHint = () => {
-    const amt = Number(document.getElementById('rec-amt').value) || 0;
+    const amt = readMathValue('rec-amt', 0);
     const meta = CURRENCIES[selectedCurrency] || { code: selectedCurrency, symbol: selectedCurrency };
     document.getElementById('rec-amt-label').textContent =
       selectedCurrency === 'HKD' ? '金額 (HKD)' : `金額 (${selectedCurrency} ${meta.symbol})`;
@@ -1654,12 +1678,15 @@ export function openRecurringModal(existingRec = null) {
     selectedCurrency = nextCode;
     updateRecFxHint();
   });
+  attachMathInput(document.getElementById('rec-amt'), {
+    prefix: () => (selectedCurrency === 'HKD' ? 'HK$' : selectedCurrency)
+  });
   document.getElementById('rec-amt').addEventListener('input', updateRecFxHint);
   updateRecFxHint();
 
   document.getElementById('btn-save-rec').addEventListener('click', async () => {
     const name = document.getElementById('rec-name').value.trim();
-    const amount = Number(document.getElementById('rec-amt').value);
+    const amount = readMathValue('rec-amt', 0);
     if (!name || !amount || amount <= 0) {
       showToast('請填寫項目名稱與大於 0 的金額', 'error');
       return;
