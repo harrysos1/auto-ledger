@@ -49,6 +49,7 @@ export const state = {
   outbox: [],
   settingsGroup: 'finance',
   settingsFocusId: '',
+  analyticsSubTab: 'charts',
   lastSync: '',
   liveInsights: null,
   paymentChartMode: 'method',
@@ -146,11 +147,25 @@ export function showToast(msg, type = 'success', options = {}) {
 }
 
 export function updateTopbarChrome() {
-  document.getElementById('current-month-label').textContent = state.yearMonth;
+  const monthLabel = document.getElementById('current-month-label');
+  if (monthLabel) monthLabel.textContent = state.yearMonth;
   const dot = document.getElementById('mode-dot');
   const txt = document.getElementById('mode-text');
-  dot.className = `mode-dot ${state.mode === 'live' ? 'live' : 'demo'}`;
-  txt.textContent = state.mode === 'live' ? 'Live Google Sheets' : 'Demo 預覽';
+  const pill = document.getElementById('btn-mode-pill');
+  const healthStatus = state.automationHealth && state.automationHealth.overallStatus;
+  const hasHealthAlert = healthStatus === 'error' || healthStatus === 'warning';
+  if (dot) {
+    dot.className = `mode-dot ${hasHealthAlert ? (healthStatus === 'error' ? 'error' : 'warning') : (state.mode === 'live' ? 'live' : 'demo')}`;
+  }
+  if (txt) {
+    txt.textContent = state.mode === 'live' ? 'Live' : 'Demo 預覽';
+  }
+  if (pill) {
+    pill.classList.toggle('has-alert', Boolean(hasHealthAlert));
+    pill.title = hasHealthAlert
+      ? '自動入帳需要注意，前往設定查看'
+      : (state.mode === 'live' ? 'Live Google Sheets · 前往連線設定' : 'Demo 預覽 · 前往連線設定');
+  }
 
   const reviewCount = state.transactions.filter(
     (t) => !t.deleted_at && (t.date || '').startsWith(state.yearMonth) && t.status === 'needs_review'

@@ -65,8 +65,8 @@ export function renderSettings(root) {
   const outbox = state.outbox || [];
 
   root.innerHTML = `
-    <nav class="settings-subnav" aria-label="設定分組">
-      ${[['finance','財務設定'],['automation','自動化'],['data','資料與備份'],['appearance','外觀與私隱']].map(([id,label]) => `<button type="button" class="settings-subnav-btn ${(state.settingsGroup || 'finance') === id ? 'active' : ''}" data-settings-group="${id}" aria-pressed="${(state.settingsGroup || 'finance') === id}">${label}</button>`).join('')}
+    <nav class="view-subnav settings-subnav" aria-label="設定分組">
+      ${[['finance','財務設定'],['automation','自動化'],['data','資料與備份'],['appearance','外觀與私隱']].map(([id,label]) => `<button type="button" class="view-subnav-btn settings-subnav-btn ${(state.settingsGroup || 'finance') === id ? 'active' : ''}" data-settings-group="${id}" aria-pressed="${(state.settingsGroup || 'finance') === id}">${label}</button>`).join('')}
     </nav>
     <div class="grid-2">
       <!-- Export Center -->
@@ -144,14 +144,14 @@ export function renderSettings(root) {
           <h3 class="card-title">自動入帳健康、回收桶與操作紀錄</h3>
           <span class="card-subtitle">
             ${state.automationHealth
-              ? `目前狀態：${state.automationHealth.overallStatus === 'healthy' ? '正常' : state.automationHealth.overallStatus === 'error' ? '異常' : state.automationHealth.overallStatus === 'warning' ? '需要注意' : '未有足夠紀錄'} · Gmail ${escapeHtml(formatRelativeTime(state.automationHealth.lastGmailSync))}同步`
+              ? `狀態：${state.automationHealth.overallStatus === 'healthy' ? '正常' : state.automationHealth.overallStatus === 'error' ? '異常' : state.automationHealth.overallStatus === 'warning' ? '需要注意' : '未明'} · Gmail ${escapeHtml(formatRelativeTime(state.automationHealth.lastGmailSync))}同步`
               : '查看 Gmail、Apple Wallet、SMS、固定排程、OCR 同 Telegram 狀態'}
           </span>
         </div>
         <span class="tag aa num">回收桶 ${Number(state.trashCount) || 0} 筆</span>
       </div>
-      <p style="margin:0 0 14px;font-size:13px;line-height:1.6;color:var(--text-secondary);">
-        一般刪除只會移至回收桶，保留至少 30 日；系統不會自動永久刪除。重要修改會寫入 Audit Log，可用 Undo 復原。
+      <p style="margin:0 0 14px;font-size:13px;line-height:1.55;color:var(--text-secondary);">
+        刪除只會移至回收桶保留至少 30 日（不會自動永久刪除）；重要修改可用 Audit Log Undo 復原。
       </p>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
         <button id="btn-open-health" class="btn btn-primary" type="button">自動入帳健康中心</button>
@@ -162,7 +162,7 @@ export function renderSettings(root) {
 
 
     <div class="card data-safety-card" style="margin-top:18px;" id="settings-data-safety">
-      <div class="card-header"><div><h3 class="card-title">資料安全中心：完整備份、還原與匯入</h3><span class="card-subtitle">完整備份 schema v2 包含全部交易（含回收桶）、規則、預算、固定項目、帳戶、分類、月結單、已儲存檢視及非秘密設定；唔包含 Token、API key、PIN hash 或 Telegram 憑證。</span></div><span class="tag ${backupStale ? 'review' : 'aa'}">${state.lastBackupAt ? `上次備份 ${escapeHtml(formatRelativeTime(state.lastBackupAt))}` : '未有備份紀錄'}</span></div>
+      <div class="card-header"><div><h3 class="card-title">資料安全中心：完整備份、還原與匯入</h3><span class="card-subtitle">包含全部交易（含回收桶）、規則、預算、帳戶、月結單及非秘密設定；唔包含 Token 或 PIN。</span></div><span class="tag ${backupStale ? 'review' : 'aa'}">${state.lastBackupAt ? `上次備份 ${escapeHtml(formatRelativeTime(state.lastBackupAt))}` : '未有備份紀錄'}</span></div>
       ${backupStale ? '<div class="backup-warning">備份已超過 30 日或未曾備份，建議即刻下載一份完整備份。</div>' : ''}
       <div class="data-safety-grid">
         <section>

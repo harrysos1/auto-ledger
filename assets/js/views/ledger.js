@@ -37,7 +37,7 @@ import {
   openModal,
   showUndoToast
 } from '../components/modals.js';
-import { bindCollapsibles, collapsibleBodyId, collapsibleToggleHtml, isCollapsibleOpen } from '../collapsible.js';
+import { isCollapsibleOpen, setCollapsibleOpen } from '../collapsible.js';
 
 function getAllDistinctTags(transactions = []) {
   const tagsSet = new Set();
@@ -97,49 +97,44 @@ function buildFilterSelectOptions() {
 }
 
 
-function advancedFilterLabels() {
+function countDrawerFilters() {
   const f = state.filters;
-  const labels = [];
-  if (f.scope && f.scope !== 'month') labels.push(f.scope === 'all' ? '全部歷史' : '日期範圍');
-  if (f.startDate) labels.push(`由 ${f.startDate}`);
-  if (f.endDate) labels.push(`至 ${f.endDate}`);
-  if (f.accountId && f.accountId !== 'all') labels.push(`帳戶：${(state.accounts || []).find((a) => a.id === f.accountId)?.name || f.accountId}`);
-  if (f.type && f.type !== 'all') labels.push(`類型：${f.type}`);
-  if (f.status && f.status !== 'all') labels.push(`狀態：${f.status}`);
-  if (f.aa && f.aa !== 'all') labels.push(`AA：${f.aa === 'pending' ? '待收' : '已收回'}`);
-  if (f.minAmountHkd !== '' && f.minAmountHkd !== undefined && f.minAmountHkd !== null) labels.push(`≥ ${formatHKD(f.minAmountHkd, { decimals: 0 })}`);
-  if (f.maxAmountHkd !== '' && f.maxAmountHkd !== undefined && f.maxAmountHkd !== null) labels.push(`≤ ${formatHKD(f.maxAmountHkd, { decimals: 0 })}`);
-  return labels;
+  let count = 0;
+  if (f.category && f.category !== 'all') count += 1;
+  if (f.source && f.source !== 'all') count += 1;
+  if (f.tag && f.tag !== 'all') count += 1;
+  if (f.scope && f.scope !== 'month') count += 1;
+  if (f.startDate) count += 1;
+  if (f.endDate) count += 1;
+  if (f.accountId && f.accountId !== 'all') count += 1;
+  if (f.type && f.type !== 'all') count += 1;
+  if (f.status && f.status !== 'all') count += 1;
+  if (f.aa && f.aa !== 'all') count += 1;
+  if (f.minAmountHkd !== '' && f.minAmountHkd !== undefined && f.minAmountHkd !== null) count += 1;
+  if (f.maxAmountHkd !== '' && f.maxAmountHkd !== undefined && f.maxAmountHkd !== null) count += 1;
+  return count;
 }
 
-function updateAdvancedFilterSummary(root) {
-  const labels = advancedFilterLabels();
-  const summary = root.querySelector('#ledger-advanced-summary');
-  if (summary) {
-    summary.innerHTML = labels.length
-      ? `<strong>進階篩選已啟用 ${labels.length} 項：</strong>${escapeHtml(labels.join(' · '))}`
-      : '<strong>進階篩選</strong> · 日期、帳戶、類型、狀態、AA、金額同儲存檢視';
-  }
-  const clear = root.querySelector('#btn-clear-advanced-filters');
-  if (clear) clear.disabled = labels.length === 0;
+function hasAnyActiveFilterOrMode() {
+  const f = state.filters;
+  return Boolean(
+    state.batchMode ||
+      f.search ||
+      countDrawerFilters() > 0 ||
+      f.onlyReview ||
+      f.onlySplit ||
+      f.showTransfers === false
+  );
 }
 
 function syncFilterBarControls(root) {
   const f = state.filters;
-  bindCollapsibles(root);
-  const clearAdvancedBtn = root.querySelector('#btn-clear-advanced-filters');
-  if (clearAdvancedBtn && !clearAdvancedBtn.dataset.bound) { clearAdvancedBtn.dataset.bound = '1'; clearAdvancedBtn.addEventListener('click', async () => {
-    const defaults = defaultFilters();
-    ['scope','startDate','endDate','accountId','type','status','aa','minAmountHkd','maxAmountHkd'].forEach((key) => { state.filters[key] = defaults[key]; });
-    const saved = root.querySelector('#ledger-saved-view'); if (saved) saved.value = '';
-    syncFilterBarControls(root);
-    renderLedgerListOnly(root);
-  }); }
   const searchEl = root.querySelector('#ledger-search');
   if (searchEl && document.activeElement !== searchEl) {
     searchEl.value = f.search;
   }
-  const { catOptions, tagOptions, hasTags } = buildFilterSelectOptions();
+
+  const { catOptions, tagOptions, accountOptions, savedViewOptions, hasTags } = buildFilterSelectOptions();
   const catEl = root.querySelector('#ledger-cat-filter');
   if (catEl) {
     catEl.innerHTML = catOptions;
@@ -147,81 +142,110 @@ function syncFilterBarControls(root) {
   }
   const srcEl = root.querySelector('#ledger-src-filter');
   if (srcEl) srcEl.value = f.source;
+  const tagField = root.querySelector('#ledger-tag-field');
   const tagEl = root.querySelector('#ledger-tag-filter');
+  const showTagFilter = hasTags || (f.tag && f.tag !== 'all');
+  if (tagField) tagField.style.display = showTagFilter ? '' : 'none';
   if (tagEl) {
     tagEl.innerHTML = tagOptions;
     tagEl.value = f.tag || 'all';
-    tagEl.style.display = hasTags || (f.tag && f.tag !== 'all') ? '' : 'none';
   }
 
-  const setVal = (sel, val) => { const el = root.querySelector(sel); if (el && document.activeElement !== el) el.value = val ?? ''; };
+  const setVal = (sel, val) => {
+    const el = root.querySelector(sel);
+    if (el && document.activeElement !== el) el.value = val ?? '';
+  };
   setVal('#ledger-scope-filter', f.scope || 'month');
   setVal('#ledger-start-date', f.startDate || '');
   setVal('#ledger-end-date', f.endDate || '');
   const accEl = root.querySelector('#ledger-account-filter');
-  if (accEl) { accEl.innerHTML = buildFilterSelectOptions().accountOptions; accEl.value = f.accountId || 'all'; }
+  if (accEl) {
+    accEl.innerHTML = accountOptions;
+    accEl.value = f.accountId || 'all';
+  }
   setVal('#ledger-type-filter', f.type || 'all');
   setVal('#ledger-status-filter', f.status || 'all');
   setVal('#ledger-aa-filter', f.aa || 'all');
   setVal('#ledger-min-amount', f.minAmountHkd ?? '');
   setVal('#ledger-max-amount', f.maxAmountHkd ?? '');
   const savedEl = root.querySelector('#ledger-saved-view');
-  if (savedEl) savedEl.innerHTML = buildFilterSelectOptions().savedViewOptions;
+  if (savedEl) savedEl.innerHTML = savedViewOptions;
+
+  const drawerCount = countDrawerFilters();
+  const toggleBtn = root.querySelector('#btn-toggle-filters');
+  const countBadge = root.querySelector('#ledger-filter-count');
+  if (toggleBtn) toggleBtn.classList.toggle('has-active', drawerCount > 0);
+  if (countBadge) {
+    countBadge.textContent = String(drawerCount);
+    countBadge.style.display = drawerCount > 0 ? 'inline-flex' : 'none';
+  }
+  const clearBtn = root.querySelector('#btn-clear-advanced-filters');
+  if (clearBtn) clearBtn.disabled = drawerCount === 0;
+
   const chipReview = root.querySelector('#chip-review');
   if (chipReview) chipReview.classList.toggle('active', Boolean(f.onlyReview));
   const chipSplit = root.querySelector('#chip-split');
   if (chipSplit) chipSplit.classList.toggle('active', Boolean(f.onlySplit));
   const chipTransfers = root.querySelector('#chip-transfers');
   if (chipTransfers) chipTransfers.classList.toggle('active', Boolean(f.showTransfers));
-  updateAdvancedFilterSummary(root);
   const chipBatch = root.querySelector('#chip-batch-mode');
   if (chipBatch) chipBatch.classList.toggle('active', Boolean(state.batchMode));
+  const chipReset = root.querySelector('#chip-reset-filters');
+  if (chipReset) chipReset.style.display = hasAnyActiveFilterOrMode() ? 'inline-flex' : 'none';
 }
 
 function mountLedgerShell(root) {
   const { catOptions, srcOptions, tagOptions, accountOptions, savedViewOptions, hasTags } = buildFilterSelectOptions();
-  const advancedOpen = isCollapsibleOpen('ledger.advanced-filters', false);
+  const drawerOpen = isCollapsibleOpen('ledger.filter-drawer', false);
+  const showTagFilter = hasTags || (state.filters.tag && state.filters.tag !== 'all');
+
   root.innerHTML = `
     <div id="ledger-shell">
       <div class="card filter-bar">
-        <div class="search-row">
-          <input id="ledger-search" class="input search-input" type="search" placeholder="搜尋商戶、分類、對象、#標籤或備註..." value="${escapeHtml(state.filters.search)}" />
-          <select id="ledger-cat-filter" class="input">${catOptions}</select>
-          <select id="ledger-src-filter" class="input">${srcOptions}</select>
-          <select id="ledger-tag-filter" class="input" style="${hasTags || (state.filters.tag && state.filters.tag !== 'all') ? '' : 'display:none;'}">${tagOptions}</select>
+        <div class="ledger-search-bar">
+          <input id="ledger-search" class="input search-input" type="search" placeholder="搜尋商戶、分類、#標籤或備註..." value="${escapeHtml(state.filters.search)}" />
+          <button id="btn-toggle-filters" class="btn filter-drawer-btn ${drawerOpen ? 'is-open' : ''}" type="button" aria-expanded="${drawerOpen ? 'true' : 'false'}" aria-controls="ledger-filter-drawer">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+            <span>篩選</span>
+            <span id="ledger-filter-count" class="filter-count-badge" style="display:none;">0</span>
+          </button>
         </div>
-        <div class="collapsible-item ${advancedOpen ? 'is-open' : 'is-closed'}" data-collapsible-id="ledger.advanced-filters">
-          <div class="collapsible-inline-toggle-row ledger-advanced-toggle-row">
-            <div id="ledger-advanced-summary" class="collapsible-inline-summary" aria-live="polite"></div>
-            <div class="ledger-advanced-actions">
-              <button id="btn-clear-advanced-filters" class="btn btn-sm ledger-clear-advanced" type="button">清除進階</button>
-              ${collapsibleToggleHtml('ledger.advanced-filters', advancedOpen, { title: '進階篩選' })}
+
+        <div class="chip-row ledger-chip-row" aria-label="快捷篩選">
+          <button class="chip" id="chip-review" type="button">只看待核對</button>
+          <button class="chip" id="chip-split" type="button">AA 拆帳</button>
+          <button class="chip" id="chip-transfers" type="button">顯示轉帳</button>
+          <button class="chip" id="chip-batch-mode" type="button">批量管理</button>
+          <button class="chip chip-reset" id="chip-reset-filters" type="button" style="display:none;">重設</button>
+        </div>
+
+        <div id="ledger-filter-drawer" class="ledger-filter-drawer" ${drawerOpen ? '' : 'hidden'}>
+          <div class="ledger-advanced-filters" aria-label="篩選選項">
+            <label>分類 <select id="ledger-cat-filter" class="input">${catOptions}</select></label>
+            <label>來源 <select id="ledger-src-filter" class="input">${srcOptions}</select></label>
+            <label id="ledger-tag-field" style="${showTagFilter ? '' : 'display:none;'}">標籤 <select id="ledger-tag-filter" class="input">${tagOptions}</select></label>
+            <label>範圍 <select id="ledger-scope-filter" class="input"><option value="month">本月</option><option value="all">全部歷史</option><option value="range">日期範圍</option></select></label>
+            <label>開始 <input id="ledger-start-date" class="input" type="date" /></label>
+            <label>結束 <input id="ledger-end-date" class="input" type="date" /></label>
+            <label>帳戶 <select id="ledger-account-filter" class="input">${accountOptions}</select></label>
+            <label>類型 <select id="ledger-type-filter" class="input"><option value="all">全部類型</option><option value="expense">支出</option><option value="income">收入</option><option value="refund">退款</option><option value="investment">投資</option><option value="transfer">轉帳</option></select></label>
+            <label>狀態 <select id="ledger-status-filter" class="input"><option value="all">全部狀態</option><option value="verified">已核對</option><option value="needs_review">待核對</option></select></label>
+            <label>AA <select id="ledger-aa-filter" class="input"><option value="all">全部 AA</option><option value="pending">待收</option><option value="settled">已收回</option></select></label>
+            <label>最低金額 <input id="ledger-min-amount" class="input num" type="number" min="0" step="1" placeholder="HKD" /></label>
+            <label>最高金額 <input id="ledger-max-amount" class="input num" type="number" min="0" step="1" placeholder="HKD" /></label>
+          </div>
+          <div class="ledger-drawer-footer">
+            <div class="ledger-saved-views-group">
+              <select id="ledger-saved-view" class="input" aria-label="已儲存檢視">${savedViewOptions}</select>
+              <button id="btn-save-view" class="btn btn-sm" type="button">儲存檢視</button>
+              <button id="btn-delete-view" class="btn btn-sm" type="button">刪除</button>
             </div>
-          </div>
-          <div class="ledger-advanced-filters collapsible-body" id="${collapsibleBodyId('ledger.advanced-filters')}" aria-label="進階篩選" ${advancedOpen ? '' : 'hidden'}>
-          <label>範圍 <select id="ledger-scope-filter" class="input"><option value="month">本月</option><option value="all">全部歷史</option><option value="range">日期範圍</option></select></label>
-          <label>開始 <input id="ledger-start-date" class="input" type="date" /></label>
-          <label>結束 <input id="ledger-end-date" class="input" type="date" /></label>
-          <label>帳戶 <select id="ledger-account-filter" class="input">${accountOptions}</select></label>
-          <label>類型 <select id="ledger-type-filter" class="input"><option value="all">全部類型</option><option value="expense">支出</option><option value="income">收入</option><option value="refund">退款</option><option value="investment">投資</option><option value="transfer">轉帳</option></select></label>
-          <label>狀態 <select id="ledger-status-filter" class="input"><option value="all">全部狀態</option><option value="verified">已核對</option><option value="needs_review">待核對</option></select></label>
-          <label>AA <select id="ledger-aa-filter" class="input"><option value="all">全部 AA</option><option value="pending">待收</option><option value="settled">已收回</option></select></label>
-          <label>最低金額 <input id="ledger-min-amount" class="input num" type="number" min="0" step="1" placeholder="HKD" /></label>
-          <label>最高金額 <input id="ledger-max-amount" class="input num" type="number" min="0" step="1" placeholder="HKD" /></label>
-          <label>檢視 <select id="ledger-saved-view" class="input">${savedViewOptions}</select></label>
-          <button id="btn-save-view" class="btn btn-sm" type="button">儲存檢視</button>
-          <button id="btn-delete-view" class="btn btn-sm" type="button">刪除檢視</button>
+            <button id="btn-clear-advanced-filters" class="btn btn-sm" type="button">清除篩選</button>
           </div>
         </div>
+
         <div id="ledger-active-filters"></div>
         <div id="ledger-filter-summary"></div>
-        <div class="chip-row">
-          <button class="chip" id="chip-review" type="button">只看待核對</button>
-          <button class="chip" id="chip-split" type="button">只看 AA 拆帳</button>
-          <button class="chip" id="chip-transfers" type="button">顯示八達通增值/轉帳</button>
-          <button class="chip" id="chip-batch-mode" type="button">批量管理</button>
-          <button class="chip" id="chip-reset-filters" type="button">重設篩選</button>
-        </div>
       </div>
       <div id="ledger-batch-banner"></div>
       <div id="ledger-list-container"></div>
@@ -234,6 +258,7 @@ function mountLedgerShell(root) {
   let searchDebounce = null;
   const applySearch = () => {
     state.filters.search = searchEl.value;
+    syncFilterBarControls(root);
     renderLedgerListOnly(root);
   };
 
@@ -252,16 +277,41 @@ function mountLedgerShell(root) {
     searchDebounce = setTimeout(applySearch, 150);
   });
 
+  const toggleBtn = root.querySelector('#btn-toggle-filters');
+  const drawerEl = root.querySelector('#ledger-filter-drawer');
+  toggleBtn?.addEventListener('click', () => {
+    const nextOpen = drawerEl ? drawerEl.hidden : false;
+    if (drawerEl) drawerEl.hidden = !nextOpen;
+    toggleBtn.classList.toggle('is-open', nextOpen);
+    toggleBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+    setCollapsibleOpen('ledger.filter-drawer', nextOpen);
+  });
+
+  root.querySelector('#btn-clear-advanced-filters')?.addEventListener('click', () => {
+    const defaults = defaultFilters();
+    ['category', 'source', 'tag', 'scope', 'startDate', 'endDate', 'accountId', 'type', 'status', 'aa', 'minAmountHkd', 'maxAmountHkd'].forEach((key) => {
+      state.filters[key] = defaults[key];
+    });
+    const saved = root.querySelector('#ledger-saved-view');
+    if (saved) saved.value = '';
+    syncFilterBarControls(root);
+    renderLedgerListOnly(root);
+  });
+
   root.querySelector('#ledger-cat-filter').addEventListener('change', (e) => {
     state.filters.category = e.target.value;
+    syncFilterBarControls(root);
     renderLedgerListOnly(root);
   });
   root.querySelector('#ledger-src-filter').addEventListener('change', (e) => {
     state.filters.source = e.target.value;
+    syncFilterBarControls(root);
     renderLedgerListOnly(root);
   });
-  root.querySelector('#ledger-tag-filter').addEventListener('change', (e) => {
+  root.querySelector('#ledger-tag-filter').addEventListener('change', async (e) => {
     state.filters.tag = e.target.value;
+    await ensureFilterHistory();
+    syncFilterBarControls(root);
     renderLedgerListOnly(root);
   });
 
@@ -365,7 +415,6 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
   }
   document.body.classList.toggle('batch-mode-active', state.batchMode);
 
-
   const filteredSummary = summarizeFilteredTransactions(rows);
   const activeFilterDefs = [
     ['search', f.search ? `搜尋：${f.search}` : ''],
@@ -385,8 +434,22 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
     ['onlySplit', f.onlySplit ? '只看 AA' : ''],
     ['showTransfers', f.showTransfers === false ? '隱藏轉帳' : '']
   ].filter((item) => item[1]);
+
+  const summaryParts = [
+    `<span>${filteredSummary.count} 筆</span>`,
+    `<span>個人支出 ${formatHKD(filteredSummary.expenseHkd, { decimals: 0 })}</span>`
+  ];
+  if (Math.abs(filteredSummary.grossExpenseHkd - filteredSummary.expenseHkd) > 1) {
+    summaryParts.push(`<span>總消費 ${formatHKD(filteredSummary.grossExpenseHkd, { decimals: 0 })}</span>`);
+  }
+  if (filteredSummary.incomeHkd > 0) summaryParts.push(`<span>收入 ${formatHKD(filteredSummary.incomeHkd, { decimals: 0 })}</span>`);
+  if (filteredSummary.refundHkd > 0) summaryParts.push(`<span>退款 ${formatHKD(filteredSummary.refundHkd, { decimals: 0 })}</span>`);
+  if (filteredSummary.investmentHkd > 0) summaryParts.push(`<span>投資 ${formatHKD(filteredSummary.investmentHkd, { decimals: 0 })}</span>`);
+  if (filteredSummary.transferHkd > 0 && f.showTransfers !== false) summaryParts.push(`<span>轉帳 ${formatHKD(filteredSummary.transferHkd, { decimals: 0 })}</span>`);
+  summaryParts.push(`<strong>淨額 ${formatHKD(filteredSummary.netHkd, { signed: true, decimals: 0 })}</strong>`);
+
   const summaryEl = root.querySelector('#ledger-filter-summary');
-  if (summaryEl) summaryEl.innerHTML = `<div class="ledger-summary num"><span>${filteredSummary.count} 筆</span><span>個人支出 ${formatHKD(filteredSummary.expenseHkd, { decimals: 0 })}</span><span>總消費 ${formatHKD(filteredSummary.grossExpenseHkd, { decimals: 0 })}</span><span>退款 ${formatHKD(filteredSummary.refundHkd, { decimals: 0 })}</span><span>收入 ${formatHKD(filteredSummary.incomeHkd, { decimals: 0 })}</span><span>投資 ${formatHKD(filteredSummary.investmentHkd, { decimals: 0 })}</span><span>轉帳 ${formatHKD(filteredSummary.transferHkd, { decimals: 0 })}</span><strong>淨額 ${formatHKD(filteredSummary.netHkd, { signed: true, decimals: 0 })}</strong></div>`;
+  if (summaryEl) summaryEl.innerHTML = `<div class="ledger-summary num">${summaryParts.join('')}</div>`;
   const activeEl = root.querySelector('#ledger-active-filters');
   if (activeEl) {
     activeEl.innerHTML = activeFilterDefs.length ? `<div class="active-filter-row">${activeFilterDefs.map(([key, label]) => `<button class="active-filter-chip" type="button" data-remove-filter="${key}" aria-label="移除篩選 ${escapeHtml(label)}">${escapeHtml(label)} ×</button>`).join('')}</div>` : '';
@@ -431,9 +494,9 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
         ? `
           <div class="batch-toolbar">
             <div class="batch-toolbar-left">
-              <span>目前有 <strong>${approvableReviewRows.length} 筆</strong> 待核對帳目，可單行按 ✓ 快速確認，或進入批量核對。</span>
+              <span><strong>${approvableReviewRows.length} 筆</strong>待核對帳目</span>
             </div>
-            <button id="btn-enter-batch-review" class="btn btn-sm btn-primary" type="button">一鍵全選批量核對</button>
+            <button id="btn-enter-batch-review" class="btn btn-sm btn-primary" type="button">全選批量核對</button>
           </div>
         `
         : '');
@@ -466,7 +529,9 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
                   const net = t.my_share_hkd ?? calculateNetShare(t.amount_hkd, t.recovered_hkd);
                   const isSplit = Number(t.recovered_hkd) > 0;
                   const pendingAa = computePendingSplitHkd(t);
-                  const rowTags = parseTagsList(t.tags); const allocations = parseCategoryAllocations(t); const refundInfo = t.type === 'expense' ? refundSummaryForTransaction(t, state.transactions) : null;
+                  const rowTags = parseTagsList(t.tags);
+                  const allocations = parseCategoryAllocations(t);
+                  const refundInfo = t.type === 'expense' ? refundSummaryForTransaction(t, state.transactions) : null;
                   const isFx = t.currency && t.currency !== 'HKD';
                   const timeStr = formatHktTime(t.timestamp);
                   const isSelected = state.batchMode && state.selectedTxIds.has(t.id);
@@ -496,6 +561,30 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
                     amtClass = 'income';
                   }
 
+                  // Max 1 priority status pill on Line 1
+                  let line1Tag = '';
+                  if (pendingOctopus) line1Tag = '<span class="tag pending-amount">待補金額</span>';
+                  else if (t.status === 'needs_review') line1Tag = '<span class="tag review">待核對</span>';
+                  else if (pendingAa > 0) line1Tag = `<span class="tag review">待收 ${formatHKD(pendingAa, { decimals: 0 })}</span>`;
+                  else if (t.type === 'investment') line1Tag = '<span class="tag investment">投資</span>';
+                  else if (t.type === 'transfer') line1Tag = '<span class="tag transfer">轉帳</span>';
+
+                  // Max 1 concise secondary cue on Line 2
+                  let line2Extra = '';
+                  if (isFx) {
+                    line2Extra = `<span class="tag fx">${escapeHtml(t.currency)} ${Number(t.amount_orig).toLocaleString()}</span>`;
+                  } else if (rowTags.length > 0) {
+                    line2Extra = `<button class="tag trip-tag-btn" data-filter-tag="${escapeHtml(rowTags[0])}" type="button">#${escapeHtml(rowTags[0])}</button>${rowTags.length > 1 ? `<span class="tag">+${rowTags.length - 1}</span>` : ''}`;
+                  } else if (allocations.length > 1) {
+                    line2Extra = `<span class="tag fx">多分類 ${allocations.length}</span>`;
+                  } else if (refundInfo && refundInfo.refundedHkd > 0) {
+                    line2Extra = '<span class="tag aa">已退款</span>';
+                  } else if (t.refund_of_tx_id) {
+                    line2Extra = '<span class="tag aa">退款</span>';
+                  } else if (isSplit && pendingAa <= 0) {
+                    line2Extra = '<span class="tag aa">AA 已收</span>';
+                  }
+
                   return `
                   <div class="tx-row ${t.status === 'needs_review' ? 'needs-review' : ''} ${isSelected ? 'selected' : ''}" data-tx-id="${escapeHtml(t.id)}" role="button" tabindex="0" aria-label="${escapeHtml(t.merchant || '交易')} ${escapeHtml(amtStr)}，按 Enter 開啟"><span class="swipe-label swipe-label-right" aria-hidden="true">✓ 核對</span><span class="swipe-label swipe-label-left" aria-hidden="true">編輯</span>
                     <div class="tx-left">
@@ -511,24 +600,12 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
                       </div>
                       <div class="tx-info">
                         <div class="tx-merchant">
-                          <span>${escapeHtml(t.merchant)}</span>
-                          ${pendingOctopus ? '<span class="tag pending-amount">待補金額</span>' : (t.status === 'needs_review' ? '<span class="tag review">待核對</span>' : '')}
-                          ${pendingAa > 0 ? `<span class="tag review">待收 ${formatHKD(pendingAa, { decimals: 0 })}${t.split_with ? ` · ${escapeHtml(t.split_with)}` : ''}</span>` : ''}
-                          ${isSplit ? '<span class="tag aa">AA 拆帳</span>' : ''}
-                          ${t.type === 'investment' ? '<span class="tag investment">投資儲蓄</span>' : ''}
-                          ${t.type === 'transfer' ? '<span class="tag transfer">內部轉帳</span>' : ''}
-                          ${allocations.length > 1 ? `<span class="tag fx">多分類 ${allocations.length}</span>` : ''}
-                          ${t.refund_of_tx_id ? '<span class="tag aa">已連結退款</span>' : ''}
-                          ${refundInfo && refundInfo.refundedHkd > 0 ? `<span class="tag aa">已退款 ${formatHKD(refundInfo.refundedHkd, { decimals: 0 })}</span>` : ''}
-                          ${rowTags.map((tg) => `<button class="tag trip-tag-btn" data-filter-tag="${escapeHtml(tg)}" type="button">#${escapeHtml(tg)}</button>`).join('')}
+                          <span class="tx-merchant-name">${escapeHtml(t.merchant)}</span>
+                          ${line1Tag}
                         </div>
                         <div class="tx-meta">
-                          <span>${escapeHtml(t.category)}</span>
-                          <span>·</span>
-                          <span>${escapeHtml(srcMeta.label)}</span>
-                          ${timeStr ? `<span>· ${timeStr}</span>` : ''}
-                          ${isFx ? `<span class="tag fx">${escapeHtml(t.currency)} ${Number(t.amount_orig).toLocaleString()}</span>` : ''}
-                          ${allocations.length > 1 ? `<span>${allocations.map((a) => `${escapeHtml(a.category)} ${formatHKD(a.amount_hkd, { decimals: 0 })}`).join(' · ')}</span>` : ''}
+                          <span class="tx-meta-core">${escapeHtml(t.category)} · ${escapeHtml(srcMeta.label)}${timeStr ? ` · ${timeStr}` : ''}</span>
+                          ${line2Extra}
                         </div>
                       </div>
                     </div>

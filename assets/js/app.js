@@ -280,8 +280,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       else if (state.outbox.some((item) => item.status === 'conflict')) showToast('離線操作有衝突，請到設定處理', 'error');
     } catch (_) {}
   });
-  document.getElementById('btn-quick-add-top').addEventListener('click', openQuickAddModal);
-  document.getElementById('fab-add').addEventListener('click', openQuickAddModal);
+  document.getElementById('btn-quick-add-top')?.addEventListener('click', openQuickAddModal);
+  document.getElementById('dock-add-btn')?.addEventListener('click', openQuickAddModal);
 
   const syncSidebarBtn = document.getElementById('btn-sync-sidebar');
   if (syncSidebarBtn) syncSidebarBtn.addEventListener('click', handleManualSync);

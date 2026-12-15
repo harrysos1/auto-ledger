@@ -8,7 +8,7 @@ function getChartThemeColors() {
     gridColor: isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.05)',
     tickColor: isLight ? '#475569' : '#94A3B8',
     labelColor: isLight ? '#0F172A' : '#E2E8F0',
-    donutBorder: isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(255, 255, 255, 0.12)'
+    donutBorder: isLight ? '#FFFFFF' : '#0B101C'
   };
 }
 
@@ -42,6 +42,7 @@ export function renderCategoryDonut(canvas, breakdown = [], onSelectCategory) {
   if (!Chart || !canvas) return;
   destroyExisting(canvas);
 
+  const themeColors = getChartThemeColors();
   const nonZero = breakdown.filter((b) => b.amount > 0);
   const labels = nonZero.length ? nonZero.map((b) => b.category) : ['暫無支出'];
   const values = nonZero.length ? nonZero.map((b) => b.amount) : [1];
@@ -57,7 +58,7 @@ export function renderCategoryDonut(canvas, breakdown = [], onSelectCategory) {
         {
           data: values,
           backgroundColor: colors,
-          borderColor: '#0B101C',
+          borderColor: themeColors.donutBorder,
           borderWidth: 3,
           hoverOffset: 8,
           borderRadius: 4

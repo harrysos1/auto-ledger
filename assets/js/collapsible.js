@@ -49,9 +49,10 @@ export function setCollapsibleOpen(id, open) {
 }
 
 export function collapsibleToggleHtml(id, open, options = {}) {
-  const label = options.label || (open ? '收起' : '打開');
+  const customLabel = options.label || '';
   const ariaLabel = options.ariaLabel || `${open ? '收起' : '打開'}${options.title ? `「${options.title}」` : ''}`;
-  return `<button class="collapsible-toggle" type="button" data-collapse-toggle="${escapeAttr(id)}" aria-expanded="${open ? 'true' : 'false'}" aria-controls="${escapeAttr(collapsibleBodyId(id))}" aria-label="${escapeAttr(ariaLabel)}"><span data-collapse-label>${escapeAttr(label)}</span><span class="collapsible-chevron" aria-hidden="true">⌄</span></button>`;
+  const labelHtml = customLabel ? `<span data-collapse-label>${escapeAttr(customLabel)}</span>` : '';
+  return `<button class="collapsible-toggle${customLabel ? ' has-label' : ''}" type="button" data-collapse-toggle="${escapeAttr(id)}" aria-expanded="${open ? 'true' : 'false'}" aria-controls="${escapeAttr(collapsibleBodyId(id))}" aria-label="${escapeAttr(ariaLabel)}">${labelHtml}<span class="collapsible-chevron" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span></button>`;
 }
 
 export function collapsibleSection({
@@ -139,11 +140,30 @@ export function bindCollapsibles(root = document, onToggle = null) {
   if (typeof onToggle === 'function') root.__collapsibleOnToggle = onToggle;
   root.addEventListener('click', (event) => {
     if (event.__autoLedgerCollapsibleHandled) return;
-    const toggle = event.target.closest?.('[data-collapse-toggle]');
-    if (!toggle || (root !== document && !root.contains(toggle))) return;
-    const id = toggle.dataset.collapseToggle;
-    const section = toggle.closest('[data-collapsible-id]');
-    if (!id || !section || section.dataset.collapsibleId !== id) return;
+    let toggle = event.target.closest?.('[data-collapse-toggle]');
+    let section = null;
+    let id = '';
+
+    if (toggle) {
+      if (root !== document && !root.contains(toggle)) return;
+      id = toggle.dataset.collapseToggle;
+      section = toggle.closest('[data-collapsible-id]');
+      if (!id || !section || section.dataset.collapsibleId !== id) return;
+    } else {
+      const header = event.target.closest?.('.collapsible-header, .collapsible-card-summary, .collapsible-inline-toggle-row, .recurring-summary-row, .statement-head');
+      if (!header || (root !== document && !root.contains(header))) return;
+      // Ignore clicks on nested interactive controls inside headers (e.g. "調整預算", "+ 新增", inputs)
+      const interactive = event.target.closest?.('a, button, input, select, textarea, label');
+      if (interactive) return;
+      section = header.closest('[data-collapsible-id]');
+      if (!section || (root !== document && !root.contains(section))) return;
+      if (header.closest('[data-collapsible-id]') !== section) return;
+      id = section.dataset.collapsibleId;
+      if (!id) return;
+      toggle = section.querySelector(`[data-collapse-toggle="${CSS.escape(id)}"]`);
+      if (!toggle) return;
+    }
+
     event.__autoLedgerCollapsibleHandled = true;
     const open = toggle.getAttribute('aria-expanded') !== 'true';
     setCollapsibleOpen(id, open);
