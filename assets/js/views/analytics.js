@@ -1,10 +1,11 @@
-import { formatCurrencyAmount, formatHKD, formatHktDate, getCategoryMeta, getCurrentHktYearMonth } from '../config.js';
+import { formatCurrencyAmount, formatHKD, formatHktDate, getActiveCategories, getCategoryMeta, getCurrentHktYearMonth } from '../config.js';
 import {
   computeAccountCycles,
   computePeriodAnalytics,
   computeRangeStats,
   computeRecurringSchedule,
   computeSplitSummary,
+  computeMerchantInsights,
   computeMonthCloseChecklist,
   computeTripRollups,
   convertToHkd,
@@ -32,7 +33,14 @@ export function renderAnalytics(root) {
   const categoryTrend = analytics.categoryTrend;
   const recSchedule = computeRecurringSchedule(state.recurring, state.fxRates, todayStr, 14);
 
-  const topMax = stats.topMerchants.length ? stats.topMerchants[0].total : 1;
+  const merchantCategory = String(state.merchantInsightsCategory || 'all');
+  const merchantSort = ['count', 'total', 'average'].includes(state.merchantInsightsSort)
+    ? state.merchantInsightsSort
+    : 'count';
+  const merchantInsights = computeMerchantInsights(state.transactions, period, {
+    category: merchantCategory,
+    sortBy: merchantSort
+  });
   const payMode = state.paymentChartMode === 'source' ? 'source' : 'method';
   const activePayBreakdown = payMode === 'source' ? stats.sourceBreakdown : stats.paymentMethodBreakdown;
   const accounts = state.accounts || [];
@@ -99,6 +107,197 @@ export function renderAnalytics(root) {
         ${splitSummary.totalPending > 0 ? '<span class="subnav-dot" aria-label="有待收 AA"></span>' : ''}
       </button>
     </nav>
+  `;
+
+  const merchantSummary = merchantInsights.summary;
+  const merchantCategoryOptions = [];
+  const seenMerchantCategories = new Set();
+  [
+    ...getActiveCategories().map((cat) => cat.label || cat.id),
+    ...(merchantInsights.availableCategories || []),
+    ...(merchantCategory !== 'all' ? [merchantCategory] : [])
+  ].forEach((cat) => {
+    const clean = String(cat || '').trim();
+    if (!clean || seenMerchantCategories.has(clean)) return;
+    seenMerchantCategories.add(clean);
+    merchantCategoryOptions.push(clean);
+  });
+  const merchantPeriodTabs = [
+    ['month', '本月'],
+    ['3m', '近3個月'],
+    ['6m', '近6個月'],
+    ['ytd', '本年 YTD'],
+    ['custom', '自訂']
+  ];
+  const merchantSortTabs = [
+    ['count', '次數最高'],
+    ['total', '金額最高'],
+    ['average', '平均最高']
+  ];
+  const merchantMetric = (merchant) => merchantSort === 'total'
+    ? merchant.totalNet
+    : merchantSort === 'average'
+      ? merchant.averageNet
+      : merchant.count;
+  const merchantMetricMax = Math.max(1, ...merchantInsights.merchants.map((merchant) => Math.abs(merchantMetric(merchant))));
+  const visibleMerchants = state.merchantInsightsShowAll
+    ? merchantInsights.merchants
+    : merchantInsights.merchants.slice(0, 10);
+  const formatSignedCount = (value) => `${value > 0 ? '+' : ''}${value} 次`;
+  const formatDelta = (merchant) => {
+    if (!merchant.previousCount && !merchant.previousTotal) return '上期未有紀錄';
+    const pct = merchant.deltaTotalPct === null ? '' : `（${merchant.deltaTotalPct > 0 ? '+' : ''}${merchant.deltaTotalPct}%）`;
+    return `vs 上期 ${formatSignedCount(merchant.deltaCount)} · ${formatHKD(merchant.deltaTotal, { signed: true, decimals: 0 })}${pct}`;
+  };
+  const compactHkd = (value) => {
+    const amount = Number(value) || 0;
+    const abs = Math.abs(amount);
+    if (abs >= 10000) return `${amount < 0 ? '-' : ''}${(abs / 10000).toFixed(abs >= 100000 ? 0 : 1)}萬`;
+    if (abs >= 1000) return `${amount < 0 ? '-' : ''}${(abs / 1000).toFixed(abs >= 10000 ? 0 : 1)}k`;
+    return `${Math.round(amount)}`;
+  };
+  const merchantInsightHtml = merchantSummary.topByCount
+    ? `最常去係 <span class="merchant-private-name">${escapeHtml(merchantSummary.topByCount.merchant)}</span>：<span class="num">${merchantSummary.topByCount.count} 次</span>、個人淨支出 <span class="num">${formatHKD(merchantSummary.topByCount.totalNet, { decimals: 0 })}</span>（佔 <span class="num">${merchantSummary.topByCount.sharePct}%</span>），平均每次 <span class="num">${formatHKD(merchantSummary.topByCount.averageNet, { decimals: 0 })}</span>。Top 3 商戶佔 <span class="num">${merchantSummary.top3ConcentrationPct}%</span> 金額，重複光顧佔 <span class="num">${merchantSummary.repeatVisitSharePct}%</span> 次數。`
+    : '所選類別同期間暫無商戶消費；可以轉類別或拉長期間再睇習慣。';
+  const merchantDetailHtml = (merchant) => {
+    const monthlyMax = Math.max(1, ...merchant.monthlySeries.map((month) => Math.abs(month.totalNet)));
+    return `
+      <div class="merchant-insight-detail" id="merchant-detail-${escapeHtml(merchant.key)}">
+        <div class="merchant-detail-grid">
+          <section class="merchant-detail-section">
+            <h4>逐月走勢</h4>
+            <div class="merchant-month-bars" aria-label="${escapeHtml(merchant.merchant)}逐月個人淨支出">
+              ${merchant.monthlySeries.map((month) => {
+                const height = Math.max(4, Math.round((Math.abs(month.totalNet) / monthlyMax) * 100));
+                return `
+                  <div class="merchant-month" title="${escapeHtml(month.yearMonth)}：${month.count} 次，${escapeHtml(formatHKD(month.totalNet))}">
+                    <span class="merchant-month-value num">${escapeHtml(compactHkd(month.totalNet))}</span>
+                    <span class="merchant-month-track"><span class="merchant-month-bar ${month.totalNet < 0 ? 'is-negative' : ''}" style="height:${height}%"></span></span>
+                    <span class="merchant-month-label">${escapeHtml(month.yearMonth.slice(5))}月</span>
+                    <span class="merchant-month-count num">${month.count}次</span>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </section>
+          <section class="merchant-detail-section">
+            <h4>金額組成</h4>
+            <div class="merchant-breakdown-list num">
+              <div><span>個人淨支出</span><strong>${formatHKD(merchant.totalNet)}</strong></div>
+              <div><span>帳單總額</span><span>${formatHKD(merchant.grossTotal)}</span></div>
+              ${merchant.recoveredTotal > 0 ? `<div><span>AA 已收回</span><span>−${formatHKD(merchant.recoveredTotal)}</span></div>` : ''}
+              ${merchant.refundTotal > 0 ? `<div><span>退款扣減</span><span>−${formatHKD(merchant.refundTotal)}</span></div>` : ''}
+              <div><span>首次／最近</span><span>${escapeHtml(merchant.firstDate || '—')}／${escapeHtml(merchant.lastDate || '—')}</span></div>
+              <div><span>活躍日數</span><span>${merchant.activeDays} 日</span></div>
+            </div>
+          </section>
+          <section class="merchant-detail-section">
+            <h4>分類</h4>
+            <div class="merchant-chip-list">
+              ${merchant.categoryBreakdown.map((cat) => `<span class="merchant-breakdown-chip"><span>${escapeHtml(cat.category)}</span><strong class="num">${formatHKD(cat.totalNet, { decimals: 0 })} · ${cat.count}次</strong></span>`).join('') || '<span class="merchant-muted">暫無分類資料</span>'}
+            </div>
+          </section>
+          <section class="merchant-detail-section">
+            <h4>付款方式</h4>
+            <div class="merchant-chip-list">
+              ${merchant.paymentBreakdown.map((pay) => `<span class="merchant-breakdown-chip"><span>${escapeHtml(pay.method)}</span><strong class="num">${formatHKD(pay.totalNet, { decimals: 0 })} · ${pay.count}次</strong></span>`).join('') || '<span class="merchant-muted">暫無付款方式資料</span>'}
+            </div>
+          </section>
+        </div>
+        <section class="merchant-recent-section">
+          <h4>最近交易</h4>
+          <div class="merchant-recent-list">
+            ${merchant.recentTransactions.slice(0, 5).map((tx) => `
+              <div class="merchant-recent-row">
+                <span class="merchant-recent-main">
+                  <span class="merchant-private-name">${escapeHtml(tx.merchant)}</span>
+                  <small>${escapeHtml(tx.date)} · ${escapeHtml(tx.category)} · ${escapeHtml(tx.paymentMethod)}${tx.type === 'refund' ? ' · 退款' : ''}</small>
+                </span>
+                <strong class="num">${formatHKD(tx.amountNet, { signed: tx.amountNet < 0 })}</strong>
+              </div>
+            `).join('') || '<div class="merchant-muted">暫無最近交易</div>'}
+          </div>
+        </section>
+        <button class="btn btn-sm btn-primary merchant-ledger-btn" type="button" data-merchant-ledger="${escapeHtml(merchant.key)}">查看明細</button>
+      </div>
+    `;
+  };
+  const merchantInsightsHtml = `
+    <div class="card merchant-insights-card" id="analytics-top-merchants-card">
+      <div class="card-header merchant-insights-header">
+        <div>
+          <h3 class="card-title">商戶習慣分析</h3>
+          <span class="card-subtitle">${escapeHtml(merchantCategory === 'all' ? '全部類別' : merchantCategory)} · ${escapeHtml(period.label)} · 個人淨支出</span>
+        </div>
+        <span class="tag fx num">${merchantSummary.merchantCount} 間商戶</span>
+      </div>
+
+      <div class="merchant-controls">
+        <label class="merchant-control-field">
+          <span>類別</span>
+          <select id="merchant-insights-category" class="input" aria-label="商戶分析類別">
+            <option value="all" ${merchantCategory === 'all' ? 'selected' : ''}>全部類別</option>
+            ${merchantCategoryOptions.map((cat) => `<option value="${escapeHtml(cat)}" ${merchantCategory === cat ? 'selected' : ''}>${escapeHtml(cat)}</option>`).join('')}
+          </select>
+        </label>
+        <div class="merchant-control-field">
+          <span>期間</span>
+          <div class="mini-seg-tabs merchant-period-tabs" role="tablist" aria-label="商戶分析期間">
+            ${merchantPeriodTabs.map(([preset, label]) => `<button class="mini-seg-tab ${period.preset === preset ? 'active' : ''}" data-period-preset="${preset}" type="button">${label}</button>`).join('')}
+          </div>
+          ${period.preset === 'custom' ? '<small class="merchant-control-note">自訂日期喺頁面頂部調整</small>' : ''}
+        </div>
+        <div class="merchant-control-field">
+          <span>排序</span>
+          <div class="mini-seg-tabs merchant-sort-tabs" role="tablist" aria-label="商戶排行排序">
+            ${merchantSortTabs.map(([sort, label]) => `<button class="mini-seg-tab ${merchantSort === sort ? 'active' : ''}" data-merchant-sort="${sort}" type="button">${label}</button>`).join('')}
+          </div>
+        </div>
+      </div>
+
+      <div class="merchant-kpi-strip">
+        <div><span>篩選總額</span><strong class="num">${formatHKD(merchantSummary.totalNet, { decimals: 0 })}</strong></div>
+        <div><span>光顧次數</span><strong class="num">${merchantSummary.count} 次</strong></div>
+        <div><span>商戶數目</span><strong class="num">${merchantSummary.merchantCount} 間</strong></div>
+        <div><span>平均每次</span><strong class="num">${formatHKD(merchantSummary.averageNet, { decimals: 0 })}</strong></div>
+      </div>
+      <p class="merchant-insight-sentence">${merchantInsightHtml}</p>
+      <p class="merchant-method-note">金額以個人淨支出計：AA 已收回唔計入自己支出；退款會扣減金額但唔當一次光顧；多分類交易只計所選類別嗰部分。</p>
+
+      <div class="merchant-rank-list">
+        ${visibleMerchants.length ? visibleMerchants.map((merchant, idx) => {
+          const meta = getCategoryMeta(merchant.dominantCategory);
+          const pct = Math.min(100, Math.max(0, Math.round((Math.abs(merchantMetric(merchant)) / merchantMetricMax) * 100)));
+          const expanded = state.merchantInsightsSelectedKey === merchant.key;
+          return `
+            <article class="merchant-rank-item ${expanded ? 'is-expanded' : ''}">
+              <button class="merchant-rank-button" type="button" data-merchant-toggle="${escapeHtml(merchant.key)}" aria-expanded="${expanded}" aria-controls="merchant-detail-${escapeHtml(merchant.key)}">
+                <span class="merchant-rank-number">#${idx + 1}</span>
+                <span class="merchant-rank-main">
+                  <span class="merchant-rank-title">
+                    <strong class="merchant-private-name">${escapeHtml(merchant.merchant)}</strong>
+                    <span class="tag" style="border-color:${escapeHtml(meta.color)};color:${escapeHtml(meta.color)};">${escapeHtml(merchant.dominantCategory)}</span>
+                  </span>
+                  <span class="merchant-rank-meta num">${merchant.count} 次 · 平均 ${formatHKD(merchant.averageNet, { decimals: 0 })} · 佔 ${merchant.sharePct}% · 每月 ${merchant.frequencyPerMonth} 次 · 最近 ${escapeHtml(merchant.lastDate || '—')}</span>
+                  <span class="merchant-rank-delta num">${escapeHtml(formatDelta(merchant))}</span>
+                  <span class="progress-track merchant-rank-progress"><span class="progress-fill" style="width:${pct}%;background:${escapeHtml(meta.color)};"></span></span>
+                </span>
+                <span class="merchant-rank-total">
+                  <strong class="num">${formatHKD(merchant.totalNet, { decimals: 0 })}</strong>
+                  <small>${expanded ? '收起' : '詳情'} ${expanded ? '⌃' : '⌄'}</small>
+                </span>
+              </button>
+              ${expanded ? merchantDetailHtml(merchant) : ''}
+            </article>
+          `;
+        }).join('') : '<div class="empty-state">所選類別同期間暫無商戶排行資料</div>'}
+      </div>
+      ${merchantInsights.merchants.length > 10 ? `
+        <button class="btn btn-sm merchant-show-all" type="button" data-merchant-show-all>
+          ${state.merchantInsightsShowAll ? '只顯示 Top 10' : `顯示全部 ${merchantInsights.merchants.length} 間商戶`}
+        </button>
+      ` : ''}
+    </div>
   `;
 
   const chartsTabHtml = `
@@ -188,8 +387,7 @@ export function renderAnalytics(root) {
       </div>
     </div>
 
-    <div class="grid-2">
-      <div class="card" id="analytics-category-trend">
+    <div class="card analytics-category-card" id="analytics-category-trend">
         <div class="card-header">
           <div>
             <h3 class="card-title">分類趨勢對比 (Top 5)</h3>
@@ -221,38 +419,8 @@ export function renderAnalytics(root) {
         }
       </div>
 
-      <div class="card" id="analytics-top-merchants-card">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">高頻商戶消費 Top 10</h3>
-            <span class="card-subtitle">${escapeHtml(period.label)} · 按個人淨支出排序</span>
-          </div>
-        </div>
-        <div class="rank-list">
-          ${
-            stats.topMerchants.length
-              ? stats.topMerchants
-                  .map((m, idx) => {
-                    const pct = Math.round((m.total / topMax) * 100);
-                    const meta = getCategoryMeta(m.category);
-                    return `
-                    <div class="rank-item">
-                      <div class="rank-head">
-                        <span><strong>#${idx + 1}</strong> ${escapeHtml(m.merchant)} <span class="tag">${m.count} 次</span></span>
-                        <span class="num" style="font-weight:700;">${formatHKD(m.total)}</span>
-                      </div>
-                      <div class="progress-track" style="height:6px;">
-                        <div class="progress-fill" style="width:${pct}%;background:${meta.color};"></div>
-                      </div>
-                    </div>
-                  `;
-                  })
-                  .join('')
-              : '<div class="empty-state">所選區間暫無商戶排行資料</div>'
-          }
-        </div>
-      </div>
-    </div>
+    ${merchantInsightsHtml}
+
   `;
 
   const billsTabHtml = `
@@ -577,7 +745,7 @@ export function renderAnalytics(root) {
       { selector: '#analytics-trend-card', id: 'analytics.trend', defaultOpen: true, summary: `${escapeHtml(period.label)} · 收入 <span class="num">${formatHKD(stats.totalIncome, { decimals: 0 })}</span> · 支出 <span class="num">${formatHKD(stats.totalExpense, { decimals: 0 })}</span>` },
       { selector: '#analytics-payment-card', id: 'analytics.payment-breakdown', defaultOpen: false, summary: activePayBreakdown.length ? `最高：${escapeHtml(activePayBreakdown[0].label || activePayBreakdown[0].name || activePayBreakdown[0].method || '付款方式')} <span class="num">${formatHKD(activePayBreakdown[0].amount || activePayBreakdown[0].total || 0, { decimals: 0 })}</span>` : '暫無付款方式資料' },
       { selector: '#analytics-category-trend', id: 'analytics.category-trend', defaultOpen: false, summary: categoryTrend.deltas?.length ? `變化最大：${escapeHtml(categoryTrend.deltas[0].category)} <span class="num">${formatHKD(categoryTrend.deltas[0].diff, { signed: true, decimals: 0 })}</span>` : '暫無分類趨勢變化' },
-      { selector: '#analytics-top-merchants-card', id: 'analytics.top-merchants', defaultOpen: false, summary: stats.topMerchants.length ? `第 1 位：${escapeHtml(stats.topMerchants[0].merchant)} <span class="num">${formatHKD(stats.topMerchants[0].total, { decimals: 0 })}</span>` : '暫無商戶排行資料' }
+      { selector: '#analytics-top-merchants-card', id: 'analytics.top-merchants', defaultOpen: true, summary: merchantInsights.merchants.length ? `${escapeHtml(merchantCategory === 'all' ? '全部類別' : merchantCategory)} · ${escapeHtml(period.label)} · 第 1 位：<span class="merchant-private-name">${escapeHtml(merchantInsights.merchants[0].merchant)}</span> <span class="num">${merchantInsights.merchants[0].count} 次 · ${formatHKD(merchantInsights.merchants[0].totalNet, { decimals: 0 })}</span>` : `${escapeHtml(merchantCategory === 'all' ? '全部類別' : merchantCategory)} · ${escapeHtml(period.label)} · 暫無商戶排行資料` }
     ]);
     bindCollapsibles(root, ({ id, open }) => {
       if (!open) return;
@@ -604,10 +772,19 @@ export function renderAnalytics(root) {
         state.analyticsPeriod,
         todayStr
       );
-      const earliestNeeded =
+      const trendEarliest =
         resolved.trendMonths && resolved.trendMonths.length
           ? `${resolved.trendMonths[0]}-01`
           : resolved.startDate;
+      const resolvedStartMs = new Date(`${resolved.startDate}T00:00:00Z`).getTime();
+      const resolvedEndMs = new Date(`${resolved.endDate}T00:00:00Z`).getTime();
+      const durationDays = Math.max(1, Math.round((resolvedEndMs - resolvedStartMs) / 86400000) + 1);
+      const merchantPreviousStart = new Date(resolvedStartMs - durationDays * 86400000)
+        .toISOString()
+        .slice(0, 10);
+      const earliestNeeded = [trendEarliest, merchantPreviousStart, resolved.startDate]
+        .filter(Boolean)
+        .sort()[0];
       const minNeeded = earliestNeeded && earliestNeeded < resolved.startDate ? earliestNeeded : resolved.startDate;
       if (
         state.mode === 'live' &&
@@ -650,6 +827,70 @@ export function renderAnalytics(root) {
         const nextData = state.paymentChartMode === 'source' ? stats.sourceBreakdown : stats.paymentMethodBreakdown;
         openCollapsible('analytics.payment-breakdown', root);
         renderPaymentMethodChart(document.getElementById('chart-payment-methods'), nextData, state.paymentChartMode);
+      });
+    });
+
+    const rerenderMerchantInsights = () => {
+      const scrollY = window.scrollY;
+      renderAnalytics(root);
+      requestAnimationFrame(() => window.scrollTo({ top: scrollY, behavior: 'instant' }));
+    };
+    document.getElementById('merchant-insights-category')?.addEventListener('change', (event) => {
+      state.merchantInsightsCategory = event.target.value || 'all';
+      state.merchantInsightsSelectedKey = '';
+      state.merchantInsightsShowAll = false;
+      rerenderMerchantInsights();
+    });
+    root.querySelectorAll('[data-merchant-sort]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextSort = btn.dataset.merchantSort;
+        if (!['count', 'total', 'average'].includes(nextSort) || nextSort === merchantSort) return;
+        state.merchantInsightsSort = nextSort;
+        rerenderMerchantInsights();
+      });
+    });
+    root.querySelectorAll('[data-merchant-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.merchantToggle || '';
+        state.merchantInsightsSelectedKey = state.merchantInsightsSelectedKey === key ? '' : key;
+        rerenderMerchantInsights();
+      });
+    });
+    root.querySelector('[data-merchant-show-all]')?.addEventListener('click', () => {
+      state.merchantInsightsShowAll = !state.merchantInsightsShowAll;
+      if (!state.merchantInsightsShowAll) {
+        const selectedIndex = merchantInsights.merchants.findIndex(
+          (merchant) => merchant.key === state.merchantInsightsSelectedKey
+        );
+        if (selectedIndex >= 10) state.merchantInsightsSelectedKey = '';
+      }
+      rerenderMerchantInsights();
+    });
+    root.querySelectorAll('[data-merchant-ledger]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const merchant = merchantInsights.merchants.find((item) => item.key === btn.dataset.merchantLedger);
+        if (!merchant) return;
+        state.filters = {
+          ...state.filters,
+          scope: 'range',
+          startDate: period.startDate,
+          endDate: period.endDate,
+          search: merchant.merchant,
+          category: merchantCategory === 'all' ? 'all' : merchantCategory,
+          source: 'all',
+          accountId: 'all',
+          type: 'all',
+          status: 'all',
+          tag: 'all',
+          minAmountHkd: '',
+          maxAmountHkd: '',
+          onlyReview: false,
+          onlySplit: false,
+          aa: 'all',
+          showTransfers: false,
+          includeDeleted: false
+        };
+        setView('ledger');
       });
     });
     return;

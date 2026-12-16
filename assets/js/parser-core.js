@@ -1538,6 +1538,338 @@ export function computePeriodAnalytics(transactions = [], budgets = [], period =
   };
 }
 
+
+/**
+ * Merchant habit insights for a category/period.
+ * Amounts are personal net HKD: AA recovered amounts are excluded via
+ * categoryContributionBreakdown, refunds subtract from net but never count
+ * as visits, and multi-category transactions only contribute the selected
+ * category allocation when a specific category is chosen.
+ */
+export function computeMerchantInsights(transactions = [], period = null, options = {}) {
+  const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+  const round1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
+  const validYmd = (value) => {
+    const s = String(value || '').trim().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return '';
+    const [y, m, d] = s.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? s : '';
+  };
+  const ymdToMs = (s) => {
+    const [y, m, d] = s.split('-').map(Number);
+    return Date.UTC(y, m - 1, d);
+  };
+  const msToYmd = (ms) => {
+    const dt = new Date(ms);
+    return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+  };
+  const addDays = (s, days) => msToYmd(ymdToMs(s) + days * 86400000);
+
+  const fallbackPeriod = resolveAnalyticsPeriod('month');
+  let startDate = validYmd(period && (period.startDate || period.start)) || fallbackPeriod.startDate;
+  let endDate = validYmd(period && (period.endDate || period.end)) || fallbackPeriod.endDate;
+  if (startDate > endDate) [startDate, endDate] = [endDate, startDate];
+  const durationDays = Math.max(1, Math.round((ymdToMs(endDate) - ymdToMs(startDate)) / 86400000) + 1);
+  const previousEndDate = addDays(startDate, -1);
+  const previousStartDate = addDays(previousEndDate, -(durationDays - 1));
+
+  let months = Array.isArray(period && period.months)
+    ? period.months.filter((ym) => /^\d{4}-\d{2}$/.test(String(ym || '')))
+    : [];
+  if (!months.length || months[0] !== startDate.slice(0, 7) || months[months.length - 1] !== endDate.slice(0, 7)) {
+    months = listYmRange(startDate.slice(0, 7), endDate.slice(0, 7), 60);
+  }
+  const startsOnFirst = startDate.slice(8, 10) === '01';
+  const endsOnLast = endDate === lastDayOfMonthStr(endDate.slice(0, 7));
+  const durationMonths = startsOnFirst && endsOnLast && months.length
+    ? months.length
+    : Math.max(durationDays / 30.4375, 1 / 30.4375);
+
+  const category = String(options.category || 'all').trim() || 'all';
+  const sortBy = ['count', 'total', 'average'].includes(options.sortBy) ? options.sortBy : 'count';
+  const limit = Math.max(0, parseInt(options.limit, 10) || 0);
+  const rows = activeTransactions(transactions || []);
+
+  const merchantKey = (tx) => normalizeMerchant(String((tx && tx.merchant) || '未知商戶')).toLowerCase();
+  const merchantLabel = (tx) => normalizeMerchant(String((tx && tx.merchant) || '未知商戶'));
+
+  function selectedContribution(tx) {
+    const breakdown = categoryContributionBreakdown(tx);
+    const selected = category === 'all'
+      ? breakdown
+      : breakdown.filter((item) => item.category === category);
+    if (!selected.length) return null;
+    return {
+      breakdown,
+      selected,
+      net: round2(selected.reduce((sum, item) => sum + (Number(item.amount_hkd) || 0), 0)),
+      gross: round2(selected.reduce((sum, item) => sum + (Number(item.gross_hkd) || 0), 0))
+    };
+  }
+
+  function aggregate(rangeStart, rangeEnd, detailed) {
+    const merchants = new Map();
+    const availableCategories = new Set();
+    let totalNet = 0;
+    let totalCount = 0;
+    let grossTotal = 0;
+    let recoveredTotal = 0;
+    let refundTotal = 0;
+
+    const ensureMerchant = (tx) => {
+      const key = merchantKey(tx);
+      if (!merchants.has(key)) {
+        merchants.set(key, {
+          key,
+          merchant: merchantLabel(tx),
+          labels: new Map(),
+          count: 0,
+          totalNet: 0,
+          grossTotal: 0,
+          recoveredTotal: 0,
+          refundTotal: 0,
+          refundGrossTotal: 0,
+          firstDate: '',
+          lastDate: '',
+          activeDateSet: new Set(),
+          categoryMap: new Map(),
+          paymentMap: new Map(),
+          monthlyMap: new Map(months.map((ym) => [ym, { yearMonth: ym, count: 0, totalNet: 0 }])),
+          recentTransactions: []
+        });
+      }
+      return merchants.get(key);
+    };
+
+    for (const tx of rows) {
+      if (!tx || (tx.type !== 'expense' && tx.type !== 'refund')) continue;
+      const date = validYmd(tx.date);
+      if (!date || date < rangeStart || date > rangeEnd) continue;
+      const contribution = selectedContribution(tx);
+      if (detailed) {
+        for (const item of categoryContributionBreakdown(tx)) {
+          if (item.category) availableCategories.add(item.category);
+        }
+      }
+      if (!contribution) continue;
+
+      const isRefund = tx.type === 'refund';
+      const net = contribution.net;
+      const gross = contribution.gross;
+      const item = ensureMerchant(tx);
+      const label = merchantLabel(tx);
+      const labelInfo = item.labels.get(label) || { label, count: 0, lastDate: '' };
+      labelInfo.count += isRefund ? 0 : 1;
+      if (date > labelInfo.lastDate) labelInfo.lastDate = date;
+      item.labels.set(label, labelInfo);
+
+      item.totalNet = round2(item.totalNet + net);
+      totalNet = round2(totalNet + net);
+
+      if (isRefund) {
+        const refundNet = Math.abs(net);
+        const refundGross = Math.abs(gross);
+        item.refundTotal = round2(item.refundTotal + refundNet);
+        item.refundGrossTotal = round2(item.refundGrossTotal + refundGross);
+        refundTotal = round2(refundTotal + refundNet);
+      } else {
+        item.count += 1;
+        totalCount += 1;
+        item.grossTotal = round2(item.grossTotal + Math.abs(gross));
+        const recovered = Math.max(0, round2(Math.abs(gross) - net));
+        item.recoveredTotal = round2(item.recoveredTotal + recovered);
+        grossTotal = round2(grossTotal + Math.abs(gross));
+        recoveredTotal = round2(recoveredTotal + recovered);
+        item.activeDateSet.add(date);
+        if (!item.firstDate || date < item.firstDate) item.firstDate = date;
+        if (!item.lastDate || date > item.lastDate) item.lastDate = date;
+      }
+      if (!item.firstDate) item.firstDate = date;
+      if (!item.lastDate || date > item.lastDate) item.lastDate = date;
+
+      if (detailed) {
+        for (const alloc of contribution.selected) {
+          const cat = alloc.category || '其他';
+          const catInfo = item.categoryMap.get(cat) || { category: cat, count: 0, totalNet: 0, grossTotal: 0, refundTotal: 0 };
+          catInfo.totalNet = round2(catInfo.totalNet + (Number(alloc.amount_hkd) || 0));
+          if (isRefund) {
+            catInfo.refundTotal = round2(catInfo.refundTotal + Math.abs(Number(alloc.amount_hkd) || 0));
+          } else {
+            catInfo.count += 1;
+            catInfo.grossTotal = round2(catInfo.grossTotal + Math.abs(Number(alloc.gross_hkd) || 0));
+          }
+          item.categoryMap.set(cat, catInfo);
+        }
+
+        const method = normalizePaymentMethod(tx.payment_method, tx.source || 'manual');
+        const payInfo = item.paymentMap.get(method) || { method, count: 0, totalNet: 0, refundTotal: 0 };
+        payInfo.totalNet = round2(payInfo.totalNet + net);
+        if (isRefund) payInfo.refundTotal = round2(payInfo.refundTotal + Math.abs(net));
+        else payInfo.count += 1;
+        item.paymentMap.set(method, payInfo);
+
+        const ym = date.slice(0, 7);
+        if (!item.monthlyMap.has(ym)) item.monthlyMap.set(ym, { yearMonth: ym, count: 0, totalNet: 0 });
+        const monthInfo = item.monthlyMap.get(ym);
+        monthInfo.totalNet = round2(monthInfo.totalNet + net);
+        if (!isRefund) monthInfo.count += 1;
+
+        item.recentTransactions.push({
+          id: String(tx.id || ''),
+          date,
+          merchant: label,
+          type: tx.type,
+          category: category === 'all' ? (tx.category || '其他') : category,
+          categories: contribution.selected.map((alloc) => alloc.category),
+          amountNet: net,
+          grossTotal: isRefund ? -Math.abs(gross) : Math.abs(gross),
+          paymentMethod: method,
+          status: tx.status || ''
+        });
+      }
+    }
+
+    return {
+      merchants,
+      availableCategories: Array.from(availableCategories).sort((a, b) => a.localeCompare(b, 'zh-Hant')),
+      totalNet: round2(totalNet),
+      totalCount,
+      grossTotal: round2(grossTotal),
+      recoveredTotal: round2(recoveredTotal),
+      refundTotal: round2(refundTotal)
+    };
+  }
+
+  const current = aggregate(startDate, endDate, true);
+  const previous = aggregate(previousStartDate, previousEndDate, false);
+  const filteredTotal = current.totalNet;
+
+  const compareBy = (mode) => (a, b) => {
+    const primary = mode === 'total'
+      ? b.totalNet - a.totalNet
+      : mode === 'average'
+        ? b.averageNet - a.averageNet
+        : b.count - a.count;
+    if (primary) return primary;
+    if (b.count !== a.count) return b.count - a.count;
+    if (b.totalNet !== a.totalNet) return b.totalNet - a.totalNet;
+    if (b.averageNet !== a.averageNet) return b.averageNet - a.averageNet;
+    const dateCmp = String(b.lastDate || '').localeCompare(String(a.lastDate || ''));
+    if (dateCmp) return dateCmp;
+    return String(a.merchant).localeCompare(String(b.merchant), 'zh-Hant');
+  };
+
+  const merchants = Array.from(current.merchants.values()).map((item) => {
+    const labelCaseScore = (label) => {
+      const hasUpper = /[A-Z]/.test(label);
+      const hasLower = /[a-z]/.test(label);
+      return hasUpper && hasLower ? 2 : hasUpper ? 1 : 0;
+    };
+    const labels = Array.from(item.labels.values()).sort((a, b) =>
+      b.count - a.count ||
+      labelCaseScore(b.label) - labelCaseScore(a.label) ||
+      String(b.lastDate).localeCompare(String(a.lastDate)) ||
+      a.label.length - b.label.length ||
+      a.label.localeCompare(b.label, 'zh-Hant')
+    );
+    const categoryBreakdown = Array.from(item.categoryMap.values())
+      .map((cat) => ({
+        ...cat,
+        totalNet: round2(cat.totalNet),
+        grossTotal: round2(cat.grossTotal),
+        refundTotal: round2(cat.refundTotal),
+        sharePct: item.totalNet > 0 ? round1((cat.totalNet / item.totalNet) * 100) : 0
+      }))
+      .sort((a, b) => b.totalNet - a.totalNet || b.count - a.count || a.category.localeCompare(b.category, 'zh-Hant'));
+    const paymentBreakdown = Array.from(item.paymentMap.values())
+      .map((pay) => ({
+        ...pay,
+        totalNet: round2(pay.totalNet),
+        refundTotal: round2(pay.refundTotal),
+        sharePct: item.totalNet > 0 ? round1((pay.totalNet / item.totalNet) * 100) : 0
+      }))
+      .sort((a, b) => b.count - a.count || b.totalNet - a.totalNet || a.method.localeCompare(b.method, 'zh-Hant'));
+    const prev = previous.merchants.get(item.key);
+    const previousCount = prev ? prev.count : 0;
+    const previousTotal = prev ? round2(prev.totalNet) : 0;
+    const averageNet = item.count > 0 ? round2(item.totalNet / item.count) : 0;
+    return {
+      key: item.key,
+      merchant: labels.length ? labels[0].label : item.merchant,
+      dominantCategory: categoryBreakdown.length ? categoryBreakdown[0].category : (category === 'all' ? '其他' : category),
+      categoryBreakdown,
+      count: item.count,
+      totalNet: round2(item.totalNet),
+      grossTotal: round2(item.grossTotal),
+      recoveredTotal: round2(item.recoveredTotal),
+      refundTotal: round2(item.refundTotal),
+      refundGrossTotal: round2(item.refundGrossTotal),
+      averageNet,
+      sharePct: filteredTotal > 0 ? round1((item.totalNet / filteredTotal) * 100) : 0,
+      frequencyPerMonth: round2(item.count / durationMonths),
+      firstDate: item.firstDate,
+      lastDate: item.lastDate,
+      activeDays: item.activeDateSet.size,
+      paymentBreakdown,
+      topPaymentMethod: paymentBreakdown.length ? paymentBreakdown[0].method : '',
+      monthlySeries: months.map((ym) => {
+        const monthInfo = item.monthlyMap.get(ym) || { yearMonth: ym, count: 0, totalNet: 0 };
+        return { yearMonth: ym, count: monthInfo.count, totalNet: round2(monthInfo.totalNet) };
+      }),
+      recentTransactions: item.recentTransactions
+        .sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.id).localeCompare(String(a.id)))
+        .slice(0, 10),
+      previousCount,
+      previousTotal,
+      deltaCount: item.count - previousCount,
+      deltaTotal: round2(item.totalNet - previousTotal),
+      deltaTotalPct: previousTotal > 0 ? round1(((item.totalNet - previousTotal) / previousTotal) * 100) : null
+    };
+  });
+
+  const byCount = merchants.slice().sort(compareBy('count'));
+  const byTotal = merchants.slice().sort(compareBy('total'));
+  const ranked = merchants.slice().sort(compareBy(sortBy));
+  const top3Total = byTotal.slice(0, 3).reduce((sum, item) => sum + Math.max(0, item.totalNet), 0);
+  const repeatVisits = merchants.reduce((sum, item) => sum + (item.count >= 2 ? item.count : 0), 0);
+
+  return {
+    period: {
+      ...(period || {}),
+      startDate,
+      endDate,
+      months,
+      durationDays,
+      durationMonths: round2(durationMonths),
+      previousStartDate,
+      previousEndDate
+    },
+    category,
+    sortBy,
+    availableCategories: current.availableCategories,
+    merchants: limit > 0 ? ranked.slice(0, limit) : ranked,
+    summary: {
+      totalNet: filteredTotal,
+      count: current.totalCount,
+      merchantCount: merchants.length,
+      averageNet: current.totalCount > 0 ? round2(filteredTotal / current.totalCount) : 0,
+      grossTotal: current.grossTotal,
+      recoveredTotal: current.recoveredTotal,
+      refundTotal: current.refundTotal,
+      topByCount: byCount[0] || null,
+      topByTotal: byTotal[0] || null,
+      top3ConcentrationPct: filteredTotal > 0 ? Math.min(100, round1((top3Total / filteredTotal) * 100)) : 0,
+      repeatVisitSharePct: current.totalCount > 0 ? round1((repeatVisits / current.totalCount) * 100) : 0,
+      previousTotal: previous.totalNet,
+      previousCount: previous.totalCount,
+      deltaTotal: round2(filteredTotal - previous.totalNet),
+      deltaCount: current.totalCount - previous.totalCount,
+      deltaTotalPct: previous.totalNet > 0 ? round1(((filteredTotal - previous.totalNet) / previous.totalNet) * 100) : null
+    }
+  };
+}
+
 /**
  * Compute recurring annual burn rate and upcoming billing schedule within windowDays.
  */

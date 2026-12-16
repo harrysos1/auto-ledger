@@ -41,6 +41,7 @@ import {
   categoryContributionBreakdown,
   computeBudgetPace,
   computeCashFlowForecast,
+  computeMerchantInsights,
   computeMonthCloseChecklist,
   computeStatementSummary,
   detectCsvMapping,
@@ -1719,6 +1720,102 @@ test('planDuplicateRecurringCleanup leaves distinct, ambiguous, income and no-or
     { id:'tx_income_2', date:'2026-12-13', timestamp:'2026-12-13T08:00:00+08:00', created_at:'2026-12-13T08:00:00+08:00', source:'recurring', type:'income', merchant:'薪金', category:'收入', amount_orig:30000, currency:'HKD', amount_hkd:30000, payment_method:'HSBC FPS' }
   ];
   assertEqual(planDuplicateRecurringCleanup([income],incomeRows).count,0);
+});
+
+
+
+// 78. Merchant habit insights: category allocation, AA net, refund and exclusions
+test('computeMerchantInsights filters category allocations and uses personal net', () => {
+  const period = { startDate:'2026-12-01', endDate:'2026-12-31', months:['2026-12'], label:'2026-12' };
+  const txs = [
+    { id:'a1', date:'2026-12-02', type:'expense', merchant:'Sushi House', category:'餐飲', amount_hkd:600, recovered_hkd:200, payment_method:'HSBC 信用卡', category_allocations_json:JSON.stringify([{category:'餐飲',amount_hkd:420},{category:'日用品',amount_hkd:180}]) },
+    { id:'a2', date:'2026-12-09', type:'expense', merchant:'sushi house', category:'餐飲', amount_hkd:100, payment_method:'PayMe' },
+    { id:'a3', date:'2026-12-10', type:'refund', merchant:'SUSHI HOUSE', category:'餐飲', amount_hkd:30, payment_method:'HSBC 信用卡' },
+    { id:'a4', date:'2026-12-11', type:'expense', merchant:'Deleted Cafe', category:'餐飲', amount_hkd:999, deleted_at:'2026-12-12T00:00:00+08:00' },
+    { id:'a5', date:'2026-12-11', type:'transfer', merchant:'Sushi House', category:'內部轉帳', amount_hkd:500 },
+    { id:'a6', date:'2026-12-11', type:'income', merchant:'Sushi House', category:'收入', amount_hkd:500 },
+    { id:'a7', date:'2026-12-11', type:'investment', merchant:'Sushi House', category:'投資儲蓄', amount_hkd:500 }
+  ];
+  const result = computeMerchantInsights(txs, period, { category:'餐飲', sortBy:'count' });
+  assertEqual(result.summary.count,2);
+  assertEqual(result.summary.merchantCount,1);
+  assertEqual(result.summary.totalNet,350);
+  assertEqual(result.summary.grossTotal,520);
+  assertEqual(result.summary.recoveredTotal,140);
+  assertEqual(result.summary.refundTotal,30);
+  const merchant = result.merchants[0];
+  assertEqual(merchant.merchant,'Sushi House');
+  assertEqual(merchant.count,2);
+  assertEqual(merchant.totalNet,350);
+  assertEqual(merchant.averageNet,175);
+  assertEqual(merchant.sharePct,100);
+  assertEqual(merchant.frequencyPerMonth,2);
+  assertEqual(merchant.activeDays,2);
+  assertEqual(merchant.categoryBreakdown[0].category,'餐飲');
+  assertEqual(merchant.recentTransactions[0].type,'refund');
+});
+
+// 79. Merchant habit insights: deterministic sorting and habit summary
+test('computeMerchantInsights sorts by count, total and average with tie-breakers', () => {
+  const period = { startDate:'2026-10-01', endDate:'2026-12-31', months:['2026-10','2026-11','2026-12'] };
+  const txs = [
+    { id:'b1', date:'2026-10-01', type:'expense', merchant:'Beta', category:'餐飲', amount_hkd:100 },
+    { id:'b2', date:'2026-11-01', type:'expense', merchant:'Beta', category:'餐飲', amount_hkd:100 },
+    { id:'b3', date:'2026-12-01', type:'expense', merchant:'Beta', category:'餐飲', amount_hkd:100 },
+    { id:'a1', date:'2026-12-02', type:'expense', merchant:'Alpha', category:'餐飲', amount_hkd:500 },
+    { id:'g1', date:'2026-12-03', type:'expense', merchant:'Gamma', category:'餐飲', amount_hkd:150 },
+    { id:'g2', date:'2026-12-04', type:'expense', merchant:'Gamma', category:'餐飲', amount_hkd:150 }
+  ];
+  const byCount = computeMerchantInsights(txs, period, { category:'餐飲', sortBy:'count' });
+  assertEqual(byCount.merchants.map((m)=>m.merchant).join(','),'Beta,Gamma,Alpha');
+  assertEqual(byCount.summary.topByCount.merchant,'Beta');
+  assertEqual(byCount.summary.topByTotal.merchant,'Alpha');
+  assertEqual(byCount.summary.repeatVisitSharePct,83.3);
+  assertEqual(byCount.merchants[0].frequencyPerMonth,1);
+  assertEqual(byCount.merchants[0].monthlySeries.length,3);
+  const byTotal = computeMerchantInsights(txs, period, { category:'餐飲', sortBy:'total' });
+  assertEqual(byTotal.merchants.map((m)=>m.merchant).join(','),'Alpha,Beta,Gamma');
+  const byAverage = computeMerchantInsights(txs, period, { category:'餐飲', sortBy:'average' });
+  assertEqual(byAverage.merchants.map((m)=>m.merchant).join(','),'Alpha,Gamma,Beta');
+});
+
+// 80. Merchant habit insights: previous equivalent period, custom dates and zero amount
+test('computeMerchantInsights compares previous equivalent period and handles pending zero amount', () => {
+  const period = { startDate:'2024-02-01', endDate:'2024-02-29', months:['2024-02'] };
+  const txs = [
+    { id:'p1', date:'2024-01-15', type:'expense', merchant:'Cafe', category:'餐飲', amount_hkd:100 },
+    { id:'c1', date:'2024-02-03', type:'expense', merchant:'Cafe', category:'餐飲', amount_hkd:120 },
+    { id:'c2', date:'2024-02-04', type:'expense', merchant:'Cafe', category:'餐飲', amount_hkd:80 },
+    { id:'z1', date:'2024-02-05', type:'expense', merchant:'港鐵 MTR', category:'交通', amount_hkd:0, source:'octopus', status:'needs_review' }
+  ];
+  const result = computeMerchantInsights(txs, period, { category:'all', sortBy:'count' });
+  assertEqual(result.period.durationDays,29);
+  assertEqual(result.period.previousStartDate,'2024-01-03');
+  assertEqual(result.period.previousEndDate,'2024-01-31');
+  assertEqual(result.summary.previousTotal,100);
+  assertEqual(result.summary.deltaTotal,100);
+  assertEqual(result.summary.deltaCount,2);
+  const cafe = result.merchants.find((m)=>m.merchant==='Cafe');
+  assertEqual(cafe.previousCount,1);
+  assertEqual(cafe.deltaCount,1);
+  assertEqual(cafe.deltaTotal,100);
+  assertEqual(cafe.deltaTotalPct,100);
+  const mtr = result.merchants.find((m)=>m.merchant==='港鐵 MTR');
+  assertEqual(mtr.count,1);
+  assertEqual(mtr.averageNet,0);
+  assertTrue(Number.isFinite(mtr.sharePct));
+});
+
+// 81. Merchant habit insights: empty result is safe
+test('computeMerchantInsights returns safe empty summary', () => {
+  const result = computeMerchantInsights([], { startDate:'2026-12-01', endDate:'2026-12-31', months:['2026-12'] }, { category:'餐飲' });
+  assertEqual(result.merchants.length,0);
+  assertEqual(result.summary.totalNet,0);
+  assertEqual(result.summary.count,0);
+  assertEqual(result.summary.averageNet,0);
+  assertEqual(result.summary.topByCount,null);
+  assertEqual(result.summary.top3ConcentrationPct,0);
+  assertEqual(result.summary.repeatVisitSharePct,0);
 });
 
 
