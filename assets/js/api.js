@@ -575,6 +575,7 @@ export const LedgerApi = {
         savedViews: loadSavedViewsLocal().length ? loadSavedViewsLocal() : (demo.savedViews || []),
         monthCloseChecks: demo.monthCloseChecks || {},
         recurringDuplicateCleanup: { count: 0, deletedCount: 0, deletions: [], kept: [] },
+        octopusJourneyEntryCleanup: { count: 0, deletedCount: 0, deletions: [] },
         outbox: loadOutbox(),
         loadedSince: since || 'all',
         hasOlderTransactions: false,
@@ -614,6 +615,7 @@ export const LedgerApi = {
       return {
         ...state,
         recurringDuplicateCleanup: data.recurringDuplicateCleanup || { count: 0, deletedCount: 0, deletions: [], kept: [] },
+        octopusJourneyEntryCleanup: data.octopusJourneyEntryCleanup || { count: 0, deletedCount: 0, deletions: [] },
         mode: 'live'
       };
     } catch (err) {
@@ -642,6 +644,7 @@ export const LedgerApi = {
           savedViews: parsed.savedViews || loadSavedViewsLocal(),
           monthCloseChecks: parsed.monthCloseChecks || {},
           recurringDuplicateCleanup: { count: 0, deletedCount: 0, deletions: [], kept: [] },
+          octopusJourneyEntryCleanup: { count: 0, deletedCount: 0, deletions: [] },
           outbox: loadOutbox(),
           lastSync: parsed.lastSync || '',
           mode: 'live',

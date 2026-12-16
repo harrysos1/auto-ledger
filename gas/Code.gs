@@ -186,6 +186,100 @@ function isGenericDedupMerchant(merchant) {
   return /hsbc|payme|未知/i.test(s);
 }
 
+function normalizeOctopusJourneySegment_(segment) {
+  var s = String(segment || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[\s\-–—•·|]+|[\s\-–—•·|]+$/g, '')
+    .trim();
+  if (!s) return '';
+
+  // Strip wallet/transit labels that can prefix the actual status label.
+  s = s.replace(/^(?:apple\s+wallet\s*)?(?:octopus|八達通)\s*/i, '');
+  s = s.replace(/^(?:mtr|港鐵)\s*/i, '');
+
+  // Strip a trailing balance/amount, e.g. "旅程中 餘額 HK$92.40" or
+  // "Journey in progress HK$92.40". The remaining text must still be the
+  // whole journey-state label, so real merchant names are not blocked merely
+  // for containing journey/trip words.
+  s = s.replace(/\s*(?:(?:your\s+)?(?:(?:remaining|new|current|available)(?:\s+(?:balance|value))?|balance|剩餘餘額|餘額|餘值)(?:\s+is)?\s*[:：]?\s*)?(?:HK\$|HKD|\$)?\s*[\d,]+(?:\.\d{1,2})?\s*$/i, '');
+  s = s.replace(/\s*(?:餘額|餘值|balance)\s*$/i, '');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * True only when a whole label/segment is an Octopus journey-in-progress or
+ * entry-tap state. This intentionally uses segment matching rather than a
+ * substring search: "旅程中" / "Journey in progress" are blocked, while a
+ * real merchant such as "Journey Cafe" or "旅程咖啡" is not.
+ */
+function isOctopusJourneyInProgressText(text) {
+  var raw = Array.isArray(text) ? text.join('\n') : String(text || '');
+  if (!raw.trim()) return false;
+  var segments = raw.split(/[\r\n。.;；,，|•·]+/);
+  for (var i = 0; i < segments.length; i++) {
+    var segment = normalizeOctopusJourneySegment_(segments[i]);
+    if (!segment) continue;
+    if (/^(?:旅程中|旅程進行中|行程中|已入閘|入閘中|入閘)$/.test(segment)) return true;
+    if (/^(?:journey|trip)\s+in\s+progress$/i.test(segment)) return true;
+    if (/^in\s+journey$/i.test(segment)) return true;
+    if (/^(?:entered\s+(?:station|gate)|entry\s+tap|tap\s+in)(?:\s+at\s+.+)?$/i.test(segment)) return true;
+  }
+  return false;
+}
+
+/**
+ * Plan the approved one-time cleanup for the 2026-12-16 Octopus entry-tap
+ * incident. Scope is deliberately exact: active expense, incident date,
+ * journey-in-progress merchant/raw, Octopus source/payment, HK$92.40.
+ */
+function planOctopusJourneyEntryCleanup(transactions, options) {
+  var opts = options || {};
+  var incidentDate = String(opts.date || opts.incidentDate || '2026-12-16').slice(0, 10);
+  var targetAmount = Number(opts.amountHkd === undefined ? 92.4 : opts.amountHkd);
+  var tolerance = opts.tolerance === undefined ? 0.01 : Math.abs(Number(opts.tolerance) || 0);
+  var deletions = [];
+
+  (Array.isArray(transactions) ? transactions : []).forEach(function (tx) {
+    if (!tx || !tx.id || isDeletedTransaction(tx)) return;
+    if (String(tx.type || 'expense') !== 'expense') return;
+    if (String(tx.date || '').slice(0, 10) !== incidentDate) return;
+    if (!isOctopusJourneyInProgressText(tx.merchant) &&
+        !isOctopusJourneyInProgressText(tx.merchant_raw)) return;
+
+    var source = String(tx.source || '').trim().toLowerCase();
+    var payment = String(tx.payment_method || '');
+    var isOctopus = source === 'octopus' || /octopus|八達通/i.test(payment);
+    if (!isOctopus) return;
+
+    var amountHkd = Math.abs(Number(tx.amount_hkd) || 0);
+    if (!amountHkd && String(tx.currency || 'HKD').toUpperCase() === 'HKD') {
+      amountHkd = Math.abs(Number(tx.amount_orig) || 0);
+    }
+    if (Math.abs(amountHkd - targetAmount) > tolerance) return;
+
+    deletions.push({
+      id: String(tx.id),
+      merchant: String(tx.merchant || ''),
+      merchant_raw: String(tx.merchant_raw || ''),
+      date: incidentDate,
+      amount_hkd: Math.round(amountHkd * 100) / 100,
+      payment_method: payment,
+      source: source,
+      reason: 'octopus_journey_entry_20261216'
+    });
+  });
+
+  deletions.sort(function (a, b) { return String(a.id).localeCompare(String(b.id)); });
+  return {
+    date: incidentDate,
+    amount_hkd: targetAmount,
+    count: deletions.length,
+    deleteIds: deletions.map(function (item) { return item.id; }),
+    deletions: deletions
+  };
+}
+
 const MERCHANT_STOPWORDS = {
   hk: 1, hkg: 1, hong: 1, kong: 1, kowloon: 1, nt: 1, ltd: 1, limited: 1, co: 1,
   company: 1, inc: 1, the: 1, and: 1, of: 1, intl: 1, international: 1,
@@ -3068,6 +3162,8 @@ function computeMonthCloseChecklist(input) {
     isGenericOctopusMerchant: isGenericOctopusMerchant,
     isGenericPlaceholderMerchant: isGenericPlaceholderMerchant,
     isGenericDedupMerchant: isGenericDedupMerchant,
+    isOctopusJourneyInProgressText: isOctopusJourneyInProgressText,
+    planOctopusJourneyEntryCleanup: planOctopusJourneyEntryCleanup,
     merchantTokens: merchantTokens,
     merchantsLikelySame: merchantsLikelySame,
     stripEmailBoilerplate: stripEmailBoilerplate,
@@ -3774,6 +3870,7 @@ function getTaxReserveConfig_() {
 function buildBootstrapPayload_(payload) {
   ensureTrustFoundation_();
   const recurringDuplicateCleanup = runRecurringDuplicateCleanup20261213_('bootstrap');
+  const octopusJourneyEntryCleanup = runOctopusJourneyEntryCleanup20261216_('bootstrap');
   const opts = payload || {};
   const since = opts.since === 'all'
     ? ''
@@ -3791,6 +3888,7 @@ function buildBootstrapPayload_(payload) {
     cached.monthCloseChecks = getMonthCloseChecks_();
     cached.capabilities = getCapabilities_();
     cached.recurringDuplicateCleanup = recurringDuplicateCleanup;
+    cached.octopusJourneyEntryCleanup = octopusJourneyEntryCleanup;
     return cached;
   }
 
@@ -3823,7 +3921,8 @@ function buildBootstrapPayload_(payload) {
     lastSync: getSetting_('last_gmail_sync'),
     fxRates: getFxRatesMap_(),
     capabilities: getCapabilities_(),
-    recurringDuplicateCleanup: recurringDuplicateCleanup
+    recurringDuplicateCleanup: recurringDuplicateCleanup,
+    octopusJourneyEntryCleanup: octopusJourneyEntryCleanup
   };
   setBootstrapCache_(cacheKey, result);
   return result;
@@ -4080,6 +4179,18 @@ function processIncomingTransactionInternal_(payload) {
       const isOctopus = cardName.toLowerCase().indexOf('octopus') !== -1 || cardName.indexOf('八達通') !== -1 || payload.source === 'octopus';
       const rawMerch = String(payload.merchant || payload.merchant_raw || '').trim();
       const transferType = detectTransferType_(rawMerch, cardName);
+
+      if (isOctopus && SharedCore.isOctopusJourneyInProgressText([
+        payload.merchant,
+        payload.merchant_raw,
+        payload.note,
+        payload.status,
+        payload.title,
+        payload.subtitle,
+        payload.body
+      ].filter(Boolean).join('\n'))) {
+        return { ok: true, skipped: true, reason: '八達通入閘／旅程中提示，顯示金額為餘額而非車費，已略過' };
+      }
 
       if (isOctopus && amt <= 0) {
         parsed = {
@@ -5043,8 +5154,10 @@ function runDailyRecurringCheck() {
   });
   try {
     const recurringDuplicateCleanup = runRecurringDuplicateCleanup20261213_('daily_recurring_trigger');
+    const octopusJourneyEntryCleanup = runOctopusJourneyEntryCleanup20261216_('daily_recurring_trigger');
     const result = runDailyRecurringCheckInternal_() || { added: 0, skipped: 0 };
     result.recurringDuplicateCleanup = recurringDuplicateCleanup;
+    result.octopusJourneyEntryCleanup = octopusJourneyEntryCleanup;
     try { checkAndNotifyStatementReminders_(); } catch (reminderErr) { console.error('Statement reminder error:', reminderErr.message); }
     recordAutomationEvent_({
       source: 'recurring',
@@ -5389,6 +5502,7 @@ function parseWalletNotification_(title, subtitle, body) {
       : /paid\s+with\s+octopus|八達通付款|八達通自動增值/i.test(combined));
 
   // Filter non-transaction notifications (low balance, card setup/verification, declined, entry tap without fare)
+  if (isOctopus && SharedCore.isOctopusJourneyInProgressText(combined)) return null;
   if (/low\s+balance|balance\s+is\s+low|餘額不足|低餘額/i.test(combined)) return null;
   if (/declined|failed|unsuccessful|cancelled|rejected|未能付款|交易失敗|付款失敗|已被拒絕/i.test(combined)) return null;
   if (/ready\s+for\s+apple\s+pay|added\s+to\s+wallet|card\s+added|verification\s+code|驗證碼|已加入銀包|可以使用/i.test(combined)) return null;
@@ -5993,6 +6107,115 @@ function runRecurringDuplicateCleanup20261213_(trigger) {
       });
     } catch (logErr) {}
     try { console.error('Recurring duplicate cleanup failed:', err && err.message); } catch (e) {}
+    return Object.assign({}, emptyResult, { error: String((err && err.message) || err || 'cleanup_failed').slice(0, 200) });
+  }
+}
+
+const OCTOPUS_JOURNEY_ENTRY_CLEANUP_20261216_KEY_ = 'octopus_journey_entry_cleanup_20261216_done';
+
+function octopusJourneyEntryCleanupGateDone_() {
+  const raw = String(getSetting_(OCTOPUS_JOURNEY_ENTRY_CLEANUP_20261216_KEY_) || '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed && parsed.done);
+  } catch (e) {
+    return true;
+  }
+}
+
+function runOctopusJourneyEntryCleanup20261216_(trigger) {
+  const emptyResult = {
+    count: 0,
+    deletedCount: 0,
+    deletions: [],
+    alreadyDone: false,
+    trigger: trigger || ''
+  };
+  try {
+    ensureTrustFoundation_();
+    if (octopusJourneyEntryCleanupGateDone_()) {
+      emptyResult.alreadyDone = true;
+      return emptyResult;
+    }
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      if (octopusJourneyEntryCleanupGateDone_()) {
+        emptyResult.alreadyDone = true;
+        return emptyResult;
+      }
+      const transactions = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+      const plan = SharedCore.planOctopusJourneyEntryCleanup(transactions, {
+        date: '2026-12-16',
+        amountHkd: 92.4,
+        tolerance: 0.01
+      });
+
+      let deleteResult = { deletedCount: 0, actionGroupId: '', undo: null };
+      if (plan.deleteIds.length) {
+        deleteResult = softDeleteTransactions_(plan.deleteIds, 'system', {
+          alreadyLocked: true,
+          action: 'cleanup_octopus_journey_entry_20261216',
+          label: '復原八達通入閘誤入清理',
+          details: {
+            message: 'One-time cleanup of Octopus MTR entry-tap balance mistakenly recorded as an expense on 2026-12-16; soft-deleted to trash only.',
+            reason: 'octopus_journey_entry_20261216',
+            stage: 'octopus_journey_entry_cleanup',
+            count: plan.deleteIds.length
+          }
+        });
+        if (Number(deleteResult.deletedCount) !== plan.deleteIds.length) {
+          throw new Error('Octopus journey entry cleanup deleted ' + deleteResult.deletedCount + ' of ' + plan.deleteIds.length + ' planned rows');
+        }
+      }
+
+      const completedAt = nowHkt_();
+      setSetting_(OCTOPUS_JOURNEY_ENTRY_CLEANUP_20261216_KEY_, JSON.stringify({
+        done: true,
+        completed_at: completedAt,
+        count: Number(deleteResult.deletedCount) || 0,
+        trigger: trigger || ''
+      }));
+      invalidateBootstrapCache_();
+      recordAutomationEvent_({
+        source: 'apple_wallet',
+        event_type: 'sync_completed',
+        status: 'success',
+        skipped_count: Number(deleteResult.deletedCount) || 0,
+        details: {
+          stage: 'octopus_journey_entry_cleanup_20261216_completed',
+          count: Number(deleteResult.deletedCount) || 0,
+          message: 'One-time Octopus journey-entry cleanup completed; erroneous balance row soft-deleted to trash if present.'
+        }
+      });
+      return {
+        count: Number(deleteResult.deletedCount) || 0,
+        deletedCount: Number(deleteResult.deletedCount) || 0,
+        deletions: plan.deletions,
+        actionGroupId: deleteResult.actionGroupId || '',
+        undo: deleteResult.undo || null,
+        completedAt: completedAt,
+        alreadyDone: false,
+        trigger: trigger || ''
+      };
+    } finally {
+      lock.releaseLock();
+    }
+  } catch (err) {
+    try {
+      recordAutomationEvent_({
+        source: 'apple_wallet',
+        event_type: 'sync_failed',
+        status: 'failed',
+        error_code: err && err.message ? err.message : 'octopus_journey_entry_cleanup_failed',
+        details: {
+          stage: 'octopus_journey_entry_cleanup_20261216_failed',
+          message: 'One-time Octopus journey-entry cleanup failed; gate left unset for retry.'
+        }
+      });
+    } catch (logErr) {}
+    try { console.error('Octopus journey entry cleanup failed:', err && err.message); } catch (e) {}
     return Object.assign({}, emptyResult, { error: String((err && err.message) || err || 'cleanup_failed').slice(0, 200) });
   }
 }

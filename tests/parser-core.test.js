@@ -6,6 +6,9 @@ import {
   isDeletedTransaction,
   isTrashPurgeEligible,
   parseWalletNotification,
+  parseStructuredShortcutPayload,
+  isOctopusJourneyInProgressText,
+  planOctopusJourneyEntryCleanup,
   calculateNetShare,
   computeAccountCycles,
   computeBudgetAlertCrossing,
@@ -1818,6 +1821,75 @@ test('computeMerchantInsights returns safe empty summary', () => {
   assertEqual(result.summary.repeatVisitSharePct,0);
 });
 
+
+
+// 82. Octopus MTR entry tap: journey-in-progress balance is not a fare
+test('Octopus journey-in-progress wallet notifications are skipped', () => {
+  assertEqual(parseWalletNotification('八達通', '旅程中', 'HK$92.4'), null);
+  assertEqual(parseWalletNotification('Octopus', '旅程中', '餘額 HK$92.4'), null);
+  assertEqual(parseWalletNotification('Octopus', 'Journey in progress', 'Balance HK$92.40'), null);
+  assertEqual(parseWalletNotification('Apple Wallet 八達通', '已入閘', 'HK$92.40'), null);
+  assertTrue(isOctopusJourneyInProgressText('旅程進行中'));
+  assertTrue(isOctopusJourneyInProgressText('Tap in at Central'));
+  assertEqual(isOctopusJourneyInProgressText('Journey Cafe'), false);
+  assertEqual(isOctopusJourneyInProgressText('旅程咖啡'), false);
+});
+
+test('structured Octopus journey-in-progress payload is skipped, exit fare still parses', () => {
+  assertEqual(parseStructuredShortcutPayload({
+    merchant: '旅程中', amount: 92.4, card: 'Apple Wallet 八達通', source: 'octopus'
+  }), null);
+  assertEqual(parseStructuredShortcutPayload({
+    merchant: '港鐵 MTR', amount: 0, card: 'Apple Wallet 八達通', note: 'Journey in progress'
+  }), null);
+
+  const exitFare = parseWalletNotification('八達通', '港鐵 MTR', 'HK$14.8\n餘額 HK$77.6');
+  assertEqual(exitFare.amount_orig, 14.8);
+  assertEqual(exitFare.merchant, '港鐵 MTR');
+  assertEqual(exitFare.category_hint, '交通');
+
+  const structuredFare = parseStructuredShortcutPayload({
+    merchant: '港鐵 MTR', amount: 14.8, card: 'Apple Wallet 八達通', source: 'octopus'
+  });
+  assertEqual(structuredFare.amount_orig, 14.8);
+  assertEqual(structuredFare.merchant, '港鐵 MTR');
+});
+
+test('normal Octopus purchase and top-up still parse after journey guard', () => {
+  const purchase = parseWalletNotification('Octopus', '7-Eleven', 'HK$25.00 Purchase\nYour new balance is HK$67.40.');
+  assertEqual(purchase.amount_orig, 25);
+  assertEqual(purchase.merchant, '7-Eleven');
+  assertEqual(purchase.type, 'expense');
+
+  const topUp = parseWalletNotification('八達通', '自動增值', 'HK$250.00\n餘額 HK$342.40');
+  assertEqual(topUp.amount_orig, 250);
+  assertEqual(topUp.merchant, '八達通增值');
+  assertEqual(topUp.type, 'transfer');
+});
+
+test('planOctopusJourneyEntryCleanup selects only the exact 2026-12-16 incident row', () => {
+  const incident = {
+    id:'tx_incident', date:'2026-12-16', type:'expense', source:'octopus',
+    merchant:'旅程中', merchant_raw:'八達通\n旅程中\nHK$92.4',
+    amount_orig:92.4, currency:'HKD', amount_hkd:92.4,
+    payment_method:'Apple Wallet 八達通'
+  };
+  const rows = [
+    incident,
+    { ...incident, id:'tx_exit', merchant:'港鐵 MTR', merchant_raw:'港鐵 MTR', amount_orig:14.8, amount_hkd:14.8 },
+    { ...incident, id:'tx_diff_amount', amount_orig:90, amount_hkd:90 },
+    { ...incident, id:'tx_diff_date', date:'2026-12-15' },
+    { ...incident, id:'tx_manual_cash', source:'manual', payment_method:'Cash' },
+    { ...incident, id:'tx_deleted', deleted_at:'2026-12-16T12:00:00+08:00', deleted_by:'user' },
+    { ...incident, id:'tx_transfer', type:'transfer' }
+  ];
+  const plan = planOctopusJourneyEntryCleanup(rows);
+  assertEqual(plan.count,1);
+  assertEqual(plan.deleteIds[0],'tx_incident');
+  assertEqual(planOctopusJourneyEntryCleanup([
+    { ...incident, deleted_at:'2026-12-16T18:00:00+08:00', deleted_by:'system' }
+  ]).count,0);
+});
 
 import { evaluateSimpleMath } from '../assets/js/shared-core.js';
 
