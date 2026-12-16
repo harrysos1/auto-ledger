@@ -576,6 +576,7 @@ export const LedgerApi = {
         monthCloseChecks: demo.monthCloseChecks || {},
         recurringDuplicateCleanup: { count: 0, deletedCount: 0, deletions: [], kept: [] },
         octopusJourneyEntryCleanup: { count: 0, deletedCount: 0, deletions: [] },
+        octopusExitBalanceCorrection: { count: 0, correctedCount: 0, corrections: [] },
         outbox: loadOutbox(),
         loadedSince: since || 'all',
         hasOlderTransactions: false,
@@ -616,6 +617,7 @@ export const LedgerApi = {
         ...state,
         recurringDuplicateCleanup: data.recurringDuplicateCleanup || { count: 0, deletedCount: 0, deletions: [], kept: [] },
         octopusJourneyEntryCleanup: data.octopusJourneyEntryCleanup || { count: 0, deletedCount: 0, deletions: [] },
+        octopusExitBalanceCorrection: data.octopusExitBalanceCorrection || { count: 0, correctedCount: 0, corrections: [] },
         mode: 'live'
       };
     } catch (err) {
@@ -645,6 +647,7 @@ export const LedgerApi = {
           monthCloseChecks: parsed.monthCloseChecks || {},
           recurringDuplicateCleanup: { count: 0, deletedCount: 0, deletions: [], kept: [] },
           octopusJourneyEntryCleanup: { count: 0, deletedCount: 0, deletions: [] },
+          octopusExitBalanceCorrection: { count: 0, correctedCount: 0, corrections: [] },
           outbox: loadOutbox(),
           lastSync: parsed.lastSync || '',
           mode: 'live',

@@ -9,6 +9,8 @@ import {
   parseStructuredShortcutPayload,
   isOctopusJourneyInProgressText,
   planOctopusJourneyEntryCleanup,
+  planOctopusExitBalanceCorrection,
+  stripBalanceSuffix,
   calculateNetShare,
   computeAccountCycles,
   computeBudgetAlertCrossing,
@@ -1888,6 +1890,74 @@ test('planOctopusJourneyEntryCleanup selects only the exact 2026-12-16 incident 
   assertEqual(plan.deleteIds[0],'tx_incident');
   assertEqual(planOctopusJourneyEntryCleanup([
     { ...incident, deleted_at:'2026-12-16T18:00:00+08:00', deleted_by:'system' }
+  ]).count,0);
+});
+
+
+test('Octopus exit railway fare uses HK$5.90, not Chinese new balance HK$86.50', () => {
+  const exact = parseWalletNotification('Octopus', '鐵路：HK$5.90', '你的新餘額為 HK$86.50。');
+  assertEqual(exact.source, 'octopus');
+  assertEqual(exact.type, 'expense');
+  assertEqual(exact.amount_orig, 5.9);
+  assertEqual(exact.currency, 'HKD');
+  assertEqual(exact.merchant, '港鐵 MTR');
+  assertEqual(exact.category_hint, '交通');
+  assertEqual(exact.payment_method, 'Apple Wallet 八達通');
+
+  assertEqual(parseWalletNotification('Octopus', '旅程中', '你的新餘額為 HK$92.40。'), null);
+  assertEqual(stripBalanceSuffix('你的新餘額為 HK$86.50。'), '');
+  assertEqual(stripBalanceSuffix('鐵路：HK$5.90'), '鐵路：HK$5.90');
+  assertEqual(stripBalanceSuffix('剩餘餘額係 HK$86.50'), '');
+  assertEqual(stripBalanceSuffix('目前餘額：HK$86.50'), '');
+  assertEqual(stripBalanceSuffix('餘額為 HK$86.50。'), '');
+  assertEqual(stripBalanceSuffix('餘值是 HK$86.50'), '');
+  assertEqual(stripBalanceSuffix('Your new balance is HK$86.50.'), '');
+  assertEqual(stripBalanceSuffix('Remaining balance: HK$86.50'), '');
+
+  const balanceFirst = parseWalletNotification('Octopus', '鐵路：HK$5.90', '你的新餘額為 HK$86.50。');
+  assertEqual(balanceFirst.amount_orig, 5.9);
+});
+
+test('Octopus purchase and top-up ignore Chinese new balance amount', () => {
+  const purchase = parseWalletNotification('Octopus', '7-Eleven HK$34.50', '你的新餘額為 HK$120.00。');
+  assertEqual(purchase.amount_orig, 34.5);
+  assertEqual(purchase.merchant, '7-Eleven');
+  assertEqual(purchase.type, 'expense');
+
+  const topUp = parseWalletNotification('Octopus', '自動增值 HK$250.00', '你的新餘額為 HK$336.50。');
+  assertEqual(topUp.amount_orig, 250);
+  assertEqual(topUp.merchant, '八達通增值');
+  assertEqual(topUp.type, 'transfer');
+});
+
+test('planOctopusExitBalanceCorrection selects only exact HK$86.50 railway incident', () => {
+  const incident = {
+    id:'tx_exit_balance', date:'2026-12-16', type:'expense', source:'octopus',
+    merchant:'鐵路：HK$5.90',
+    merchant_raw:'Octopus\n鐵路：HK$5.90\n你的新餘額為 HK$86.50。',
+    amount_orig:86.5, currency:'HKD', amount_hkd:86.5, recovered_hkd:0, my_share_hkd:86.5,
+    payment_method:'Apple Wallet 八達通', category:'其他', status:'auto'
+  };
+  const rows = [
+    incident,
+    { ...incident, id:'tx_correct', amount_orig:5.9, amount_hkd:5.9, my_share_hkd:5.9, merchant:'港鐵 MTR' },
+    { ...incident, id:'tx_other_amount', amount_orig:80, amount_hkd:80 },
+    { ...incident, id:'tx_other_date', date:'2026-12-15' },
+    { ...incident, id:'tx_other_merchant', merchant:'7-Eleven', merchant_raw:'7-Eleven' },
+    { ...incident, id:'tx_manual_cash', source:'manual', payment_method:'Cash' },
+    { ...incident, id:'tx_deleted', deleted_at:'2026-12-16T19:30:00+08:00', deleted_by:'user' },
+    { ...incident, id:'tx_transfer', type:'transfer' }
+  ];
+  const plan = planOctopusExitBalanceCorrection(rows);
+  assertEqual(plan.count,1);
+  assertEqual(plan.updateIds[0],'tx_exit_balance');
+  assertEqual(plan.corrections[0].updates.amount_orig,5.9);
+  assertEqual(plan.corrections[0].updates.amount_hkd,5.9);
+  assertEqual(plan.corrections[0].updates.my_share_hkd,5.9);
+  assertEqual(plan.corrections[0].updates.merchant,'港鐵 MTR');
+  assertEqual(plan.corrections[0].updates.category,'交通');
+  assertEqual(planOctopusExitBalanceCorrection([
+    { ...incident, amount_orig:5.9, amount_hkd:5.9, merchant:'港鐵 MTR', category:'交通' }
   ]).count,0);
 });
 

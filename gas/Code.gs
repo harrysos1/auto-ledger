@@ -280,6 +280,96 @@ function planOctopusJourneyEntryCleanup(transactions, options) {
   };
 }
 
+/**
+ * Plan the approved one-time correction for the 2026-12-16 Octopus exit
+ * notification where the new balance (HK$86.50) was recorded instead of the
+ * railway fare (HK$5.90). Scope is deliberately exact and evidence-based.
+ */
+function planOctopusExitBalanceCorrection(transactions, options) {
+  var opts = options || {};
+  var incidentDate = String(opts.date || opts.incidentDate || '2026-12-16').slice(0, 10);
+  var recordedAmount = Number(opts.recordedAmountHkd === undefined ? 86.5 : opts.recordedAmountHkd);
+  var correctAmount = Number(opts.correctAmountHkd === undefined ? 5.9 : opts.correctAmountHkd);
+  var tolerance = opts.tolerance === undefined ? 0.01 : Math.abs(Number(opts.tolerance) || 0);
+  var corrections = [];
+
+  (Array.isArray(transactions) ? transactions : []).forEach(function (tx) {
+    if (!tx || !tx.id || isDeletedTransaction(tx)) return;
+    if (String(tx.type || 'expense') !== 'expense') return;
+    if (String(tx.date || '').slice(0, 10) !== incidentDate) return;
+    if (String(tx.currency || 'HKD').toUpperCase() !== 'HKD') return;
+
+    var source = String(tx.source || '').trim().toLowerCase();
+    var payment = String(tx.payment_method || '');
+    var isOctopus = source === 'octopus' || /octopus|八達通/i.test(payment);
+    if (!isOctopus || source === 'manual') return;
+
+    var amountHkd = Math.abs(Number(tx.amount_hkd) || 0);
+    if (!amountHkd) amountHkd = Math.abs(Number(tx.amount_orig) || 0);
+    if (Math.abs(amountHkd - recordedAmount) > tolerance) return;
+
+    var merchant = String(tx.merchant || '').trim();
+    var merchantRaw = String(tx.merchant_raw || '').trim();
+    var evidence = [merchant, merchantRaw, String(tx.note || '')].join('\n');
+    var fareLabel = /鐵路\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*5(?:\.9|\.90)?\b/i.test(evidence);
+    var railwayLabel = /^(?:鐵路|港鐵(?:\s*MTR)?|MTR|八達通交通|railway|rail)(?:\s*[:：].*)?$/i.test(merchant) ||
+      /(?:^|[\n\r])\s*(?:鐵路|港鐵(?:\s*MTR)?|MTR|八達通交通|railway|rail)(?:\s*[:：]|\s*$)/im.test(merchantRaw);
+    var balanceEvidence = /(?:新|剩餘|目前|現時|可用)?\s*(?:餘額|餘值)\s*(?:為|是|係)?\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*86(?:\.5|\.50)?\b/i.test(evidence);
+    if (!fareLabel && !railwayLabel && !balanceEvidence) return;
+    if (!fareLabel && !railwayLabel) return;
+
+    var recovered = Math.min(correctAmount, Math.max(0, Number(tx.recovered_hkd) || 0));
+    var note = String(tx.note || '').trim();
+    var correctionNote = '系統已更正：出閘車費 HK$5.90（原誤入新餘額 HK$86.50）';
+    if (note.indexOf(correctionNote) === -1) {
+      note = note ? note + '；' + correctionNote : correctionNote;
+    }
+    var updates = {
+      merchant: '港鐵 MTR',
+      category: '交通',
+      amount_orig: correctAmount,
+      currency: 'HKD',
+      fx_rate: 1,
+      amount_hkd: correctAmount,
+      recovered_hkd: Math.round(recovered * 100) / 100,
+      my_share_hkd: Math.round((correctAmount - recovered) * 100) / 100,
+      dedup_key: incidentDate + '_' + correctAmount.toFixed(2),
+      classification_source: 'fallback',
+      classification_confidence: 0.95,
+      classification_reason: '系統更正八達通出閘通知：HK$5.90 為車費，HK$86.50 為新餘額',
+      note: note
+    };
+    if (String(tx.category_allocations_json || '').trim()) {
+      updates.category_allocations_json = JSON.stringify([
+        { category: '交通', amount_hkd: correctAmount }
+      ]);
+    }
+
+    corrections.push({
+      id: String(tx.id),
+      merchant: merchant,
+      merchant_raw: merchantRaw,
+      date: incidentDate,
+      recorded_amount_hkd: Math.round(amountHkd * 100) / 100,
+      correct_amount_hkd: correctAmount,
+      payment_method: payment,
+      source: source,
+      reason: 'octopus_exit_balance_20261216',
+      updates: updates
+    });
+  });
+
+  corrections.sort(function (a, b) { return String(a.id).localeCompare(String(b.id)); });
+  return {
+    date: incidentDate,
+    recorded_amount_hkd: recordedAmount,
+    correct_amount_hkd: correctAmount,
+    count: corrections.length,
+    updateIds: corrections.map(function (item) { return item.id; }),
+    corrections: corrections
+  };
+}
+
 const MERCHANT_STOPWORDS = {
   hk: 1, hkg: 1, hong: 1, kong: 1, kowloon: 1, nt: 1, ltd: 1, limited: 1, co: 1,
   company: 1, inc: 1, the: 1, and: 1, of: 1, intl: 1, international: 1,
@@ -3164,6 +3254,7 @@ function computeMonthCloseChecklist(input) {
     isGenericDedupMerchant: isGenericDedupMerchant,
     isOctopusJourneyInProgressText: isOctopusJourneyInProgressText,
     planOctopusJourneyEntryCleanup: planOctopusJourneyEntryCleanup,
+    planOctopusExitBalanceCorrection: planOctopusExitBalanceCorrection,
     merchantTokens: merchantTokens,
     merchantsLikelySame: merchantsLikelySame,
     stripEmailBoilerplate: stripEmailBoilerplate,
@@ -3871,6 +3962,7 @@ function buildBootstrapPayload_(payload) {
   ensureTrustFoundation_();
   const recurringDuplicateCleanup = runRecurringDuplicateCleanup20261213_('bootstrap');
   const octopusJourneyEntryCleanup = runOctopusJourneyEntryCleanup20261216_('bootstrap');
+  const octopusExitBalanceCorrection = runOctopusExitBalanceCorrection20261216_('bootstrap');
   const opts = payload || {};
   const since = opts.since === 'all'
     ? ''
@@ -3889,6 +3981,7 @@ function buildBootstrapPayload_(payload) {
     cached.capabilities = getCapabilities_();
     cached.recurringDuplicateCleanup = recurringDuplicateCleanup;
     cached.octopusJourneyEntryCleanup = octopusJourneyEntryCleanup;
+    cached.octopusExitBalanceCorrection = octopusExitBalanceCorrection;
     return cached;
   }
 
@@ -3922,7 +4015,8 @@ function buildBootstrapPayload_(payload) {
     fxRates: getFxRatesMap_(),
     capabilities: getCapabilities_(),
     recurringDuplicateCleanup: recurringDuplicateCleanup,
-    octopusJourneyEntryCleanup: octopusJourneyEntryCleanup
+    octopusJourneyEntryCleanup: octopusJourneyEntryCleanup,
+    octopusExitBalanceCorrection: octopusExitBalanceCorrection
   };
   setBootstrapCache_(cacheKey, result);
   return result;
@@ -5155,9 +5249,11 @@ function runDailyRecurringCheck() {
   try {
     const recurringDuplicateCleanup = runRecurringDuplicateCleanup20261213_('daily_recurring_trigger');
     const octopusJourneyEntryCleanup = runOctopusJourneyEntryCleanup20261216_('daily_recurring_trigger');
+    const octopusExitBalanceCorrection = runOctopusExitBalanceCorrection20261216_('daily_recurring_trigger');
     const result = runDailyRecurringCheckInternal_() || { added: 0, skipped: 0 };
     result.recurringDuplicateCleanup = recurringDuplicateCleanup;
     result.octopusJourneyEntryCleanup = octopusJourneyEntryCleanup;
+    result.octopusExitBalanceCorrection = octopusExitBalanceCorrection;
     try { checkAndNotifyStatementReminders_(); } catch (reminderErr) { console.error('Statement reminder error:', reminderErr.message); }
     recordAutomationEvent_({
       source: 'recurring',
@@ -5478,10 +5574,29 @@ function isGenericPlaceholderMerchant_(merchant) {
 }
 
 function stripBalanceSuffix_(text) {
-  return String(text || '').replace(
-    /(?:your\s+)?(?:(?:remaining|new|current|available)(?:\s+(?:balance|value))?|balance|剩餘餘額|餘額|餘值)(?:\s+is)?\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*[\d,.]+[\s\S]*/i,
-    ''
-  ).trim();
+  return String(text || '')
+    .replace(
+      /(?:^|[\s，,。.;；])(?:(?:你的|您的|你嘅|您嘅)\s*)?(?:(?:新|剩餘|目前|現時|可用)\s*)?(?:餘額|餘值)\s*(?:為|是|係)?\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*[\d,]+(?:\.\d{1,2})?\s*[。.]?/gi,
+      ' '
+    )
+    .replace(
+      /(?:^|[\s，,。.;；])(?:your\s+)?(?:(?:remaining|new|current|available)(?:\s+(?:balance|value))?|balance|value)(?:\s+is)?\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*[\d,]+(?:\.\d{1,2})?\s*[。.]?/gi,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanWalletMerchantLabel_(text) {
+  return normalizeMerchant_(
+    String(text || '')
+      .replace(/(?:HK\$|HKD|\$)\s*[\d,]+(?:\.\d{1,2})?/gi, ' ')
+      .replace(/\b(?:purchase|payment)\b/gi, ' ')
+      .replace(/\s*[:：]\s*$/g, '')
+      .replace(/^\s*[:：]\s*/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
 }
 
 function isAmountOnlyText_(text) {
@@ -5512,8 +5627,8 @@ function parseWalletNotification_(title, subtitle, body) {
   const cleanCombined = stripBalanceSuffix_(combined);
 
   const amt =
-    extractCurrencyAmount_(cleanBody) ||
     extractCurrencyAmount_(cleanSub) ||
+    extractCurrencyAmount_(cleanBody) ||
     extractCurrencyAmount_(cleanCombined);
   if (!amt || !(amt.amount > 0)) return null;
 
@@ -5535,10 +5650,12 @@ function parseWalletNotification_(title, subtitle, body) {
     }
 
     // 2. Transit (MTR / KMB / Citybus / Minibus / Ferry / Tram)
-    if (/\b(?:mtr|kmb|citybus|nwfb|long\s*win|lrt|light\s*rail|tram|ferry|minibus|bus|transit)\b|港鐵|九巴|城巴|新巴|龍運|輕鐵|電車|渡輪|小巴|巴士|交通/i.test(combined)) {
+    if (/\b(?:mtr|kmb|citybus|nwfb|long\s*win|lrt|light\s*rail|railway|rail|tram|ferry|minibus|bus|transit)\b|港鐵|鐵路|九巴|城巴|新巴|龍運|輕鐵|電車|渡輪|小巴|巴士|交通/i.test(combined)) {
       let transitMerchant = '八達通交通';
-      if (sub && !isGenericOctopusMerchant_(sub) && !isAmountOnlyText_(sub)) {
-        transitMerchant = normalizeMerchant_(sub);
+      if (/mtr|港鐵|鐵路|railway|\brail\b/i.test(combined)) {
+        transitMerchant = '港鐵 MTR';
+      } else if (sub && !isGenericOctopusMerchant_(cleanSub) && !isAmountOnlyText_(cleanSub)) {
+        transitMerchant = cleanWalletMerchantLabel_(cleanSub);
       } else if (/mtr|港鐵/i.test(combined)) {
         transitMerchant = '港鐵 MTR';
       } else if (/kmb|九巴/i.test(combined)) {
@@ -5561,8 +5678,8 @@ function parseWalletNotification_(title, subtitle, body) {
     }
 
     // 3. General Octopus purchase
-    const hasSpecificSub = Boolean(sub && !isGenericOctopusMerchant_(sub) && !isAmountOnlyText_(sub));
-    const merchant = hasSpecificSub ? normalizeMerchant_(sub) : '八達通消費';
+    const hasSpecificSub = Boolean(cleanSub && !isGenericOctopusMerchant_(cleanSub) && !isAmountOnlyText_(cleanSub));
+    const merchant = hasSpecificSub ? cleanWalletMerchantLabel_(cleanSub) : '八達通消費';
     return {
       source: 'octopus',
       type: 'expense',
@@ -5580,8 +5697,8 @@ function parseWalletNotification_(title, subtitle, body) {
   // Non-Octopus Apple Pay card notification (including in-app / online Apple Pay)
   const cardName = t || 'Apple Pay';
   let merchantCandidate = '';
-  if (sub && !isAmountOnlyText_(sub)) {
-    merchantCandidate = sub;
+  if (cleanSub && !isAmountOnlyText_(cleanSub)) {
+    merchantCandidate = cleanSub;
   } else {
     const bodyLines = cleanBody.split('\n').map(function (l) { return l.trim(); }).filter(Boolean);
     for (let i = 0; i < bodyLines.length; i++) {
@@ -5591,7 +5708,7 @@ function parseWalletNotification_(title, subtitle, body) {
       }
     }
   }
-  const merchant = normalizeMerchant_(merchantCandidate || 'Apple Pay 消費');
+  const merchant = cleanWalletMerchantLabel_(merchantCandidate || 'Apple Pay 消費');
   const transferType = detectTransferType_(merchant, combined);
 
   return {
@@ -6217,6 +6334,173 @@ function runOctopusJourneyEntryCleanup20261216_(trigger) {
     } catch (logErr) {}
     try { console.error('Octopus journey entry cleanup failed:', err && err.message); } catch (e) {}
     return Object.assign({}, emptyResult, { error: String((err && err.message) || err || 'cleanup_failed').slice(0, 200) });
+  }
+}
+
+const OCTOPUS_EXIT_BALANCE_CORRECTION_20261216_KEY_ = 'octopus_exit_balance_correction_20261216_done';
+
+function octopusExitBalanceCorrectionGateDone_() {
+  const raw = String(getSetting_(OCTOPUS_EXIT_BALANCE_CORRECTION_20261216_KEY_) || '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed && parsed.done);
+  } catch (e) {
+    return true;
+  }
+}
+
+function runOctopusExitBalanceCorrection20261216_(trigger) {
+  const emptyResult = {
+    count: 0,
+    correctedCount: 0,
+    corrections: [],
+    alreadyDone: false,
+    trigger: trigger || ''
+  };
+  try {
+    ensureTrustFoundation_();
+    if (octopusExitBalanceCorrectionGateDone_()) {
+      emptyResult.alreadyDone = true;
+      return emptyResult;
+    }
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      if (octopusExitBalanceCorrectionGateDone_()) {
+        emptyResult.alreadyDone = true;
+        return emptyResult;
+      }
+
+      const transactions = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+      const plan = SharedCore.planOctopusExitBalanceCorrection(transactions, {
+        date: '2026-12-16',
+        recordedAmountHkd: 86.5,
+        correctAmountHkd: 5.9,
+        tolerance: 0.01
+      });
+
+      let correctedCount = 0;
+      let actionGroupId = '';
+      let undo = null;
+      if (plan.corrections.length) {
+        const ss = SpreadsheetApp.getActiveSpreadsheet();
+        const sheet = ss.getSheetByName(SHEETS.TX);
+        if (!sheet || sheet.getLastRow() <= 1) {
+          throw new Error('Octopus exit balance correction could not find the transaction sheet rows');
+        }
+        const headers = ensureColumns_(sheet, TX_REQUIRED_HEADERS, '#0F172A');
+        const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
+        const data = sheet.getDataRange().getValues();
+        const idCol = headers.indexOf('id');
+        const correctionById = {};
+        plan.corrections.forEach(function (correction) {
+          correctionById[correction.id] = correction;
+        });
+
+        // Prevalidate every planned row before writing any of them.
+        const prepared = [];
+        for (let r = 1; r < data.length; r++) {
+          const rowId = String(data[r][idCol] || '');
+          const correction = correctionById[rowId];
+          if (!correction) continue;
+          const beforeRaw = {};
+          headers.forEach(function (header, idx) {
+            beforeRaw[header] = normalizeSheetCell_(header, data[r][idx], ssTz);
+          });
+          const before = normalizeTransactionForOutput_(beforeRaw);
+          const recheck = SharedCore.planOctopusExitBalanceCorrection([before], {
+            date: '2026-12-16',
+            recordedAmountHkd: 86.5,
+            correctAmountHkd: 5.9,
+            tolerance: 0.01
+          });
+          if (recheck.count !== 1) continue;
+          const after = Object.assign({}, before, recheck.corrections[0].updates);
+          touchTransactionMetadata_(before, after);
+          prepared.push({
+            rowIndex: r,
+            before: before,
+            after: normalizeTransactionForOutput_(after)
+          });
+        }
+        if (prepared.length !== plan.corrections.length) {
+          throw new Error('Octopus exit balance correction prepared ' + prepared.length + ' of ' + plan.corrections.length + ' planned rows');
+        }
+
+        prepared.forEach(function (item) {
+          const rowVals = headers.map(function (header) {
+            return item.after[header] !== undefined ? item.after[header] : '';
+          });
+          sheet.getRange(item.rowIndex + 1, 1, 1, headers.length).setValues([rowVals]);
+        });
+        correctedCount = prepared.length;
+        invalidateBootstrapCache_();
+        const auditResult = auditTransactionPairs_(
+          prepared.map(function (item) { return { before: item.before, after: item.after }; }),
+          {
+            actor: 'system',
+            action: 'correct_octopus_exit_balance_20261216',
+            label: '復原八達通出閘車費更正',
+            details: {
+              message: 'One-time correction of Octopus exit notification on 2026-12-16: HK$5.90 railway fare was recorded as HK$86.50 new balance; updated in place.',
+              reason: 'octopus_exit_balance_20261216',
+              stage: 'octopus_exit_balance_correction',
+              count: correctedCount
+            }
+          }
+        );
+        actionGroupId = auditResult.actionGroupId || '';
+        undo = auditResult.undo || null;
+      }
+
+      const completedAt = nowHkt_();
+      setSetting_(OCTOPUS_EXIT_BALANCE_CORRECTION_20261216_KEY_, JSON.stringify({
+        done: true,
+        completed_at: completedAt,
+        count: correctedCount,
+        trigger: trigger || ''
+      }));
+      invalidateBootstrapCache_();
+      recordAutomationEvent_({
+        source: 'apple_wallet',
+        event_type: 'sync_completed',
+        status: 'success',
+        skipped_count: correctedCount,
+        details: {
+          stage: 'octopus_exit_balance_correction_20261216_completed',
+          count: correctedCount,
+          message: 'One-time Octopus exit balance correction completed; HK$86.50 balance row updated to HK$5.90 fare if present.'
+        }
+      });
+      return {
+        count: correctedCount,
+        correctedCount: correctedCount,
+        corrections: plan.corrections,
+        actionGroupId: actionGroupId,
+        undo: undo,
+        completedAt: completedAt,
+        alreadyDone: false,
+        trigger: trigger || ''
+      };
+    } finally {
+      lock.releaseLock();
+    }
+  } catch (err) {
+    try {
+      recordAutomationEvent_({
+        source: 'apple_wallet',
+        event_type: 'sync_failed',
+        status: 'failed',
+        error_code: err && err.message ? err.message : 'octopus_exit_balance_correction_failed',
+        details: {
+          stage: 'octopus_exit_balance_correction_20261216_failed',
+          message: 'One-time Octopus exit balance correction failed; gate left unset for retry.'
+        }
+      });
+    } catch (logErr) {}
+    try { console.error('Octopus exit balance correction failed:', err && err.message); } catch (e) {}
+    return Object.assign({}, emptyResult, { error: String((err && err.message) || err || 'correction_failed').slice(0, 200) });
   }
 }
 

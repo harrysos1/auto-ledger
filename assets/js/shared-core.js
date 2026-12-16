@@ -184,6 +184,96 @@ export function planOctopusJourneyEntryCleanup(transactions, options) {
   };
 }
 
+/**
+ * Plan the approved one-time correction for the 2026-12-16 Octopus exit
+ * notification where the new balance (HK$86.50) was recorded instead of the
+ * railway fare (HK$5.90). Scope is deliberately exact and evidence-based.
+ */
+export function planOctopusExitBalanceCorrection(transactions, options) {
+  var opts = options || {};
+  var incidentDate = String(opts.date || opts.incidentDate || '2026-12-16').slice(0, 10);
+  var recordedAmount = Number(opts.recordedAmountHkd === undefined ? 86.5 : opts.recordedAmountHkd);
+  var correctAmount = Number(opts.correctAmountHkd === undefined ? 5.9 : opts.correctAmountHkd);
+  var tolerance = opts.tolerance === undefined ? 0.01 : Math.abs(Number(opts.tolerance) || 0);
+  var corrections = [];
+
+  (Array.isArray(transactions) ? transactions : []).forEach(function (tx) {
+    if (!tx || !tx.id || isDeletedTransaction(tx)) return;
+    if (String(tx.type || 'expense') !== 'expense') return;
+    if (String(tx.date || '').slice(0, 10) !== incidentDate) return;
+    if (String(tx.currency || 'HKD').toUpperCase() !== 'HKD') return;
+
+    var source = String(tx.source || '').trim().toLowerCase();
+    var payment = String(tx.payment_method || '');
+    var isOctopus = source === 'octopus' || /octopus|八達通/i.test(payment);
+    if (!isOctopus || source === 'manual') return;
+
+    var amountHkd = Math.abs(Number(tx.amount_hkd) || 0);
+    if (!amountHkd) amountHkd = Math.abs(Number(tx.amount_orig) || 0);
+    if (Math.abs(amountHkd - recordedAmount) > tolerance) return;
+
+    var merchant = String(tx.merchant || '').trim();
+    var merchantRaw = String(tx.merchant_raw || '').trim();
+    var evidence = [merchant, merchantRaw, String(tx.note || '')].join('\n');
+    var fareLabel = /鐵路\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*5(?:\.9|\.90)?\b/i.test(evidence);
+    var railwayLabel = /^(?:鐵路|港鐵(?:\s*MTR)?|MTR|八達通交通|railway|rail)(?:\s*[:：].*)?$/i.test(merchant) ||
+      /(?:^|[\n\r])\s*(?:鐵路|港鐵(?:\s*MTR)?|MTR|八達通交通|railway|rail)(?:\s*[:：]|\s*$)/im.test(merchantRaw);
+    var balanceEvidence = /(?:新|剩餘|目前|現時|可用)?\s*(?:餘額|餘值)\s*(?:為|是|係)?\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*86(?:\.5|\.50)?\b/i.test(evidence);
+    if (!fareLabel && !railwayLabel && !balanceEvidence) return;
+    if (!fareLabel && !railwayLabel) return;
+
+    var recovered = Math.min(correctAmount, Math.max(0, Number(tx.recovered_hkd) || 0));
+    var note = String(tx.note || '').trim();
+    var correctionNote = '系統已更正：出閘車費 HK$5.90（原誤入新餘額 HK$86.50）';
+    if (note.indexOf(correctionNote) === -1) {
+      note = note ? note + '；' + correctionNote : correctionNote;
+    }
+    var updates = {
+      merchant: '港鐵 MTR',
+      category: '交通',
+      amount_orig: correctAmount,
+      currency: 'HKD',
+      fx_rate: 1,
+      amount_hkd: correctAmount,
+      recovered_hkd: Math.round(recovered * 100) / 100,
+      my_share_hkd: Math.round((correctAmount - recovered) * 100) / 100,
+      dedup_key: incidentDate + '_' + correctAmount.toFixed(2),
+      classification_source: 'fallback',
+      classification_confidence: 0.95,
+      classification_reason: '系統更正八達通出閘通知：HK$5.90 為車費，HK$86.50 為新餘額',
+      note: note
+    };
+    if (String(tx.category_allocations_json || '').trim()) {
+      updates.category_allocations_json = JSON.stringify([
+        { category: '交通', amount_hkd: correctAmount }
+      ]);
+    }
+
+    corrections.push({
+      id: String(tx.id),
+      merchant: merchant,
+      merchant_raw: merchantRaw,
+      date: incidentDate,
+      recorded_amount_hkd: Math.round(amountHkd * 100) / 100,
+      correct_amount_hkd: correctAmount,
+      payment_method: payment,
+      source: source,
+      reason: 'octopus_exit_balance_20261216',
+      updates: updates
+    });
+  });
+
+  corrections.sort(function (a, b) { return String(a.id).localeCompare(String(b.id)); });
+  return {
+    date: incidentDate,
+    recorded_amount_hkd: recordedAmount,
+    correct_amount_hkd: correctAmount,
+    count: corrections.length,
+    updateIds: corrections.map(function (item) { return item.id; }),
+    corrections: corrections
+  };
+}
+
 const MERCHANT_STOPWORDS = {
   hk: 1, hkg: 1, hong: 1, kong: 1, kowloon: 1, nt: 1, ltd: 1, limited: 1, co: 1,
   company: 1, inc: 1, the: 1, and: 1, of: 1, intl: 1, international: 1,

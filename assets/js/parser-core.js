@@ -61,7 +61,8 @@ import {
   planRecurringDailyRun,
   planDuplicateRecurringCleanup,
   isOctopusJourneyInProgressText,
-  planOctopusJourneyEntryCleanup
+  planOctopusJourneyEntryCleanup,
+  planOctopusExitBalanceCorrection
 } from './shared-core.js';
 
 export {
@@ -126,7 +127,8 @@ export {
   planRecurringDailyRun,
   planDuplicateRecurringCleanup,
   isOctopusJourneyInProgressText,
-  planOctopusJourneyEntryCleanup
+  planOctopusJourneyEntryCleanup,
+  planOctopusExitBalanceCorrection
 };
 
 /**
@@ -544,10 +546,29 @@ export function isRecurringAlreadyLogged(rec, yearMonth, existingTxList = []) {
   return isRecurringOccurrenceLogged(rec, yearMonth, existingTxList);
 }
 export function stripBalanceSuffix(text) {
-  return String(text || '').replace(
-    /(?:your\s+)?(?:(?:remaining|new|current|available)(?:\s+(?:balance|value))?|balance|剩餘餘額|餘額|餘值)(?:\s+is)?\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*[\d,.]+[\s\S]*/i,
-    ''
-  ).trim();
+  return String(text || '')
+    .replace(
+      /(?:^|[\s，,。.;；])(?:(?:你的|您的|你嘅|您嘅)\s*)?(?:(?:新|剩餘|目前|現時|可用)\s*)?(?:餘額|餘值)\s*(?:為|是|係)?\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*[\d,]+(?:\.\d{1,2})?\s*[。.]?/gi,
+      ' '
+    )
+    .replace(
+      /(?:^|[\s，,。.;；])(?:your\s+)?(?:(?:remaining|new|current|available)(?:\s+(?:balance|value))?|balance|value)(?:\s+is)?\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*[\d,]+(?:\.\d{1,2})?\s*[。.]?/gi,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanWalletMerchantLabel(text) {
+  return normalizeMerchant(
+    String(text || '')
+      .replace(/(?:HK\$|HKD|\$)\s*[\d,]+(?:\.\d{1,2})?/gi, ' ')
+      .replace(/\b(?:purchase|payment)\b/gi, ' ')
+      .replace(/\s*[:：]\s*$/g, '')
+      .replace(/^\s*[:：]\s*/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
 }
 
 /**
@@ -576,8 +597,8 @@ export function parseWalletNotification(title = '', subtitle = '', body = '') {
   const cleanCombined = stripBalanceSuffix(combined);
 
   const amt =
-    extractCurrencyAmount(cleanBody) ||
     extractCurrencyAmount(cleanSub) ||
+    extractCurrencyAmount(cleanBody) ||
     extractCurrencyAmount(cleanCombined);
   if (!amt || !(amt.amount > 0)) return null;
 
@@ -597,10 +618,12 @@ export function parseWalletNotification(title = '', subtitle = '', body = '') {
       };
     }
 
-    if (/\b(?:mtr|kmb|citybus|nwfb|long\s*win|lrt|light\s*rail|tram|ferry|minibus|bus|transit)\b|港鐵|九巴|城巴|新巴|龍運|輕鐵|電車|渡輪|小巴|巴士|交通/i.test(combined)) {
+    if (/\b(?:mtr|kmb|citybus|nwfb|long\s*win|lrt|light\s*rail|railway|rail|tram|ferry|minibus|bus|transit)\b|港鐵|鐵路|九巴|城巴|新巴|龍運|輕鐵|電車|渡輪|小巴|巴士|交通/i.test(combined)) {
       let transitMerchant = '八達通交通';
-      if (sub && !isGenericOctopusMerchant(sub) && !isAmountOnlyText(sub)) {
-        transitMerchant = normalizeMerchant(sub);
+      if (/mtr|港鐵|鐵路|railway|\brail\b/i.test(combined)) {
+        transitMerchant = '港鐵 MTR';
+      } else if (sub && !isGenericOctopusMerchant(cleanSub) && !isAmountOnlyText(cleanSub)) {
+        transitMerchant = cleanWalletMerchantLabel(cleanSub);
       } else if (/mtr|港鐵/i.test(combined)) {
         transitMerchant = '港鐵 MTR';
       } else if (/kmb|九巴/i.test(combined)) {
@@ -622,8 +645,8 @@ export function parseWalletNotification(title = '', subtitle = '', body = '') {
       };
     }
 
-    const hasSpecificSub = Boolean(sub && !isGenericOctopusMerchant(sub) && !isAmountOnlyText(sub));
-    const merchant = hasSpecificSub ? normalizeMerchant(sub) : '八達通消費';
+    const hasSpecificSub = Boolean(cleanSub && !isGenericOctopusMerchant(cleanSub) && !isAmountOnlyText(cleanSub));
+    const merchant = hasSpecificSub ? cleanWalletMerchantLabel(cleanSub) : '八達通消費';
     return {
       source: 'octopus',
       type: 'expense',
@@ -640,13 +663,13 @@ export function parseWalletNotification(title = '', subtitle = '', body = '') {
 
   const cardName = t || 'Apple Pay';
   let merchantCandidate = '';
-  if (sub && !isAmountOnlyText(sub)) {
-    merchantCandidate = sub;
+  if (cleanSub && !isAmountOnlyText(cleanSub)) {
+    merchantCandidate = cleanSub;
   } else {
     const bodyLines = cleanBody.split('\n').map((l) => l.trim()).filter(Boolean);
     merchantCandidate = bodyLines.find((l) => !isAmountOnlyText(l)) || '';
   }
-  const merchant = normalizeMerchant(merchantCandidate || 'Apple Pay 消費');
+  const merchant = cleanWalletMerchantLabel(merchantCandidate || 'Apple Pay 消費');
   const transferType = detectTransferType(merchant, combined);
 
   return {
