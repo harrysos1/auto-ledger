@@ -1117,10 +1117,13 @@ export function generateLocalInsights(currentStats, prevStats, transactions = []
   }
 
   // 6. Largest single expense
-  const monthExpenses = transactions.filter((t) => (t.date || '').startsWith(yearMonth) && t.type === 'expense');
+  const monthExpenses = activeTransactions(transactions).filter((t) => (t.date || '').startsWith(yearMonth) && t.type === 'expense');
   if (monthExpenses.length > 0) {
-    const maxTx = monthExpenses.reduce((a, b) => ((b.my_share_hkd || b.amount_hkd) > (a.my_share_hkd || a.amount_hkd) ? b : a));
-    const maxVal = maxTx.my_share_hkd ?? maxTx.amount_hkd;
+    const shareVal = (t) => (t.my_share_hkd !== undefined && t.my_share_hkd !== null && t.my_share_hkd !== '')
+      ? Math.max(0, Number(t.my_share_hkd) || 0)
+      : Math.max(0, Number(t.amount_hkd) || 0);
+    const maxTx = monthExpenses.reduce((a, b) => (shareVal(b) > shareVal(a) ? b : a));
+    const maxVal = shareVal(maxTx);
     if (maxVal >= 800) {
       insights.push(`本月最大單筆個人支出為「${maxTx.merchant}」（HK$${Number(maxVal).toLocaleString()}）。`);
     }
@@ -1305,6 +1308,7 @@ export function computeTripRollups(transactions = []) {
       ? (Number(t.amount_hkd) || 0)
       : (t.type === 'refund' ? -(Number(t.amount_hkd) || 0) : 0);
     const cat = t.category || '其他';
+    const catEntries = categoryContributionBreakdown(t);
     const cur = String(t.currency || 'HKD').toUpperCase();
     const origDelta = (t.type === 'expense' || t.type === 'refund')
       ? ((t.type === 'refund' ? -1 : 1) * (Number(t.amount_orig ?? t.amount_hkd) || 0))
@@ -1336,7 +1340,13 @@ export function computeTripRollups(transactions = []) {
       if (origDelta !== 0) {
         bucket.curMap.set(cur, (bucket.curMap.get(cur) || 0) + origDelta);
       }
-      if (spendDelta !== 0) {
+      if (catEntries.length) {
+        for (const alloc of catEntries) {
+          if (alloc.amount_hkd !== 0) {
+            bucket.catMap.set(alloc.category, (bucket.catMap.get(alloc.category) || 0) + alloc.amount_hkd);
+          }
+        }
+      } else if (spendDelta !== 0) {
         bucket.catMap.set(cat, (bucket.catMap.get(cat) || 0) + spendDelta);
       }
     }
@@ -1803,7 +1813,10 @@ export function computeMerchantInsights(transactions = [], period = null, option
     return String(a.merchant).localeCompare(String(b.merchant), 'zh-Hant');
   };
 
-  const merchants = Array.from(current.merchants.values()).map((item) => {
+  const rawMerchants = Array.from(current.merchants.values());
+  const positiveFilteredTotal = rawMerchants.reduce((sum, item) => sum + Math.max(0, Number(item.totalNet) || 0), 0);
+
+  const merchants = rawMerchants.map((item) => {
     const labelCaseScore = (label) => {
       const hasUpper = /[A-Z]/.test(label);
       const hasLower = /[a-z]/.test(label);
@@ -1822,7 +1835,7 @@ export function computeMerchantInsights(transactions = [], period = null, option
         totalNet: round2(cat.totalNet),
         grossTotal: round2(cat.grossTotal),
         refundTotal: round2(cat.refundTotal),
-        sharePct: item.totalNet > 0 ? round1((cat.totalNet / item.totalNet) * 100) : 0
+        sharePct: item.totalNet > 0 && cat.totalNet > 0 ? Math.min(100, round1((cat.totalNet / item.totalNet) * 100)) : 0
       }))
       .sort((a, b) => b.totalNet - a.totalNet || b.count - a.count || a.category.localeCompare(b.category, 'zh-Hant'));
     const paymentBreakdown = Array.from(item.paymentMap.values())
@@ -1830,7 +1843,7 @@ export function computeMerchantInsights(transactions = [], period = null, option
         ...pay,
         totalNet: round2(pay.totalNet),
         refundTotal: round2(pay.refundTotal),
-        sharePct: item.totalNet > 0 ? round1((pay.totalNet / item.totalNet) * 100) : 0
+        sharePct: item.totalNet > 0 && pay.totalNet > 0 ? Math.min(100, round1((pay.totalNet / item.totalNet) * 100)) : 0
       }))
       .sort((a, b) => b.count - a.count || b.totalNet - a.totalNet || a.method.localeCompare(b.method, 'zh-Hant'));
     const prev = previous.merchants.get(item.key);
@@ -1849,7 +1862,7 @@ export function computeMerchantInsights(transactions = [], period = null, option
       refundTotal: round2(item.refundTotal),
       refundGrossTotal: round2(item.refundGrossTotal),
       averageNet,
-      sharePct: filteredTotal > 0 ? round1((item.totalNet / filteredTotal) * 100) : 0,
+      sharePct: positiveFilteredTotal > 0 && item.totalNet > 0 ? Math.min(100, round1((item.totalNet / positiveFilteredTotal) * 100)) : 0,
       frequencyPerMonth: round2(item.count / durationMonths),
       firstDate: item.firstDate,
       lastDate: item.lastDate,

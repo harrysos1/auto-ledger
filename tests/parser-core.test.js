@@ -2081,6 +2081,246 @@ test('cached Live bootstrap normalizes defaults, zeroes cleanup counts and rejec
 
 import { evaluateSimpleMath } from '../assets/js/shared-core.js';
 
+test('computeStatementSummary avoids cross-card double-counting and puts negative adjustment into adjustmentHkd', () => {
+  const accounts = [
+    { id: 'card_vs', name: 'HSBC Visa Signature', type: 'credit_card', aliases: 'visa signature', statement_day: 15, due_day: 5, active: true },
+    { id: 'card_red', name: 'HSBC Red', type: 'credit_card', aliases: 'hsbc red', statement_day: 15, due_day: 5, active: true }
+  ];
+  const redStmt = { id: 's_red', account_id: 'card_red', cycle_start_date: '2026-11-16', cycle_end_date: '2026-12-15', statement_total_hkd: 260 };
+  const txs = [
+    { id: 't_vs', type: 'expense', source: 'email', date: '2026-11-20', payment_method: 'Visa Signature', amount_hkd: 500, status: 'verified' },
+    { id: 't_red', type: 'expense', source: 'email', date: '2026-11-21', payment_method: 'HSBC Red', amount_hkd: 300, status: 'verified' },
+    { id: 't_adj', type: 'refund', source: 'statement_adjustment', date: '2026-11-22', payment_method: 'HSBC Red', amount_hkd: 40, note: '[對帳調整] 減免年費', status: 'verified' }
+  ];
+  const summary = computeStatementSummary(redStmt, txs, accounts, '2026-12-16');
+  assertEqual(summary.grossExpenseHkd, 300);
+  assertEqual(summary.refundHkd, 0);
+  assertEqual(summary.adjustmentHkd, -40);
+  assertEqual(summary.recordedTotalHkd, 260);
+  assertEqual(summary.status, 'reconciled');
+});
+
+test('computeCashFlowForecast excludes unbudgeted recurring from budgetHeadroom and counts future same-month logged expense & recurring_ ref', () => {
+  const budgets = [{ category: '餐飲', monthly_limit_hkd: 2000, alert_threshold_pct: 80 }];
+  const recurring = [
+    { id: 'r_food', name: 'Meal Plan', day_of_month: 20, amount: 200, currency: 'HKD', category: '餐飲', type: 'expense', active: true },
+    { id: 'r_rent', name: 'Rent', day_of_month: 25, amount: 5000, currency: 'HKD', category: '居住水電', type: 'expense', active: true }
+  ];
+  const txs = [
+    { id: 't1', type: 'expense', source: 'manual', source_ref: 'recurring_r_pre_2026-12', date: '2026-12-05', category: '餐飲', amount_hkd: 300, status: 'verified' },
+    { id: 't2', type: 'expense', source: 'manual', date: '2026-12-22', category: '購物', amount_hkd: 100, status: 'verified' }
+  ];
+  const forecast = computeCashFlowForecast({
+    transactions: txs,
+    budgets,
+    recurring,
+    referenceDate: '2026-12-10'
+  });
+  assertEqual(forecast.budgetHeadroomHkd, 1500);
+  assertEqual(forecast.safeToSpendTotalHkd, 1500);
+  assertTrue(forecast.projectedMonthEndExpenseHkd >= 5600, 'projected expense includes future logged 100 and all remaining recurring');
+});
+
+test('computeMonthCloseChecklist evaluates past yearMonth budgets at month end rather than referenceDate month', () => {
+  const txs = [
+    { id: 'nov_1', type: 'expense', date: '2026-11-20', category: '餐飲', amount_hkd: 1200, status: 'verified' },
+    { id: 'dec_1', type: 'expense', date: '2026-12-02', category: '餐飲', amount_hkd: 50, status: 'verified' }
+  ];
+  const budgets = [{ category: '餐飲', monthly_limit_hkd: 1000, alert_threshold_pct: 80 }];
+  const close = computeMonthCloseChecklist({
+    yearMonth: '2026-11',
+    referenceDate: '2026-12-16',
+    transactions: txs,
+    budgets,
+    accounts: [],
+    statements: [],
+    recurring: []
+  });
+  const budgetItem = close.items.find((it) => it.id === 'budget_reviewed');
+  assertEqual(budgetItem.count, 1);
+  assertEqual(budgetItem.done, false);
+});
+
+test('computeTripRollups uses multi-category allocations, generateLocalInsights ignores deleted & 100% AA, computeMerchantInsights caps sharePct', () => {
+  const tripTxs = [
+    {
+      id: 'tr_1',
+      type: 'expense',
+      date: '2026-12-05',
+      merchant: 'Hotel Dinner',
+      category: '旅行',
+      amount_hkd: 500,
+      tags: 'Tokyo2026',
+      category_allocations_json: JSON.stringify([
+        { category: '餐飲', amount_hkd: 300 },
+        { category: '交通', amount_hkd: 200 }
+      ]),
+      status: 'verified'
+    }
+  ];
+  const trips = computeTripRollups(tripTxs);
+  assertEqual(trips[0].categoryBreakdown.find((c) => c.category === '餐飲').amount, 300);
+  assertEqual(trips[0].categoryBreakdown.find((c) => c.category === '交通').amount, 200);
+
+  const insightTxs = [
+    { id: 'i_del', type: 'expense', date: '2026-12-10', merchant: 'Deleted Watch', category: '購物', amount_hkd: 99999, deleted_at: '2026-12-11T00:00:00+08:00' },
+    { id: 'i_aa', type: 'expense', date: '2026-12-11', merchant: 'Group Ticket', category: '娛樂社交', amount_hkd: 8000, recovered_hkd: 8000, my_share_hkd: 0 },
+    { id: 'i_own', type: 'expense', date: '2026-12-12', merchant: 'Own Meal', category: '餐飲', amount_hkd: 1200, my_share_hkd: 1200 }
+  ];
+  const stats = computeMonthlyStats(insightTxs, [], '2026-12');
+  const insights = generateLocalInsights(stats, null, insightTxs, []);
+  assertTrue(insights.some((line) => line.includes('Own Meal') && line.includes('1,200')));
+  assertTrue(!insights.some((line) => line.includes('Group Ticket') || line.includes('Deleted Watch')));
+
+  const merchantInsights = computeMerchantInsights([
+    { id: 'm1', type: 'expense', date: '2026-12-01', merchant: 'Store A', category: '餐飲', amount_hkd: 100, status: 'verified' },
+    { id: 'm2', type: 'refund', date: '2026-12-02', merchant: 'Store B', category: '購物', amount_hkd: 40, status: 'verified' }
+  ], { preset: 'month', startDate: '2026-12-01', endDate: '2026-12-31' }, { referenceDate: '2026-12-17' });
+  const storeA = merchantInsights.merchants.find((m) => m.merchant === 'Store A');
+  const storeB = merchantInsights.merchants.find((m) => m.merchant === 'Store B');
+  assertEqual(storeA.sharePct, 100);
+  assertEqual(storeB.sharePct, 0);
+});
+
+await asyncTest('Demo LedgerApi.saveRecurring and applyRestore run cleanly without ReferenceError', async () => {
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const mem = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+      removeItem: (k) => mem.delete(k)
+    }
+  });
+  try {
+    resetDemoState();
+    const savedRec = await LedgerApi.saveRecurring([
+      { id: 'rec_phase1', name: 'Phase 1 Gym', day_of_month: 5, amount: 299, currency: 'HKD', category: '其他', type: 'expense', payment_method: 'HSBC Red', active: true }
+    ]);
+    assertTrue(savedRec.some((r) => r.id === 'rec_phase1'));
+    const exported = await LedgerApi.exportBackup({ includeTrash: true });
+    const restored = await LedgerApi.applyRestore(exported.backup, { mode: 'merge' });
+    assertEqual(restored.ok, true);
+    assertTrue(restored.completed.some((entry) => entry.startsWith('recurring:')));
+  } finally {
+    if (prevDescriptor) Object.defineProperty(globalThis, 'localStorage', prevDescriptor);
+    else delete globalThis.localStorage;
+  }
+});
+
+await asyncTest('Demo LedgerApi.settleSplit enforces remaining incoming balance and records clamped appliedAmount', async () => {
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const mem = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+      removeItem: (k) => mem.delete(k)
+    }
+  });
+  try {
+    resetDemoState();
+    const e1 = await LedgerApi.addTransaction({ type: 'expense', date: '2026-12-10', merchant: 'Split Dinner 1', category: '餐飲', amount_orig: 100, currency: 'HKD', split_expected_hkd: 100, recovered_hkd: 0 });
+    const e2 = await LedgerApi.addTransaction({ type: 'expense', date: '2026-12-11', merchant: 'Split Dinner 2', category: '餐飲', amount_orig: 100, currency: 'HKD', split_expected_hkd: 100, recovered_hkd: 90 });
+    const inc = await LedgerApi.addTransaction({ type: 'income', date: '2026-12-12', merchant: 'Friend PayMe', amount_orig: 100, currency: 'HKD', source: 'payme' });
+
+    await LedgerApi.settleSplit({ incomingTxId: inc.id, allocations: [{ txId: e1.id, amount: 60 }] });
+    let overErr = null;
+    try {
+      await LedgerApi.settleSplit({ incomingTxId: inc.id, allocations: [{ txId: e1.id, amount: 50 }] });
+    } catch (err) {
+      overErr = err;
+    }
+    assertTrue(Boolean(overErr && String(overErr.message).includes('剩餘可用金額')));
+
+    const second = await LedgerApi.settleSplit({ incomingTxId: inc.id, allocations: [{ txId: e2.id, amount: 30 }] });
+    assertEqual(second.updatedTransactions.find((tx) => tx.id === e2.id).recovered_hkd, 100);
+    const incLinks = parseLinkedAllocations(second.incomingTransaction.linked_tx_id);
+    assertEqual(incLinks.find((link) => link.txId === e2.id).amount, 10);
+  } finally {
+    if (prevDescriptor) Object.defineProperty(globalThis, 'localStorage', prevDescriptor);
+    else delete globalThis.localStorage;
+  }
+});
+
+test('setRuntimeCategories sanitizes invalid color and ignores arbitrary SVG icon strings', () => {
+  try {
+    setRuntimeCategories([
+      {
+        id: '餐飲',
+        label: '餐飲',
+        color: 'javascript:alert(1)',
+        icon_key: '<script>bad</script>',
+        icon: '<img src=x onerror=alert(1)>'
+      }
+    ]);
+    const meta = getCategoryMeta('餐飲');
+    assertEqual(meta.color, '#94A3B8');
+    assertEqual(meta.icon_key, 'dots');
+    assertTrue(!String(meta.icon).includes('<img') && !String(meta.icon).includes('onerror'));
+  } finally {
+    setRuntimeCategories(DEFAULT_CATEGORIES);
+  }
+});
+
+await asyncTest('LedgerApi.flushOutbox returns synced matching flushed in Demo and Live fetch modes', async () => {
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevFetch = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const mem = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+      removeItem: (k) => mem.delete(k)
+    }
+  });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { onLine: true }
+  });
+  try {
+    resetDemoState();
+    const demoFlush = await LedgerApi.flushOutbox();
+    assertEqual(demoFlush.synced, 0);
+    assertEqual(demoFlush.flushed, 0);
+
+    mem.set('auto_ledger_config_v1', JSON.stringify({ mode: 'live', gasUrl: 'https://script.google.com/macros/s/test/exec', apiToken: 'tok' }));
+    Object.defineProperty(globalThis, 'fetch', {
+      configurable: true,
+      value: async () => { throw new TypeError('Failed to fetch'); }
+    });
+    const offlineCreated = await LedgerApi.addTransaction({ type: 'expense', date: '2026-12-17', merchant: 'Offline Cafe', category: '餐飲', amount_orig: 45, currency: 'HKD' });
+    assertTrue(String(offlineCreated.id).startsWith('offline_'));
+    await LedgerApi.updateTransaction(offlineCreated.id, { merchant: 'Offline Cafe Edited' });
+
+    Object.defineProperty(globalThis, 'fetch', {
+      configurable: true,
+      value: async () => ({
+        ok: true,
+        json: async () => ({
+          ok: true,
+          transaction: { id: 'tx_srv_1', date: '2026-12-17', timestamp: '2026-12-17T12:00:00+08:00', merchant: 'Offline Cafe Edited', amount_hkd: 45 }
+        })
+      })
+    });
+    const liveFlush = await LedgerApi.flushOutbox();
+    assertEqual(liveFlush.synced, 1);
+    assertEqual(liveFlush.flushed, 1);
+    assertEqual(liveFlush.outbox.length, 0);
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else delete globalThis.localStorage;
+    if (prevFetch) Object.defineProperty(globalThis, 'fetch', prevFetch);
+    else delete globalThis.fetch;
+    if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+    else delete globalThis.navigator;
+  }
+});
+
 export function runAllTests() {
   return results;
 }

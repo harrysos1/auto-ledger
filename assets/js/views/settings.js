@@ -276,7 +276,7 @@ export function renderSettings(root) {
             </div>
             <div class="form-field full">
               <label class="field-label" for="tg-chat-id">Telegram Chat ID</label>
-              <input id="tg-chat-id" class="input num" type="text" inputmode="numeric" autocomplete="off" placeholder="${notif.chatIdMasked ? `目前：${notif.chatIdMasked}（留空保持不變）` : '例如：987654321'}" />
+              <input id="tg-chat-id" class="input num" type="text" inputmode="numeric" autocomplete="off" placeholder="${notif.chatIdMasked ? `目前：${escapeHtml(notif.chatIdMasked)}（留空保持不變）` : '例如：987654321'}" />
             </div>
           </div>
 
@@ -311,7 +311,7 @@ export function renderSettings(root) {
         <div class="form-grid">
           ${activeCats.map((cat) => {
             const b = state.budgets.find((x) => x.category === cat.id);
-            const val = b ? b.monthly_limit_hkd : 0;
+            const val = Number(b && b.monthly_limit_hkd) || 0;
             const thresh = Math.min(100, Math.max(10, Number(b && b.alert_threshold_pct) || 80));
             return `
               <div class="form-field">
@@ -802,14 +802,8 @@ export function renderSettings(root) {
       message: '這會清除你目前在 Demo 模式新增、修改或刪除的所有本機資料，並還原為預設示範帳本。',
       confirmLabel: '確認重設',
       onConfirm: async () => {
-        const fresh = resetDemoState();
-        state.transactions = fresh.transactions;
-        state.rules = fresh.rules;
-        state.budgets = fresh.budgets;
-        state.recurring = fresh.recurring;
-        state.notifications = fresh.notifications || getDefaultNotificationSettings();
-        updateTopbarChrome();
-        renderSettings(root);
+        resetDemoState();
+        await loadInitialData();
         showToast('Demo 示範資料已重設');
       }
     });
@@ -909,21 +903,36 @@ export function renderSettings(root) {
   }
 
   // Save budgets (with custom alert_threshold_pct)
-  document.getElementById('btn-save-budgets').addEventListener('click', async () => {
-    const inputs = document.querySelectorAll('.budget-input');
-    const nextBudgets = Array.from(inputs).map((inp) => {
-      const cat = inp.dataset.budgetCat;
-      const threshEl = document.querySelector(`.budget-thresh-input[data-budget-thresh="${cat}"]`);
-      const alert_threshold_pct = Math.min(100, Math.max(10, Number(threshEl ? threshEl.value : 80) || 80));
-      return {
-        category: cat,
-        monthly_limit_hkd: Math.max(0, Number(inp.value) || 0),
-        alert_threshold_pct
-      };
-    });
-    state.budgets = await LedgerApi.saveBudgets(nextBudgets);
-    renderSettings(root);
-    showToast('已儲存月度預算與預警線設定');
+  const saveBudgetsBtn = document.getElementById('btn-save-budgets');
+  saveBudgetsBtn.addEventListener('click', async () => {
+    if (saveBudgetsBtn.disabled) return;
+    const origText = saveBudgetsBtn.textContent;
+    saveBudgetsBtn.disabled = true;
+    saveBudgetsBtn.textContent = '儲存中...';
+    const escAttr = (val) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(String(val)) : String(val).replace(/["\\]/g, '\\$&'));
+    try {
+      const inputs = document.querySelectorAll('.budget-input');
+      const nextBudgets = Array.from(inputs).map((inp) => {
+        const cat = inp.dataset.budgetCat;
+        const threshEl = document.querySelector(`.budget-thresh-input[data-budget-thresh="${escAttr(cat)}"]`);
+        const alert_threshold_pct = Math.min(100, Math.max(10, Number(threshEl ? threshEl.value : 80) || 80));
+        return {
+          category: cat,
+          monthly_limit_hkd: Math.max(0, Number(inp.value) || 0),
+          alert_threshold_pct
+        };
+      });
+      state.budgets = await LedgerApi.saveBudgets(nextBudgets);
+      renderSettings(root);
+      showToast('已儲存月度預算與預警線設定');
+    } catch (err) {
+      showToast(err.message || '儲存預算失敗', 'error');
+    } finally {
+      if (document.body.contains(saveBudgetsBtn)) {
+        saveBudgetsBtn.disabled = false;
+        saveBudgetsBtn.textContent = origText;
+      }
+    }
   });
 
   // Add / Edit / Delete merchant rules

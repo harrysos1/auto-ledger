@@ -14,7 +14,7 @@ import {
 } from '../parser-core.js';
 import { exportCsv, exportExcel } from '../exporter.js';
 import { LedgerApi } from '../api.js';
-import { renderCategoryTrendChart, renderPaymentMethodChart, renderSixMonthChart } from '../charts.js';
+import { destroyAllCharts, renderCategoryTrendChart, renderPaymentMethodChart, renderSixMonthChart } from '../charts.js';
 import { ensureHistoryLoaded, escapeHtml, renderCurrentView, setView, showToast, state } from '../state.js';
 import { openConfirmModal, openRecurringModal } from '../components/modals.js';
 import { openAccountModal, openSettleSplitModal } from '../components/m3-modals.js';
@@ -78,10 +78,10 @@ export function renderAnalytics(root) {
 
   const savingsColor =
     stats.savingsRate >= 25
-      ? '#34D399'
+      ? 'var(--text-emerald)'
       : stats.savingsRate >= 0
-        ? '#FBBF24'
-        : '#FB7185';
+        ? 'var(--text-amber)'
+        : 'var(--text-rose)';
 
   const statementIsUrgent = (st) => {
     if (!st || st.status === 'paid' || st.status === 'ignored') return false;
@@ -332,7 +332,7 @@ export function renderAnalytics(root) {
     <div class="analytics-kpi-grid" id="analytics-period-kpis">
       <div class="card analytics-kpi">
         <div class="analytics-kpi-label">期間總收入</div>
-        <div class="analytics-kpi-value num" style="color:#34D399;">${formatHKD(stats.totalIncome, { decimals: 0 })}</div>
+        <div class="analytics-kpi-value num" style="color:var(--text-emerald);">${formatHKD(stats.totalIncome, { decimals: 0 })}</div>
         <div class="analytics-kpi-sub num">${
           stats.hasTaxReserve
             ? `稅後 ${formatHKD(stats.afterTaxIncome, { decimals: 0 })}`
@@ -346,7 +346,7 @@ export function renderAnalytics(root) {
       </div>
       <div class="card analytics-kpi">
         <div class="analytics-kpi-label">投資儲蓄撥備</div>
-        <div class="analytics-kpi-value num" style="color:#38BDF8;">${formatHKD(stats.totalInvestment, { decimals: 0 })}</div>
+        <div class="analytics-kpi-value num" style="color:var(--text-sky);">${formatHKD(stats.totalInvestment, { decimals: 0 })}</div>
         <div class="analytics-kpi-sub num">佔${stats.hasTaxReserve ? '稅後' : ''}收入 ${analytics.investRate}%</div>
       </div>
       <div class="card analytics-kpi">
@@ -628,7 +628,7 @@ export function renderAnalytics(root) {
         <div class="card-header">
           <div>
             <h3 class="card-title">AA 拆帳與待收結算</h3>
-            <span class="card-subtitle">待收 <strong class="num" style="color:${splitSummary.totalPending > 0 ? '#FBBF24' : 'var(--accent-emerald)'};">${formatHKD(splitSummary.totalPending)}</strong> · 累計已收回 <span class="num">${formatHKD(splitSummary.totalRecovered)}</span></span>
+            <span class="card-subtitle">待收 <strong class="num" style="color:${splitSummary.totalPending > 0 ? 'var(--text-amber)' : 'var(--accent-emerald)'};">${formatHKD(splitSummary.totalPending)}</strong> · 累計已收回 <span class="num">${formatHKD(splitSummary.totalRecovered)}</span></span>
           </div>
           <button id="btn-open-settle-all" class="btn btn-sm ${splitSummary.totalPending > 0 ? 'btn-primary' : ''}" type="button">結算 AA 帳目</button>
         </div>
@@ -735,6 +735,7 @@ export function renderAnalytics(root) {
     btn.addEventListener('click', () => {
       const nextTab = btn.dataset.analyticsTab;
       if (!['charts', 'bills', 'ledgers'].includes(nextTab) || nextTab === activeTab) return;
+      destroyAllCharts();
       state.analyticsSubTab = nextTab;
       renderAnalytics(root);
     });

@@ -434,11 +434,13 @@ export function openSettleSplitModal(incomingTx = null, prefilterPerson = '') {
     const summaryBar = document.getElementById('settle-summary-bar');
     const confirmBtn = document.getElementById('btn-settle-confirm');
 
+    const escAttr = (val) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(String(val)) : String(val).replace(/["\\]/g, '\\$&'));
+
     summaryBar.innerHTML = `
       <span>本次分配合計：<strong class="num ${overLimit ? 'text-danger' : ''}">${formatHKD(total)}</strong></span>
       ${
         inc
-          ? `<span class="num" style="color:${overLimit ? '#FDA4AF' : 'var(--text-secondary)'};">收款金額：${formatHKD(maxAllowed)}${overLimit ? '（已超出上限）' : ''}</span>`
+          ? `<span class="num" style="color:${overLimit ? 'var(--text-rose)' : 'var(--text-secondary)'};">收款金額：${formatHKD(maxAllowed)}${overLimit ? '（已超出上限）' : ''}</span>`
           : '<span style="color:var(--text-muted);">直接核銷模式</span>'
       }
     `;
@@ -446,6 +448,7 @@ export function openSettleSplitModal(incomingTx = null, prefilterPerson = '') {
   };
 
   const renderRows = () => {
+    const escAttr = (val) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(String(val)) : String(val).replace(/["\\]/g, '\\$&'));
     const visiblePending = activePerson === 'all'
       ? allPending
       : allPending.filter((t) => (String(t.split_with || '').trim() || '未指定對象') === activePerson);
@@ -477,7 +480,7 @@ export function openSettleSplitModal(incomingTx = null, prefilterPerson = '') {
       cb.addEventListener('change', () => {
         const id = cb.dataset.settleCheck;
         const tx = allPending.find((x) => x.id === id);
-        const inp = box.querySelector(`[data-settle-amt="${id}"]`);
+        const inp = box.querySelector(`[data-settle-amt="${escAttr(id)}"]`);
         const val = cb.checked && tx ? computePendingSplitHkd(tx) : 0;
         allocations.set(id, val);
         if (inp) inp.value = val;
@@ -490,7 +493,7 @@ export function openSettleSplitModal(incomingTx = null, prefilterPerson = '') {
         const id = inp.dataset.settleAmt;
         const val = Math.max(0, Number(inp.value) || 0);
         allocations.set(id, Math.round(val * 100) / 100);
-        const cb = box.querySelector(`[data-settle-check="${id}"]`);
+        const cb = box.querySelector(`[data-settle-check="${escAttr(id)}"]`);
         if (cb) cb.checked = val > 0;
         syncSummary();
       });

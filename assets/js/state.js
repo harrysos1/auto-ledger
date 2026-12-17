@@ -291,6 +291,20 @@ export function applyThemePreference(pref) {
   return resolved;
 }
 
+if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+  const themeMediaQuery = window.matchMedia('(prefers-color-scheme: light)');
+  const handleSystemThemeChange = () => {
+    if (getThemePreference() !== 'system') return;
+    applyThemePreference('system');
+    if (state.hasLoadedData) renderCurrentView();
+  };
+  if (typeof themeMediaQuery.addEventListener === 'function') {
+    themeMediaQuery.addEventListener('change', handleSystemThemeChange);
+  } else if (typeof themeMediaQuery.addListener === 'function') {
+    themeMediaQuery.addListener(handleSystemThemeChange);
+  }
+}
+
 
 const PRIVACY_STORAGE_KEY = 'auto_ledger_privacy_v1';
 

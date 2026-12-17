@@ -23,9 +23,12 @@ import {
 import {
   formatLinkedAllocations,
   isGenericPlaceholderMerchant,
+  maxRecurringYearMonth,
+  mergeRecurringDefinitions,
   normalizeTagsString,
   normalizeTaxReserveConfig,
-  parseLinkedAllocations
+  parseLinkedAllocations,
+  recurringDefinitionSignature
 } from './shared-core.js';
 
 function normalizeRecurringItem(item) {
@@ -99,9 +102,18 @@ function applyDemoTxUpdates(current, updates, fxRates = null, defaultStatus = 'v
     }
   }
 
-  if (merged.type === 'transfer') merged.category = '內部轉帳';
-  else if (merged.type === 'income') merged.category = '收入';
-  else if (merged.type === 'investment') merged.category = '投資儲蓄';
+  if (merged.type === 'transfer') {
+    merged.category = '內部轉帳';
+    merged.category_allocations_json = '';
+  } else if (merged.type === 'income') {
+    merged.category = '收入';
+    merged.category_allocations_json = '';
+  } else if (merged.type === 'investment') {
+    merged.category = '投資儲蓄';
+    merged.category_allocations_json = '';
+  } else if (merged.type === 'refund') {
+    merged.category_allocations_json = '';
+  }
 
   const nextAmountHkd = Number(merged.amount_hkd) || 0;
   const nextRecovered = Math.min(nextAmountHkd, Math.max(0, Number(merged.recovered_hkd) || 0));
@@ -481,6 +493,54 @@ function saveOutbox(items) {
   return items || [];
 }
 
+function patchLiveCache(mutator) {
+  try {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live' || !cfg.gasUrl) return;
+    const raw = localStorage.getItem(STORAGE_KEYS.LIVE_CACHE);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.transactions)) return;
+    mutator(parsed);
+    localStorage.setItem(STORAGE_KEYS.LIVE_CACHE, JSON.stringify(parsed));
+  } catch (_) {
+    // ignore storage quota / parse errors
+  }
+}
+
+function buildOfflineOptimisticTx(payload, fxRates = null, existingId = '') {
+  const { amount_hkd, fx_rate } = convertToHkd(payload.amount_orig, payload.currency || 'HKD', fxRates);
+  const resolvedHkd = payload.amount_hkd ?? amount_hkd;
+  return normalizeTransactionDateTime({
+    id: existingId || `offline_${payload.client_mutation_id}`,
+    date: formatHktDate(payload.date || new Date()),
+    timestamp: payload.timestamp || new Date().toISOString(),
+    source: payload.source || 'manual',
+    type: payload.type || 'expense',
+    merchant: payload.merchant || '手動記帳',
+    merchant_raw: payload.merchant_raw || payload.merchant || '',
+    category: payload.category || '其他',
+    amount_orig: Number(payload.amount_orig) || 0,
+    currency: payload.currency || 'HKD',
+    fx_rate,
+    amount_hkd: resolvedHkd,
+    recovered_hkd: Number(payload.recovered_hkd) || 0,
+    my_share_hkd: calculateNetShare(resolvedHkd, Number(payload.recovered_hkd) || 0),
+    payment_method: payload.payment_method || '手動補記',
+    status: payload.status || 'verified',
+    note: payload.note || '',
+    split_with: payload.split_with || '',
+    linked_tx_id: payload.linked_tx_id || '',
+    tags: normalizeTagsString(payload.tags || ''),
+    split_expected_hkd: Number(payload.split_expected_hkd) || 0,
+    category_allocations_json: payload.category_allocations_json || '',
+    refund_of_tx_id: payload.refund_of_tx_id || '',
+    client_mutation_id: payload.client_mutation_id,
+    row_version: 1,
+    offline_pending: true
+  });
+}
+
 function cloneDefaultList(list) {
   return typeof structuredClone === 'function' ? structuredClone(list) : JSON.parse(JSON.stringify(list));
 }
@@ -558,33 +618,41 @@ function queueOutbox(item) {
   return items;
 }
 
-async function flushOutboxInternal(options = {}) {
+let activeFlushPromise = null;
+
+async function runFlushOutboxPass(options = {}) {
   const cfg = getStoredConfig();
-  if (cfg.mode !== 'live') return { ok: true, flushed: 0, outbox: loadOutbox() };
+  if (cfg.mode !== 'live') return { ok: true, synced: 0, flushed: 0, results: [], outbox: loadOutbox() };
   let items = loadOutbox();
   let flushed = 0;
   const results = [];
+  const tempIdMap = new Map();
   for (const item of [...items]) {
-    if (item.status === 'conflict' && !options.force) continue;
+    const forceThis = options.force === true || Boolean(options.forceMutationId && item.client_mutation_id === options.forceMutationId);
+    if (item.status === 'conflict' && !forceThis) continue;
+    const resolvedTxId = tempIdMap.get(item.txId) || item.txId;
     try {
       let res;
       if (item.kind === 'add') {
         res = await callGasApi('addTransaction', item.payload);
+        if (res && res.transaction && res.transaction.id) {
+          tempIdMap.set(`offline_${item.client_mutation_id}`, res.transaction.id);
+        }
       } else if (item.kind === 'update') {
         res = await callGasApi('updateTransaction', {
-          id: item.txId,
+          id: resolvedTxId,
           updates: item.payload.updates,
           learnRule: Boolean(item.payload.learnRule),
           auditAction: item.payload.auditAction || 'offline_update_transaction',
           undoLabel: item.payload.undoLabel || '復原離線修改',
-          expectedRowVersion: item.force ? '' : item.payload.expectedRowVersion,
+          expectedRowVersion: (item.force || forceThis) ? '' : item.payload.expectedRowVersion,
           clientMutationId: item.client_mutation_id
         });
       } else if (item.kind === 'delete') {
         res = await callGasApi('deleteTransaction', {
-          id: item.txId,
+          id: resolvedTxId,
           clientMutationId: item.client_mutation_id,
-          expectedRowVersion: item.force ? '' : item.payload.expectedRowVersion
+          expectedRowVersion: (item.force || forceThis) ? '' : item.payload.expectedRowVersion
         });
       } else {
         throw new Error('未知離線操作');
@@ -595,6 +663,7 @@ async function flushOutboxInternal(options = {}) {
     } catch (err) {
       const current = items.find((entry) => entry.client_mutation_id === item.client_mutation_id);
       if (current) {
+        current.txId = resolvedTxId;
         current.attempts = (Number(current.attempts) || 0) + 1;
         current.error = String(err.message || err).slice(0, 300);
         current.status = /CONFLICT|ROW_VERSION|其他裝置修改/.test(current.error) ? 'conflict' : 'pending';
@@ -606,7 +675,23 @@ async function flushOutboxInternal(options = {}) {
     saveOutbox(items);
   }
   saveOutbox(items);
-  return { ok: true, flushed, results, outbox: items };
+  return { ok: true, synced: flushed, flushed, results, outbox: items };
+}
+
+async function flushOutboxInternal(options = {}) {
+  if (activeFlushPromise) {
+    if (!options.force && !options.forceMutationId) {
+      return activeFlushPromise;
+    }
+    await activeFlushPromise.catch(() => {});
+  }
+  const run = runFlushOutboxPass(options);
+  activeFlushPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (activeFlushPromise === run) activeFlushPromise = null;
+  }
 }
 
 export const LedgerApi = {
@@ -790,36 +875,13 @@ export const LedgerApi = {
       return normalizeTransactionDateTime(res.transaction);
     } catch (err) {
       if (!isOfflineError(err)) throw err;
+      const offlineTx = buildOfflineOptimisticTx(payload, fxRates);
       queueOutbox({ kind: 'add', client_mutation_id: payload.client_mutation_id, payload });
-      const { amount_hkd, fx_rate } = convertToHkd(payload.amount_orig, payload.currency || 'HKD', fxRates);
-      return normalizeTransactionDateTime({
-        id: `offline_${payload.client_mutation_id}`,
-        date: formatHktDate(payload.date || new Date()),
-        timestamp: payload.timestamp || new Date().toISOString(),
-        source: payload.source || 'manual',
-        type: payload.type || 'expense',
-        merchant: payload.merchant || '手動記帳',
-        merchant_raw: payload.merchant_raw || payload.merchant || '',
-        category: payload.category || '其他',
-        amount_orig: Number(payload.amount_orig) || 0,
-        currency: payload.currency || 'HKD',
-        fx_rate,
-        amount_hkd: payload.amount_hkd ?? amount_hkd,
-        recovered_hkd: Number(payload.recovered_hkd) || 0,
-        my_share_hkd: calculateNetShare(payload.amount_hkd ?? amount_hkd, Number(payload.recovered_hkd) || 0),
-        payment_method: payload.payment_method || '手動補記',
-        status: payload.status || 'verified',
-        note: payload.note || '',
-        split_with: payload.split_with || '',
-        linked_tx_id: payload.linked_tx_id || '',
-        tags: normalizeTagsString(payload.tags || ''),
-        split_expected_hkd: Number(payload.split_expected_hkd) || 0,
-        category_allocations_json: payload.category_allocations_json || '',
-        refund_of_tx_id: payload.refund_of_tx_id || '',
-        client_mutation_id: payload.client_mutation_id,
-        row_version: 1,
-        offline_pending: true
+      patchLiveCache((cache) => {
+        cache.transactions = [offlineTx, ...cache.transactions.filter((t) => t.id !== offlineTx.id)];
+        cache.totalTransactionCount = cache.transactions.length;
       });
+      return offlineTx;
     }
   },
 
@@ -853,6 +915,51 @@ export const LedgerApi = {
     const learn = learnRule && typeof learnRule === 'object' ? Boolean(learnRule.learnRule) : Boolean(learnRule);
     const mutationId = (learnRule && learnRule.clientMutationId) || updates.client_mutation_id || demoId('mut');
     const expectedRowVersion = learnRule && typeof learnRule === 'object' ? learnRule.expectedRowVersion : '';
+    if (String(id || '').startsWith('offline_')) {
+      const origMutId = String(id).slice('offline_'.length);
+      const currentOutbox = loadOutbox();
+      const queuedIdx = currentOutbox.findIndex((entry) => entry.kind === 'add' && entry.client_mutation_id === origMutId);
+      if (queuedIdx !== -1) {
+        const entry = currentOutbox[queuedIdx];
+        const baseTx = buildOfflineOptimisticTx(entry.payload, fxRates, id);
+        const nextTx = applyDemoTxUpdates(baseTx, updates, fxRates);
+        currentOutbox[queuedIdx] = {
+          ...entry,
+          payload: {
+            ...entry.payload,
+            date: nextTx.date,
+            timestamp: nextTx.timestamp,
+            type: nextTx.type,
+            merchant: nextTx.merchant,
+            merchant_raw: nextTx.merchant_raw,
+            category: nextTx.category,
+            amount_orig: nextTx.amount_orig,
+            currency: nextTx.currency,
+            fx_rate: nextTx.fx_rate,
+            amount_hkd: nextTx.amount_hkd,
+            recovered_hkd: nextTx.recovered_hkd,
+            my_share_hkd: nextTx.my_share_hkd,
+            payment_method: nextTx.payment_method,
+            status: nextTx.status,
+            note: nextTx.note,
+            split_with: nextTx.split_with,
+            linked_tx_id: nextTx.linked_tx_id,
+            tags: nextTx.tags,
+            split_expected_hkd: nextTx.split_expected_hkd,
+            category_allocations_json: nextTx.category_allocations_json,
+            refund_of_tx_id: nextTx.refund_of_tx_id
+          }
+        };
+        saveOutbox(currentOutbox);
+        const mergedOfflineTx = normalizeTransactionDateTime({ ...nextTx, id, offline_pending: true });
+        patchLiveCache((cache) => {
+          const hit = cache.transactions.findIndex((t) => t.id === id);
+          if (hit !== -1) cache.transactions[hit] = mergedOfflineTx;
+          else cache.transactions.unshift(mergedOfflineTx);
+        });
+        return { ok: true, offlineQueued: true, transaction: mergedOfflineTx, undo: null, outbox: currentOutbox };
+      }
+    }
     try {
       const res = await callGasApi('updateTransaction', {
         id,
@@ -867,13 +974,24 @@ export const LedgerApi = {
       return res;
     } catch (err) {
       if (!isOfflineError(err)) throw err;
+      let updatedCacheTx = null;
+      patchLiveCache((cache) => {
+        const idx = cache.transactions.findIndex((t) => t.id === id);
+        if (idx !== -1) {
+          updatedCacheTx = normalizeTransactionDateTime({
+            ...applyDemoTxUpdates(cache.transactions[idx], updates, fxRates),
+            offline_pending: true
+          });
+          cache.transactions[idx] = updatedCacheTx;
+        }
+      });
       queueOutbox({
         kind: 'update',
         client_mutation_id: mutationId,
         txId: id,
         payload: { updates, learnRule: learn, expectedRowVersion }
       });
-      return { ok: true, offlineQueued: true, transaction: null, undo: null, outbox: loadOutbox() };
+      return { ok: true, offlineQueued: true, transaction: updatedCacheTx, undo: null, outbox: loadOutbox() };
     }
   },
 
@@ -966,6 +1084,22 @@ export const LedgerApi = {
       return { ok: true, deletedCount: 1, transactions: [after], undo: audit.undo, actionGroupId: audit.actionGroupId };
     }
     const mutationId = options.clientMutationId || demoId('mut');
+    if (String(id || '').startsWith('offline_')) {
+      const origMutId = String(id).slice('offline_'.length);
+      const currentOutbox = loadOutbox();
+      if (currentOutbox.some((entry) => entry.kind === 'add' && entry.client_mutation_id === origMutId)) {
+        const nextOutbox = currentOutbox.filter((entry) =>
+          !(entry.kind === 'add' && entry.client_mutation_id === origMutId) &&
+          String(entry.txId || '') !== id
+        );
+        saveOutbox(nextOutbox);
+        patchLiveCache((cache) => {
+          cache.transactions = cache.transactions.filter((t) => t.id !== id);
+          cache.totalTransactionCount = cache.transactions.length;
+        });
+        return { ok: true, offlineQueued: true, deletedCount: 1, transactions: [], undo: null, outbox: nextOutbox };
+      }
+    }
     try {
       const res = await callGasApi('deleteTransaction', {
         id,
@@ -976,6 +1110,14 @@ export const LedgerApi = {
       return res;
     } catch (err) {
       if (!isOfflineError(err)) throw err;
+      patchLiveCache((cache) => {
+        const beforeLen = cache.transactions.length;
+        cache.transactions = cache.transactions.filter((t) => t.id !== id);
+        if (cache.transactions.length < beforeLen) {
+          cache.trashCount = (Number(cache.trashCount) || 0) + 1;
+          cache.totalTransactionCount = cache.transactions.length;
+        }
+      });
       queueOutbox({
         kind: 'delete',
         client_mutation_id: mutationId,
@@ -1466,29 +1608,36 @@ export const LedgerApi = {
 
       const totalAllocated = Math.round(allocations.reduce((acc, a) => acc + a.amount, 0) * 100) / 100;
       let incomingIdx = -1;
+      let prevIncLinks = [];
       if (incomingTxId) {
         incomingIdx = state.transactions.findIndex((t) => t.id === incomingTxId && !isDeletedTransaction(t));
         if (incomingIdx === -1) throw new Error('找不到收款入帳紀錄');
-        const maxInc = Number(state.transactions[incomingIdx].amount_hkd) || 0;
+        prevIncLinks = parseLinkedAllocations(state.transactions[incomingIdx].linked_tx_id);
+        const alreadyAllocated = Math.round(prevIncLinks.reduce((acc, item) => acc + (Number(item.amount) || 0), 0) * 100) / 100;
+        const maxInc = Math.max(0, Math.round(((Number(state.transactions[incomingIdx].amount_hkd) || 0) - alreadyAllocated) * 100) / 100);
         if (totalAllocated > maxInc + 0.01) {
-          throw new Error(`分配金額合計不可超過該筆收款金額 HK$${maxInc.toFixed(2)}`);
+          throw new Error(`分配金額合計不可超過該筆收款剩餘可用金額 HK$${maxInc.toFixed(2)}`);
         }
       }
 
       const updatedTransactions = [];
       const auditPairs = [];
+      const appliedIncomingAllocations = [];
       for (const alloc of allocations) {
         const tIdx = state.transactions.findIndex((t) => t.id === alloc.txId && !isDeletedTransaction(t));
         if (tIdx === -1) throw new Error(`找不到待結算帳目: ${alloc.txId}`);
         const targetBefore = normalizeDemoTx(state.transactions[tIdx]);
         const target = { ...targetBefore };
         const gross = Number(target.amount_hkd) || 0;
-        const nextRec = Math.min(gross, Math.round(((Math.max(0, Number(target.recovered_hkd) || 0)) + alloc.amount) * 100) / 100);
+        const prevRec = Math.max(0, Number(target.recovered_hkd) || 0);
+        const nextRec = Math.min(gross, Math.round((prevRec + alloc.amount) * 100) / 100);
+        const appliedAmount = Math.max(0, Math.round((nextRec - prevRec) * 100) / 100);
         target.recovered_hkd = nextRec;
         target.my_share_hkd = calculateNetShare(gross, nextRec);
-        if (incomingTxId) {
+        if (incomingTxId && appliedAmount > 0) {
           const prevLinks = parseLinkedAllocations(target.linked_tx_id);
-          target.linked_tx_id = formatLinkedAllocations([...prevLinks, { txId: incomingTxId, amount: alloc.amount }]);
+          target.linked_tx_id = formatLinkedAllocations([...prevLinks, { txId: incomingTxId, amount: appliedAmount }]);
+          appliedIncomingAllocations.push({ txId: alloc.txId, amount: appliedAmount });
         }
         const normalizedTarget = touchDemoTx(targetBefore, target);
         state.transactions[tIdx] = normalizedTarget;
@@ -1500,11 +1649,10 @@ export const LedgerApi = {
       if (incomingIdx !== -1) {
         const incBefore = normalizeDemoTx(state.transactions[incomingIdx]);
         const inc = { ...incBefore };
-        const prevIncLinks = parseLinkedAllocations(inc.linked_tx_id);
         inc.type = 'transfer';
         inc.category = '內部轉帳';
         inc.status = 'verified';
-        inc.linked_tx_id = formatLinkedAllocations([...prevIncLinks, ...allocations]);
+        inc.linked_tx_id = formatLinkedAllocations([...prevIncLinks, ...appliedIncomingAllocations]);
         const baseNote = String(inc.note || '').trim();
         inc.note = baseNote ? (baseNote.includes('已結算 AA 拆帳') ? baseNote : `${baseNote} · 已結算 AA 拆帳`) : '已結算 AA 拆帳';
         incomingTransaction = touchDemoTx(incBefore, inc);
@@ -1801,7 +1949,7 @@ export const LedgerApi = {
         incoming.id = `stmt_${String(incoming.account_id).replace(/[^a-zA-Z0-9_-]/g, '_')}_${String(incoming.cycle_end_date).replace(/-/g, '')}`;
       }
       if (incoming.paid_tx_id) {
-        const paidTx = (demo.transactions || []).find((tx) => tx.id === incoming.paid_tx_id);
+        const paidTx = (demo.transactions || []).find((tx) => tx.id === incoming.paid_tx_id && !isDeletedTransaction(tx));
         if (!paidTx) throw new Error('找不到還款交易');
         if (paidTx.type !== 'transfer') throw new Error('還款連結必須是內部轉帳／還款交易，避免重複計入消費');
       }
@@ -2022,7 +2170,7 @@ export const LedgerApi = {
     item.error = '';
     if (item.payload) item.payload.expectedRowVersion = '';
     saveOutbox(items);
-    return flushOutboxInternal({ force: true });
+    return flushOutboxInternal({ forceMutationId: mutationId });
   },
 
   async parseReceiptImage({ imageBase64, mimeType = 'image/jpeg' } = {}) {

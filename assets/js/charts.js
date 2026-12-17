@@ -8,7 +8,9 @@ function getChartThemeColors() {
     gridColor: isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.05)',
     tickColor: isLight ? '#475569' : '#94A3B8',
     labelColor: isLight ? '#0F172A' : '#E2E8F0',
-    donutBorder: isLight ? '#FFFFFF' : '#0B101C'
+    legendColor: isLight ? '#334155' : '#CBD5E1',
+    donutBorder: isLight ? '#FFFFFF' : '#0B101C',
+    pointBorder: isLight ? '#FFFFFF' : '#06080E'
   };
 }
 
@@ -19,6 +21,13 @@ function destroyExisting(canvas) {
     prev.destroy();
     chartRegistry.delete(canvas.id);
   }
+}
+
+export function destroyAllCharts() {
+  for (const chart of chartRegistry.values()) {
+    if (chart && typeof chart.destroy === 'function') chart.destroy();
+  }
+  chartRegistry.clear();
 }
 
 function getChartLib() {
@@ -99,6 +108,7 @@ export function renderDailyTrendChart(canvas, dailySeries = []) {
   if (!Chart || !canvas) return;
   destroyExisting(canvas);
 
+  const themeColors = getChartThemeColors();
   const ctx = canvas.getContext('2d');
   const gradient = ctx.createLinearGradient(0, 0, 0, canvas.height || 220);
   gradient.addColorStop(0, 'rgba(16, 185, 129, 0.42)');
@@ -120,7 +130,7 @@ export function renderDailyTrendChart(canvas, dailySeries = []) {
           pointRadius: (ctx2) => (ctx2.raw > 0 ? 3 : 0),
           pointHoverRadius: 5,
           pointBackgroundColor: '#34D399',
-          pointBorderColor: '#06080E',
+          pointBorderColor: themeColors.pointBorder,
           pointBorderWidth: 1.5
         }
       ]
@@ -133,17 +143,17 @@ export function renderDailyTrendChart(canvas, dailySeries = []) {
         x: {
           grid: { display: false },
           ticks: {
-            color: '#64748B',
+            color: themeColors.tickColor,
             maxTicksLimit: 8,
             font: { size: 11 }
           }
         },
         y: {
           beginAtZero: true,
-          grid: { color: getChartThemeColors().gridColor, tickBorderDash: [4, 4] },
+          grid: { color: themeColors.gridColor, tickBorderDash: [4, 4] },
           border: { display: false },
           ticks: {
-            color: '#64748B',
+            color: themeColors.tickColor,
             font: { size: 11 },
             callback: (v) => (v >= 1000 ? `$${(v / 1000).toFixed(1)}k` : `$${v}`)
           }
@@ -169,6 +179,7 @@ export function renderSixMonthChart(canvas, monthlySeries = []) {
   if (!Chart || !canvas) return;
   destroyExisting(canvas);
 
+  const themeColors = getChartThemeColors();
   const hasInvestment = monthlySeries.some((m) => (Number(m && m.investment) || 0) > 0);
   const datasets = [
     {
@@ -209,14 +220,14 @@ export function renderSixMonthChart(canvas, monthlySeries = []) {
       scales: {
         x: {
           grid: { display: false },
-          ticks: { color: getChartThemeColors().tickColor, font: { size: 11 } }
+          ticks: { color: themeColors.tickColor, font: { size: 11 } }
         },
         y: {
           beginAtZero: true,
-          grid: { color: getChartThemeColors().gridColor },
+          grid: { color: themeColors.gridColor },
           border: { display: false },
           ticks: {
-            color: '#64748B',
+            color: themeColors.tickColor,
             font: { size: 11 },
             callback: (v) => (v >= 1000 ? `$${(v / 1000).toFixed(0)}k` : `$${v}`)
           }
@@ -224,7 +235,7 @@ export function renderSixMonthChart(canvas, monthlySeries = []) {
       },
       plugins: {
         legend: {
-          labels: { color: '#CBD5E1', boxWidth: 10, boxHeight: 10, usePointStyle: true }
+          labels: { color: themeColors.legendColor, boxWidth: 10, boxHeight: 10, usePointStyle: true }
         },
         tooltip: {
           ...TOOLTIP_STYLE,
@@ -244,6 +255,7 @@ export function renderCategoryTrendChart(canvas, categoryTrend = { labels: [], s
   if (!Chart || !canvas) return;
   destroyExisting(canvas);
 
+  const themeColors = getChartThemeColors();
   const labels = Array.isArray(categoryTrend && categoryTrend.labels) ? categoryTrend.labels : [];
   const series = Array.isArray(categoryTrend && categoryTrend.series) ? categoryTrend.series : [];
   const datasets = series.length
@@ -281,14 +293,14 @@ export function renderCategoryTrendChart(canvas, categoryTrend = { labels: [], s
       scales: {
         x: {
           grid: { display: false },
-          ticks: { color: getChartThemeColors().tickColor, font: { size: 11 } }
+          ticks: { color: themeColors.tickColor, font: { size: 11 } }
         },
         y: {
           beginAtZero: true,
-          grid: { color: getChartThemeColors().gridColor },
+          grid: { color: themeColors.gridColor },
           border: { display: false },
           ticks: {
-            color: '#64748B',
+            color: themeColors.tickColor,
             font: { size: 11 },
             callback: (v) => (v >= 1000 ? `$${(v / 1000).toFixed(1)}k` : `$${v}`)
           }
@@ -297,7 +309,7 @@ export function renderCategoryTrendChart(canvas, categoryTrend = { labels: [], s
       plugins: {
         legend: {
           display: true,
-          labels: { color: '#CBD5E1', boxWidth: 10, boxHeight: 10, usePointStyle: true }
+          labels: { color: themeColors.legendColor, boxWidth: 10, boxHeight: 10, usePointStyle: true }
         },
         tooltip: {
           ...TOOLTIP_STYLE,
@@ -317,6 +329,7 @@ export function renderPaymentMethodChart(canvas, paymentBreakdown = [], mode = '
   if (!Chart || !canvas) return;
   destroyExisting(canvas);
 
+  const themeColors = getChartThemeColors();
   const items = paymentBreakdown.length
     ? paymentBreakdown
     : [{ method: '暫無支出', label: '暫無支出', source: 'manual', amount: 0, pct: 0 }];
@@ -346,17 +359,17 @@ export function renderPaymentMethodChart(canvas, paymentBreakdown = [], mode = '
       scales: {
         x: {
           beginAtZero: true,
-          grid: { color: getChartThemeColors().gridColor },
+          grid: { color: themeColors.gridColor },
           border: { display: false },
           ticks: {
-            color: '#64748B',
+            color: themeColors.tickColor,
             font: { size: 11 },
             callback: (v) => (v >= 1000 ? `$${(v / 1000).toFixed(1)}k` : `$${v}`)
           }
         },
         y: {
           grid: { display: false },
-          ticks: { color: getChartThemeColors().labelColor, font: { size: 12 } }
+          ticks: { color: themeColors.labelColor, font: { size: 12 } }
         }
       },
       plugins: {

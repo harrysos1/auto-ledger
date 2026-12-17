@@ -11,6 +11,12 @@
   --text-primary: #F8FAFC;
   --text-secondary: #94A3B8;
   --text-muted: #64748B;
+  --text-indigo: #C7D2FE;
+  --text-emerald: #34D399;
+  --text-amber: #FBBF24;
+  --text-rose: #FDA4AF;
+  --text-sky: #38BDF8;
+  --text-amber-soft: #FCD34D;
 
   --accent-emerald: #10B981;
   --accent-emerald-soft: rgba(16, 185, 129, 0.14);
@@ -46,6 +52,12 @@
   --text-primary: #0F172A;
   --text-secondary: #475569;
   --text-muted: #64748B;
+  --text-indigo: #4338CA;
+  --text-emerald: #047857;
+  --text-amber: #B45309;
+  --text-rose: #BE123C;
+  --text-sky: #0369A1;
+  --text-amber-soft: #92400E;
 
   --shadow-card: 0 14px 36px -14px rgba(15, 23, 42, 0.12);
   --shadow-glow: 0 0 32px -10px rgba(16, 185, 129, 0.22);
@@ -2691,7 +2703,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .privacy-controls { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border-subtle); }
 .privacy-controls p { flex-basis: 100%; margin: 0; color: var(--text-muted); line-height: 1.6; }
 .privacy-controls label { display: flex; align-items: center; gap: 9px; min-height: 44px; }
-body.privacy-mode .num, body.privacy-mode .tx-merchant, body.privacy-mode .hero-amount, body.privacy-mode .cashflow-safe, body.privacy-mode .cashflow-projection-value { filter: blur(7px); user-select: none; }
+body.privacy-mode .num,
+body.privacy-mode .tx-merchant,
+body.privacy-mode .hero-amount,
+body.privacy-mode .cashflow-safe,
+body.privacy-mode .cashflow-projection-value,
+body.privacy-mode .chart-wrap canvas,
+body.privacy-mode .chart-box canvas,
+body.privacy-mode .donut-canvas-wrap canvas,
+body.privacy-mode .insight-item,
+body.privacy-mode .insight-card .collapsible-summary,
+body.privacy-mode .insight-text { filter: blur(7px); user-select: none; }
 .privacy-blur-overlay { position: fixed; inset: 0; z-index: 10000; display: none; place-items: center; background: rgba(2, 6, 23, 0.72); backdrop-filter: blur(22px); color: white; font-weight: 800; font-size: 24px; }
 .privacy-blur-overlay.open { display: grid; }
 
@@ -2713,7 +2735,7 @@ body.privacy-mode .num, body.privacy-mode .tx-merchant, body.privacy-mode .hero-
 .hero-safe-meta { color: var(--text-muted); font-size: 11.5px; margin-bottom: 8px; line-height: 1.5; }
 .review-banner { padding: 10px 16px; margin-bottom: 14px; }
 .review-banner-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.review-banner-list-btn { border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
+.review-banner-list-btn { border-color: rgba(245, 158, 11, 0.45); color: var(--text-amber-soft); }
 .overview-primary-grid { margin-bottom: 14px; align-items: start; }
 .overview-secondary-stack { display: flex; flex-direction: column; gap: 12px; }
 .compact-secondary-card { padding: 16px 20px; }

@@ -63,7 +63,10 @@ export const SPECIAL_CATEGORIES = {
 };
 
 function hexToRgba(hex, alpha = 0.14) {
-  const clean = String(hex || '').replace('#', '').trim();
+  let clean = String(hex || '').replace('#', '').trim();
+  if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+    clean = clean.split('').map((c) => c + c).join('');
+  }
   if (/^[0-9a-fA-F]{6}$/.test(clean)) {
     const r = parseInt(clean.slice(0, 2), 16);
     const g = parseInt(clean.slice(2, 4), 16);
@@ -75,16 +78,18 @@ function hexToRgba(hex, alpha = 0.14) {
 
 function hydrateCategoryEntry(item, index = 0) {
   const lbl = String((item && (item.label || item.id)) || '').trim();
-  const iconKey = String((item && item.icon_key) || 'dots').trim();
-  const color = String((item && item.color) || '#94A3B8').trim();
+  const rawIconKey = String((item && item.icon_key) || 'dots').trim();
+  const safeIconKey = Object.prototype.hasOwnProperty.call(CATEGORY_ICONS, rawIconKey) ? rawIconKey : 'dots';
+  const rawColor = String((item && item.color) || '#94A3B8').trim();
+  const color = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(rawColor) ? rawColor : '#94A3B8';
   const isOther = lbl === '其他';
   return {
     id: String((item && item.id) || lbl).trim() || lbl,
     label: lbl,
     color,
     bg: hexToRgba(color, 0.14),
-    icon_key: CATEGORY_ICONS[iconKey] ? iconKey : 'dots',
-    icon: (item && item.icon) || CATEGORY_ICONS[iconKey] || CATEGORY_ICONS.dots,
+    icon_key: safeIconKey,
+    icon: CATEGORY_ICONS[safeIconKey],
     sort_order: Number(item && item.sort_order) || (index + 1),
     active: isOther ? true : (!item || (item.active !== false && String(item.active).toLowerCase() !== 'false'))
   };

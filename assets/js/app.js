@@ -20,6 +20,7 @@ import {
   state,
   updateTopbarChrome
 } from './state.js';
+import { destroyAllCharts } from './charts.js';
 import { renderOverview } from './views/overview.js';
 import { renderLedger } from './views/ledger.js';
 import { renderAnalytics } from './views/analytics.js';
@@ -27,6 +28,7 @@ import { renderSettings } from './views/settings.js';
 import { closeConfirmModal, closeModal, openQuickAddModal } from './components/modals.js';
 
 function renderCurrentView() {
+  destroyAllCharts();
   const root = document.getElementById('view-root');
   if (state.view === 'overview') renderOverview(root);
   else if (state.view === 'ledger') renderLedger(root);
@@ -96,7 +98,10 @@ function renderLiveLoadingSkeleton() {
     </div>`;
 }
 
+let loadSeq = 0;
+
 async function loadInitialData(options = {}) {
+  const mySeq = ++loadSeq;
   const cacheFirst = Boolean(options && options.cacheFirst);
   const cfg = getStoredConfig();
   const isLiveConfig = cfg.mode === 'live' && Boolean(cfg.gasUrl);
@@ -125,11 +130,21 @@ async function loadInitialData(options = {}) {
 
   try {
     const data = await LedgerApi.bootstrap();
+    if (mySeq !== loadSeq) return;
+    const latestCfg = getStoredConfig();
+    const latestMode = latestCfg.mode === 'live' && Boolean(latestCfg.gasUrl) ? 'live' : 'demo';
+    if (latestMode !== nextMode) return;
     state.isBootstrapping = false;
     state.isRefreshing = false;
-    applyBootstrapData(data, { showCleanupToasts: true });
+    if (data.offlineFallback && renderedCachedStartup) {
+      state.outbox = data.outbox || state.outbox;
+      updateTopbarChrome();
+    } else {
+      applyBootstrapData(data, { showCleanupToasts: true });
+    }
     if (state.outbox.length && navigator.onLine) {
       LedgerApi.flushOutbox().then(async (res) => {
+        if (mySeq !== loadSeq) return;
         state.outbox = res.outbox || [];
         if (res.synced) { showToast(`已同步 ${res.synced} 項離線操作`); await loadInitialData(); }
         else if (state.outbox.some((item) => item.status === 'conflict')) showToast('離線操作有衝突，請到設定處理', 'error');
@@ -144,6 +159,7 @@ async function loadInitialData(options = {}) {
       );
     }
   } catch (err) {
+    if (mySeq !== loadSeq) return;
     state.isBootstrapping = false;
     state.isRefreshing = false;
     updateTopbarChrome();
@@ -228,10 +244,11 @@ async function handleManualSync() {
 }
 
 let isPinLocked = false;
+let activePinPromise = null;
 let lastActivityAt = Date.now();
 let hiddenAt = 0;
 function initPinGate(force = false) {
-  if (isPinLocked && !force) return Promise.resolve();
+  if (isPinLocked && !force) return activePinPromise || Promise.resolve();
   const cfg = getStoredConfig();
   if (!cfg.pinHash) return Promise.resolve();
 
@@ -245,7 +262,9 @@ function initPinGate(force = false) {
   isPinLocked = true;
   setTimeout(() => input.focus(), 40);
 
-  return new Promise((resolve) => {
+  if (activePinPromise) return activePinPromise;
+
+  activePinPromise = new Promise((resolve) => {
     const attemptUnlock = async () => {
       const hashed = await hashPin(input.value.trim());
       if (hashed === cfg.pinHash) {
@@ -253,6 +272,7 @@ function initPinGate(force = false) {
         input.removeEventListener('keydown', onKeyDown);
         overlay.classList.remove('open');
         isPinLocked = false;
+        activePinPromise = null;
         lastActivityAt = Date.now();
         errEl.textContent = '';
         resolve();
@@ -269,6 +289,7 @@ function initPinGate(force = false) {
     unlockBtn.addEventListener('click', attemptUnlock);
     input.addEventListener('keydown', onKeyDown);
   });
+  return activePinPromise;
 }
 
 function registerServiceWorker() {
@@ -343,8 +364,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     if (overlay) overlay.classList.remove('open');
     const awayMs = hiddenAt ? Date.now() - hiddenAt : 0;
-    if (state.autoLockMinutes && getStoredConfig().pinHash && awayMs >= state.autoLockMinutes * 60000) await initPinGate(true);
-    lastActivityAt = Date.now();
+    hiddenAt = 0;
+    const idleMs = Math.max(awayMs, Date.now() - lastActivityAt);
+    if (state.autoLockMinutes && getStoredConfig().pinHash && idleMs >= state.autoLockMinutes * 60000) {
+      await initPinGate(true);
+    }
   });
   window.addEventListener('online', async () => {
     if (!state.outbox || !state.outbox.length) return;

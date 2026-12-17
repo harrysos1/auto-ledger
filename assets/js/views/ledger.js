@@ -518,7 +518,7 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
           return `
           <div class="tx-day-group">
             <div class="tx-day-header">
-              <span>${dateStr}</span>
+              <span>${escapeHtml(dateStr)}</span>
               <span class="num">${dayExpense > 0 ? `當日支出 ${formatHKD(dayExpense)}` : ''}</span>
             </div>
             <div class="tx-list">
@@ -620,7 +620,7 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
                       </div>
                       ${
                         canQuickSettle
-                          ? `<button class="btn btn-sm" data-quick-settle="${escapeHtml(t.id)}" type="button" style="border-color:rgba(16,185,129,0.4);color:#34D399;padding:4px 8px;font-size:11px;">結算 AA</button>`
+                          ? `<button class="btn btn-sm" data-quick-settle="${escapeHtml(t.id)}" type="button" style="border-color:rgba(16,185,129,0.4);color:var(--text-emerald);padding:4px 8px;font-size:11px;">結算 AA</button>`
                           : ''
                       }
                       ${
@@ -851,7 +851,7 @@ function bindTxRowClicks(root = document.getElementById('view-root')) {
       if (finalDx > 64) {
         if (tx.status === 'needs_review' && !isPendingOctopusAmount(tx)) {
           try {
-            const res = await LedgerApi.updateTransaction(tx.id, { status: 'verified' }, { learnRule: false, auditAction: 'verify_transaction', undoLabel: '復原核對' });
+            const res = await LedgerApi.updateTransaction(tx.id, { status: 'verified' }, { learnRule: false, auditAction: 'verify_transaction', undoLabel: '復原核對' }, state.fxRates);
             const updated = res.transaction || res;
             const i = state.transactions.findIndex((x) => x.id === tx.id);
             if (i !== -1) state.transactions[i] = updated || { ...tx, status: 'verified' };

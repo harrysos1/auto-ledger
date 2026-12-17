@@ -1,4 +1,4 @@
-const CACHE_NAME = 'auto-ledger-v28';
+const CACHE_NAME = 'auto-ledger-v29';
 const STATIC_ASSETS = [
   './',
   './index.html',
@@ -63,7 +63,14 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => caches.match(request))
+        .catch(async () => {
+          const hit = await caches.match(request, { ignoreSearch: true });
+          if (hit) return hit;
+          if (request.mode === 'navigate') {
+            return caches.match('./index.html', { ignoreSearch: true });
+          }
+          return undefined;
+        })
     );
   }
 });

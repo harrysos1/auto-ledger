@@ -2082,7 +2082,7 @@ function planCsvImport(records, mapping, existingTransactions, options) {
       category: type === 'income' ? '收入' : type === 'transfer' ? '內部轉帳' : type === 'investment' ? '投資儲蓄' : (get('category') || '其他'),
       amount_orig: roundMoney_(amountOrig || amountHkd),
       currency: currency,
-      fx_rate: currency === 'HKD' || !amountOrig ? 1 : roundMoney_(amountHkd / amountOrig),
+      fx_rate: currency === 'HKD' || !amountOrig ? 1 : Math.round((amountHkd / amountOrig) * 100000) / 100000,
       amount_hkd: amountHkd,
       recovered_hkd: recovered,
       my_share_hkd: roundMoney_(amountHkd - recovered),
@@ -2781,6 +2781,9 @@ function computeCashFlowForecast(input) {
   var expenseMtd = 0;
   var investmentMtd = 0;
   var variableMtd = 0;
+  var futureLoggedSameMonthIncome = 0;
+  var futureLoggedSameMonthExpense = 0;
+  var futureLoggedSameMonthInvestment = 0;
   var pendingAa = 0;
   var oldestPendingAa = null;
   transactions.forEach(function (tx) {
@@ -2790,13 +2793,20 @@ function computeCashFlowForecast(input) {
       pendingAa += pending;
       if (!oldestPendingAa || date < String(oldestPendingAa.date || '')) oldestPendingAa = tx;
     }
-    if (date.indexOf(yearMonth) !== 0 || date > referenceDate) return;
+    if (date.indexOf(yearMonth) !== 0) return;
+    if (date > referenceDate) {
+      if (tx.type === 'income') futureLoggedSameMonthIncome += Math.abs(Number(tx.amount_hkd) || 0);
+      else if (tx.type === 'investment') futureLoggedSameMonthInvestment += Math.abs(personalNetHkd(tx));
+      else if (tx.type === 'expense' || tx.type === 'refund') futureLoggedSameMonthExpense += spendContributionHkd(tx);
+      return;
+    }
     if (tx.type === 'income') incomeReceived += Math.abs(Number(tx.amount_hkd) || 0);
     else if (tx.type === 'investment') investmentMtd += Math.abs(personalNetHkd(tx));
     else if (tx.type === 'expense' || tx.type === 'refund') {
       var contribution = spendContributionHkd(tx);
       expenseMtd += contribution;
-      var isRecurringTx = tx.source === 'recurring' || String(tx.source_ref || '').indexOf('recurring:') === 0;
+      var srcRef = String(tx.source_ref || '');
+      var isRecurringTx = tx.source === 'recurring' || srcRef.indexOf('recurring_') === 0 || srcRef.indexOf('recurring:') === 0;
       if (!isRecurringTx && Math.abs(contribution) < 5000) variableMtd += contribution;
     }
   });
@@ -2804,6 +2814,9 @@ function computeCashFlowForecast(input) {
   expenseMtd = roundMoney_(Math.max(0, expenseMtd));
   investmentMtd = roundMoney_(investmentMtd);
   variableMtd = roundMoney_(Math.max(0, variableMtd));
+  futureLoggedSameMonthIncome = roundMoney_(futureLoggedSameMonthIncome);
+  futureLoggedSameMonthExpense = roundMoney_(Math.max(0, futureLoggedSameMonthExpense));
+  futureLoggedSameMonthInvestment = roundMoney_(futureLoggedSameMonthInvestment);
   pendingAa = roundMoney_(pendingAa);
 
   var expectedRemainingIncome = 0;
@@ -2876,9 +2889,17 @@ function computeCashFlowForecast(input) {
   });
 
   var budgetPace = computeBudgetPace(transactions, budgets, referenceDate);
-  var totalBudget = roundMoney_(budgetPace.reduce(function (sum, item) { return sum + item.limit; }, 0));
-  var budgetSpent = roundMoney_(budgetPace.reduce(function (sum, item) { return sum + item.spent; }, 0));
-  var budgetHeadroom = roundMoney_(totalBudget - budgetSpent - remainingRecurringExpense);
+  var budgetedItems = budgetPace.filter(function (item) { return item.limit > 0; });
+  var budgetedCategoryMap = {};
+  budgetedItems.forEach(function (item) { budgetedCategoryMap[item.category] = true; });
+  var remainingBudgetedRecurringExpense = 0;
+  Object.keys(recurringCategoryRemaining).forEach(function (cat) {
+    if (budgetedCategoryMap[cat]) remainingBudgetedRecurringExpense += recurringCategoryRemaining[cat];
+  });
+  remainingBudgetedRecurringExpense = roundMoney_(remainingBudgetedRecurringExpense);
+  var totalBudget = roundMoney_(budgetedItems.reduce(function (sum, item) { return sum + item.limit; }, 0));
+  var budgetSpent = roundMoney_(budgetedItems.reduce(function (sum, item) { return sum + item.spent; }, 0));
+  var budgetHeadroom = roundMoney_(totalBudget - budgetSpent - remainingBudgetedRecurringExpense);
   var budgetRemainingForVariable = Math.max(0, budgetHeadroom);
 
   var variableEstimates = [];
@@ -2899,7 +2920,8 @@ function computeCashFlowForecast(input) {
       var day = Number(date.slice(8, 10));
       if (day < histStartDay) return;
       if (tx.type !== 'expense' && tx.type !== 'refund') return;
-      if (tx.source === 'recurring' || String(tx.source_ref || '').indexOf('recurring:') === 0) return;
+      var histSrcRef = String(tx.source_ref || '');
+      if (tx.source === 'recurring' || histSrcRef.indexOf('recurring_') === 0 || histSrcRef.indexOf('recurring:') === 0) return;
       var contribution = spendContributionHkd(tx);
       if (Math.abs(contribution) >= 5000) return;
       histTotal += contribution;
@@ -2916,11 +2938,11 @@ function computeCashFlowForecast(input) {
   if (variableLow > variableForecast) variableLow = variableForecast;
   if (variableHigh < variableForecast) variableHigh = variableForecast;
 
-  var projectedExpense = roundMoney_(expenseMtd + remainingRecurringExpense + variableForecast);
-  var projectedExpenseLow = roundMoney_(expenseMtd + remainingRecurringExpense + variableLow);
-  var projectedExpenseHigh = roundMoney_(expenseMtd + remainingRecurringExpense + variableHigh);
-  var projectedIncome = roundMoney_(incomeReceived + expectedRemainingIncome);
-  var projectedInvestment = roundMoney_(investmentMtd + remainingRecurringInvestment);
+  var projectedExpense = roundMoney_(Math.max(0, expenseMtd + futureLoggedSameMonthExpense + remainingRecurringExpense + variableForecast));
+  var projectedExpenseLow = roundMoney_(Math.max(0, expenseMtd + futureLoggedSameMonthExpense + remainingRecurringExpense + variableLow));
+  var projectedExpenseHigh = roundMoney_(Math.max(0, expenseMtd + futureLoggedSameMonthExpense + remainingRecurringExpense + variableHigh));
+  var projectedIncome = roundMoney_(incomeReceived + futureLoggedSameMonthIncome + expectedRemainingIncome);
+  var projectedInvestment = roundMoney_(investmentMtd + futureLoggedSameMonthInvestment + remainingRecurringInvestment);
   var taxCfg = normalizeTaxReserveConfig(opts.taxReserve);
   var estimatedTax = 0;
   if (projectedIncome > 0 && taxCfg.mode === 'rate') estimatedTax = roundMoney_(projectedIncome * taxCfg.value / 100);
@@ -2931,7 +2953,7 @@ function computeCashFlowForecast(input) {
 
   var targetSavingsRate = Math.max(0, Math.min(80, Number(opts.targetSavingsRate) || 20));
   var incomeBasedSafe = roundMoney_(
-    projectedIncome - estimatedTax - expenseMtd - remainingRecurringExpense -
+    projectedIncome - estimatedTax - expenseMtd - futureLoggedSameMonthExpense - remainingRecurringExpense -
     projectedInvestment - (projectedIncome * targetSavingsRate / 100)
   );
   var safeBasis = totalBudget > 0 ? 'budget' : 'income_target';
@@ -3167,6 +3189,13 @@ function computeStatementSummary(statement, transactions, accounts, referenceDat
   var account = accountList.filter(function (acc) {
     return String(acc.id || acc.name) === String(stmt.account_id);
   })[0] || null;
+  var activePool = accountList.filter(function (acc) {
+    return acc && acc.active !== false && String(acc.active).toLowerCase() !== 'false';
+  });
+  var matchPool = activePool.slice();
+  if (account && !matchPool.some(function (acc) { return String(acc.id || acc.name) === String(account.id || account.name); })) {
+    matchPool.push(account);
+  }
   var grossExpense = 0;
   var refunds = 0;
   var adjustments = 0;
@@ -3177,8 +3206,8 @@ function computeStatementSummary(statement, transactions, accounts, referenceDat
     if (!tx || isDeletedTransaction(tx)) return;
     var date = String(tx.date || '').slice(0, 10);
     if (!date || date < String(stmt.cycle_start_date || '') || date > String(stmt.cycle_end_date || '')) return;
-    var matched = account ? matchAccountForTx(tx, [account]) : null;
-    if (!matched) return;
+    var matched = account ? matchAccountForTx(tx, matchPool) : null;
+    if (!matched || String(matched.id || matched.name) !== String(account.id || account.name)) return;
     var isAdjustment = String(tx.note || '').indexOf('[對帳調整]') !== -1 || tx.source === 'statement_adjustment';
     if (tx.type === 'expense') {
       if (isAdjustment) adjustments += Math.abs(Number(tx.amount_hkd) || 0);
@@ -3187,7 +3216,8 @@ function computeStatementSummary(statement, transactions, accounts, referenceDat
       txCount += 1;
       matchedTransactions.push(tx);
     } else if (tx.type === 'refund') {
-      refunds += Math.abs(Number(tx.amount_hkd) || 0);
+      if (isAdjustment) adjustments -= Math.abs(Number(tx.amount_hkd) || 0);
+      else refunds += Math.abs(Number(tx.amount_hkd) || 0);
       personalNet -= Math.abs(personalNetHkd(tx));
       txCount += 1;
       matchedTransactions.push(tx);
@@ -3275,7 +3305,16 @@ function computeMonthCloseChecklist(input) {
     var occurrence = recurringOccurrenceInMonth_(item, yearMonth);
     return occurrence <= referenceDate && !recurringAlreadyLogged_(item, occurrence, transactions);
   });
-  var budgetPace = computeBudgetPace(transactions, opts.budgets || [], referenceDate);
+  var budgetRefDate = referenceDate;
+  if (yearMonth !== referenceDate.slice(0, 7)) {
+    var ymParts = yearMonth.split('-');
+    var ymY = Number(ymParts[0]);
+    var ymM = Number(ymParts[1]);
+    if (ymY && ymM >= 1 && ymM <= 12) {
+      budgetRefDate = clampDayYmd_(ymY, ymM, daysInMonthUtc_(ymY, ymM));
+    }
+  }
+  var budgetPace = computeBudgetPace(transactions, opts.budgets || [], budgetRefDate);
   var overBudget = budgetPace.filter(function (item) { return item.budgetPct >= 100; });
   var lastBackupAt = String(opts.lastBackupAt || '');
   var backupAgeDays = lastBackupAt ? Math.floor((Date.now() - new Date(lastBackupAt).getTime()) / 86400000) : null;
@@ -3570,6 +3609,96 @@ function ensureColumns_(sheet, requiredHeaders, headerBg) {
 
 let TRUST_FOUNDATION_READY_ = false;
 let TELEGRAM_EVENT_CONTEXT_ = '';
+let SCRIPT_LOCK_DEPTH_ = 0;
+
+function withScriptLock_(fn, timeoutMs) {
+  if (SCRIPT_LOCK_DEPTH_ > 0) return fn();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(timeoutMs || 20000);
+  SCRIPT_LOCK_DEPTH_ += 1;
+  try {
+    return fn();
+  } finally {
+    SCRIPT_LOCK_DEPTH_ -= 1;
+    if (SCRIPT_LOCK_DEPTH_ === 0) lock.releaseLock();
+  }
+}
+
+function tryWithScriptLock_(fn, timeoutMs) {
+  if (SCRIPT_LOCK_DEPTH_ > 0) return { acquired: true, result: fn() };
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(timeoutMs || 5000)) return { acquired: false, result: null };
+  SCRIPT_LOCK_DEPTH_ += 1;
+  try {
+    return { acquired: true, result: fn() };
+  } finally {
+    SCRIPT_LOCK_DEPTH_ -= 1;
+    if (SCRIPT_LOCK_DEPTH_ === 0) lock.releaseLock();
+  }
+}
+
+const TEXT_ONLY_DATE_HEADERS_ = {
+  date: true,
+  last_run_ym: true,
+  cycle_start_date: true,
+  cycle_end_date: true,
+  statement_date: true,
+  due_date: true
+};
+
+const NUMERIC_HEADERS_ = {
+  amount_orig: true,
+  fx_rate: true,
+  amount_hkd: true,
+  my_share_hkd: true,
+  recovered_hkd: true,
+  split_expected_hkd: true,
+  classification_confidence: true,
+  row_version: true,
+  monthly_limit_hkd: true,
+  alert_threshold_pct: true,
+  day_of_month: true,
+  amount: true,
+  statement_day: true,
+  due_day: true,
+  monthly_target_hkd: true,
+  sort_order: true,
+  hit_count: true,
+  added_count: true,
+  merged_count: true,
+  skipped_count: true,
+  duration_ms: true,
+  statement_total_hkd: true,
+  recorded_total_hkd: true,
+  difference_hkd: true
+};
+
+function sanitizeSheetValue_(header, val) {
+  if (val === undefined || val === null) return '';
+  if (typeof val === 'string') {
+    if (!NUMERIC_HEADERS_[header] && /^[=+\-@\t\r]/.test(val)) {
+      return "'" + val;
+    }
+    return val;
+  }
+  return val;
+}
+
+function applyTextFormatsForColumns_(sheet, startRow, numRows, headers) {
+  if (!sheet || !Array.isArray(headers) || numRows <= 0 || startRow < 1) return;
+  for (let c = 0; c < headers.length; c++) {
+    if (TEXT_ONLY_DATE_HEADERS_[headers[c]]) {
+      sheet.getRange(startRow, c + 1, numRows, 1).setNumberFormat('@');
+    }
+  }
+}
+
+function redactSecrets_(text) {
+  return String(text === undefined || text === null ? '' : text)
+    .replace(/([?&](?:key|api[_-]?key|token|access_token)=)[^&\s"'<>]+/gi, '$1***')
+    .replace(/(\/bot)[0-9]+:[A-Za-z0-9_-]+/g, '$1***')
+    .replace(/(token|api[_-]?key|password|pin)\s*[:=]\s*\S+/gi, '$1=***');
+}
 
 function ensureTrustFoundation_() {
   if (TRUST_FOUNDATION_READY_) return;
@@ -3628,9 +3757,7 @@ function sanitizeAutomationDetails_(details) {
     if (typeof input[key] === 'number' || typeof input[key] === 'boolean') {
       out[key] = input[key];
     } else {
-      out[key] = String(input[key])
-        .replace(/(token|api[_-]?key|password|pin)\s*[:=]\s*\S+/gi, '$1=***')
-        .slice(0, 200);
+      out[key] = redactSecrets_(input[key]).slice(0, 200);
     }
   });
   return out;
@@ -3652,15 +3779,31 @@ function recordAutomationEvent_(event) {
       merged_count: Number(opts.merged_count) || 0,
       skipped_count: Number(opts.skipped_count) || 0,
       duration_ms: Math.max(0, Math.round(Number(opts.duration_ms) || 0)),
-      error_code: String(opts.error_code || '').replace(/(token|api[_-]?key|password|pin)\s*[:=]\s*\S+/gi, '$1=***').slice(0, 200),
+      error_code: redactSecrets_(opts.error_code || '').slice(0, 200),
       details_json: JSON.stringify(sanitizeAutomationDetails_(opts.details || {}))
     };
     appendObject_(SHEETS.AUTOMATION_EVENTS, row);
+    invalidateBootstrapCache_();
     return row;
   } catch (err) {
-    try { console.error('Automation event logging failed:', err.message); } catch (e) {}
+    try { console.error('Automation event logging failed:', redactSecrets_(err && err.message)); } catch (e) {}
     return null;
   }
+}
+
+function pruneAutomationEvents_(maxRows) {
+  const limit = Math.max(50, Math.min(2000, Number(maxRows) || 500));
+  return withScriptLock_(function () {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEETS.AUTOMATION_EVENTS);
+    if (!sheet) return { pruned: 0, remaining: 0 };
+    const lastRow = sheet.getLastRow();
+    const dataRows = Math.max(0, lastRow - 1);
+    if (dataRows <= limit) return { pruned: 0, remaining: dataRows };
+    const excess = dataRows - limit;
+    sheet.deleteRows(2, excess);
+    return { pruned: excess, remaining: limit };
+  }, 15000);
 }
 
 function readRecentObjects_(sheetName, limit) {
@@ -3736,7 +3879,7 @@ function appendAuditRows_(rows) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.AUDIT_LOG);
   const headers = ensureColumns_(sheet, AUDIT_LOG_HEADERS, '#713F12');
   const values = rows.map(function (row) {
-    return headers.map(function (header) { return row[header] !== undefined ? row[header] : ''; });
+    return headers.map(function (header) { return sanitizeSheetValue_(header, row[header]); });
   });
   sheet.getRange(sheet.getLastRow() + 1, 1, values.length, headers.length).setValues(values);
   return rows;
@@ -3812,19 +3955,31 @@ function parseJsonObject_(raw) {
   }
 }
 
-function getAutomationHealthPayload_() {
+function readSettingsMap_() {
+  const rows = readObjects_(SHEETS.SETTINGS);
+  const map = {};
+  for (let i = 0; i < rows.length; i++) {
+    const k = String(rows[i].key || '');
+    if (k) map[k] = rows[i].value;
+  }
+  return map;
+}
+
+function getAutomationHealthPayload_(preloaded) {
   ensureTrustFoundation_();
-  const allTx = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+  const ctx = preloaded || {};
+  const allTx = ctx.transactions || readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
   const events = readRecentObjects_(SHEETS.AUTOMATION_EVENTS, 1000);
+  const lastGmailSync = ctx.settingsMap ? (ctx.settingsMap.last_gmail_sync || '') : getSetting_('last_gmail_sync');
   const health = SharedCore.computeAutomationHealth({
     events: events,
     transactions: allTx,
-    lastGmailSync: getSetting_('last_gmail_sync'),
+    lastGmailSync: lastGmailSync,
     now: new Date().toISOString(),
     mode: 'live'
   });
   const trashCount = allTx.filter(function (tx) { return SharedCore.isDeletedTransaction(tx); }).length;
-  return { health: health, trashCount: trashCount, transactions: allTx };
+  return { health: health, trashCount: trashCount, transactions: allTx, lastSync: lastGmailSync };
 }
 
 function getAutomationHealth_() {
@@ -3833,7 +3988,7 @@ function getAutomationHealth_() {
     ok: true,
     automationHealth: result.health,
     trashCount: result.trashCount,
-    lastSync: getSetting_('last_gmail_sync')
+    lastSync: result.lastSync
   };
 }
 
@@ -3897,15 +4052,35 @@ function installTriggers() {
 
 /* ==================== Web App Endpoints ==================== */
 
+const DOGET_ALLOWED_ACTIONS_ = { ping: true };
+
 function doGet(e) {
   try {
     const params = (e && e.parameter) || {};
-    const action = params.action || 'ping';
+    const action = String(params.action || 'ping');
+    if (!DOGET_ALLOWED_ACTIONS_[action]) {
+      return jsonResponse_({ ok: false, error: '此操作必須使用 POST 請求' });
+    }
     const tokenScope = verifyToken_(params.token, action);
     return jsonResponse_(routeAction_(action, params, tokenScope));
   } catch (err) {
-    return jsonResponse_({ ok: false, error: err.message });
+    return jsonResponse_({ ok: false, error: redactSecrets_(err && err.message) });
   }
+}
+
+function sanitizeLogObject_(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  const out = Object.assign({}, obj);
+  if (out.token) out.token = '***';
+  if (out.botToken) out.botToken = '***';
+  if (out.chatId) out.chatId = '***';
+  if (out.imageBase64) out.imageBase64 = '<base64:' + String(out.imageBase64).length + '>';
+  if (out.backup !== undefined) out.backup = '<redacted:backup>';
+  if (out.csvText !== undefined) out.csvText = '<redacted:csv:' + String(out.csvText).length + '>';
+  if (out.raw_text !== undefined) out.raw_text = '<redacted:raw_text:' + String(out.raw_text).length + '>';
+  if (out.sms !== undefined) out.sms = '<redacted:sms:' + String(out.sms).length + '>';
+  if (out.text !== undefined) out.text = '<redacted:text:' + String(out.text).length + '>';
+  return out;
 }
 
 function doPost(e) {
@@ -3913,17 +4088,9 @@ function doPost(e) {
     const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
     const body = JSON.parse(raw);
     const safePayload = (body.payload && typeof body.payload === 'object')
-      ? Object.assign({}, body.payload, {
-          botToken: body.payload.botToken ? '***' : '',
-          imageBase64: body.payload.imageBase64 ? ('<base64:' + String(body.payload.imageBase64).length + '>') : ''
-        })
+      ? sanitizeLogObject_(body.payload)
       : body.payload;
-    const safeLog = Object.assign({}, body, {
-      token: body.token ? '***' : '',
-      botToken: body.botToken ? '***' : '',
-      imageBase64: body.imageBase64 ? ('<base64:' + String(body.imageBase64).length + '>') : '',
-      payload: safePayload
-    });
+    const safeLog = Object.assign(sanitizeLogObject_(body), { payload: safePayload });
     console.log('doPost received:', JSON.stringify(safeLog));
     const action = body.action || 'ingest';
     const tokenScope = verifyToken_(body.token, action);
@@ -3932,8 +4099,9 @@ function doPost(e) {
     console.log('doPost result:', JSON.stringify({ ok: result.ok, action: result.action, skipped: result.skipped, reason: result.reason }));
     return jsonResponse_(result);
   } catch (err) {
-    console.error('doPost error:', err.message);
-    return jsonResponse_({ ok: false, error: err.message });
+    const safeErr = redactSecrets_(err && err.message);
+    console.error('doPost error:', safeErr);
+    return jsonResponse_({ ok: false, error: safeErr });
   }
 }
 
@@ -3977,17 +4145,34 @@ function defaultBootstrapSince_() {
   return targetYear + '-' + ('0' + targetMonth).slice(-2) + '-01';
 }
 
-function getBootstrapCache_(cacheKey) {
+function getBootstrapCacheVersion_() {
   try {
     const cache = CacheService.getScriptCache();
-    const ver = cache.get('boot_v');
+    let ver = cache.get('boot_v');
+    if (!ver) {
+      ver = Utilities.getUuid().slice(0, 8) + '_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+      cache.put('boot_v', ver, BOOTSTRAP_VER_TTL);
+    }
+    return ver;
+  } catch (e) {
+    return '';
+  }
+}
+
+function getBootstrapCache_(cacheKey, expectedVer) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const ver = expectedVer || cache.get('boot_v');
     if (!ver) return null;
     const prefix = 'boot_m65_' + ver + '_' + cacheKey + '_';
     const count = Number(cache.get(prefix + 'n')) || 0;
-    if (count <= 0) return null;
+    if (count <= 0 || count > 25) return null;
+    const keys = [];
+    for (let i = 0; i < count; i++) keys.push(prefix + i);
+    const map = cache.getAll(keys);
     const parts = [];
     for (let i = 0; i < count; i++) {
-      const chunk = cache.get(prefix + i);
+      const chunk = map[prefix + i];
       if (chunk === null || chunk === undefined) return null;
       parts.push(chunk);
     }
@@ -3997,13 +4182,16 @@ function getBootstrapCache_(cacheKey) {
   }
 }
 
-function setBootstrapCache_(cacheKey, obj) {
+function setBootstrapCache_(cacheKey, obj, expectedVer) {
   try {
     const cache = CacheService.getScriptCache();
-    let ver = cache.get('boot_v');
+    let ver = expectedVer || cache.get('boot_v');
     if (!ver) {
-      ver = Utilities.getUuid().slice(0, 8) + '_' + Date.now();
+      ver = Utilities.getUuid().slice(0, 8) + '_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
       cache.put('boot_v', ver, BOOTSTRAP_VER_TTL);
+    } else if (cache.get('boot_v') !== ver) {
+      // A concurrent mutation invalidated boot_v while this payload was being built; skip caching stale data.
+      return;
     }
     const raw = JSON.stringify(obj);
     const chunks = [];
@@ -4012,10 +4200,13 @@ function setBootstrapCache_(cacheKey, obj) {
     }
     if (!chunks.length || chunks.length > 25) return;
     const prefix = 'boot_m65_' + ver + '_' + cacheKey + '_';
+    const entries = {};
     for (let i = 0; i < chunks.length; i++) {
-      cache.put(prefix + i, chunks[i], BOOTSTRAP_CACHE_TTL);
+      entries[prefix + i] = chunks[i];
     }
-    cache.put(prefix + 'n', String(chunks.length), BOOTSTRAP_CACHE_TTL);
+    entries[prefix + 'n'] = String(chunks.length);
+    if (cache.get('boot_v') !== ver) return;
+    cache.putAll(entries, BOOTSTRAP_CACHE_TTL);
   } catch (e) {}
 }
 
@@ -4027,8 +4218,8 @@ function invalidateBootstrapCache_() {
   } catch (e) {}
 }
 
-function getTaxReserveConfig_() {
-  const raw = getSetting_('tax_reserve_json');
+function getTaxReserveConfig_(settingsMap) {
+  const raw = settingsMap ? settingsMap.tax_reserve_json : getSetting_('tax_reserve_json');
   if (!raw) return { mode: 'none', value: 0 };
   try {
     return SharedCore.normalizeTaxReserveConfig(JSON.parse(raw));
@@ -4037,27 +4228,76 @@ function getTaxReserveConfig_() {
   }
 }
 
+function refreshCachedAutomationHealth_(health, lastGmailSync) {
+  if (!health || !Array.isArray(health.sources)) return health;
+  const nowMs = Date.now();
+  const gmailIso = lastGmailSync ? String(lastGmailSync) : '';
+  const gmailMs = gmailIso ? new Date(gmailIso).getTime() : 0;
+  const nextSources = health.sources.map(function (src) {
+    if (!src || src.source !== 'gmail') return src;
+    const copy = Object.assign({}, src);
+    const prevSuccessMs = copy.lastSuccessAt ? new Date(copy.lastSuccessAt).getTime() : 0;
+    const prevSeenMs = copy.lastSeenAt ? new Date(copy.lastSeenAt).getTime() : 0;
+    const prevFailureMs = copy.lastFailureAt ? new Date(copy.lastFailureAt).getTime() : 0;
+    const effectiveSuccessMs = Math.max(isNaN(prevSuccessMs) ? 0 : prevSuccessMs, isNaN(gmailMs) ? 0 : gmailMs);
+    const effectiveSeenMs = Math.max(isNaN(prevSeenMs) ? 0 : prevSeenMs, effectiveSuccessMs);
+    const successAgeMin = effectiveSuccessMs ? (nowMs - effectiveSuccessMs) / 60000 : Infinity;
+    const failedAfterSuccess = prevFailureMs > 0 && prevFailureMs > effectiveSuccessMs;
+    if (!effectiveSuccessMs) {
+      copy.status = prevFailureMs ? 'error' : 'unknown';
+      copy.message = prevFailureMs ? 'Gmail 同步曾失敗，尚未有成功紀錄' : '尚未有 Gmail 成功同步紀錄';
+    } else if (successAgeMin > 120) {
+      copy.status = 'error';
+      copy.message = 'Gmail 已超過 2 小時未成功同步';
+    } else if (successAgeMin > 30 || failedAfterSuccess) {
+      copy.status = 'warning';
+      copy.message = failedAfterSuccess ? 'Gmail 最近一次同步失敗' : 'Gmail 已超過 30 分鐘未成功同步';
+    } else {
+      copy.status = 'healthy';
+      copy.message = 'Gmail 同步正常';
+    }
+    if (effectiveSuccessMs) copy.lastSuccessAt = formatTimestampHkt_(new Date(effectiveSuccessMs));
+    if (effectiveSeenMs) copy.lastSeenAt = formatTimestampHkt_(new Date(effectiveSeenMs));
+    return copy;
+  });
+  let overallStatus = 'healthy';
+  const gmailBucket = nextSources.filter(function (s) { return s.source === 'gmail'; })[0];
+  const recurringBucket = nextSources.filter(function (s) { return s.source === 'recurring'; })[0];
+  if (nextSources.some(function (s) { return s.status === 'error'; })) overallStatus = 'error';
+  else if (nextSources.some(function (s) { return s.status === 'warning'; })) overallStatus = 'warning';
+  else if ((gmailBucket && gmailBucket.status === 'unknown') || (recurringBucket && recurringBucket.status === 'unknown')) overallStatus = 'unknown';
+  return Object.assign({}, health, {
+    generatedAt: formatTimestampHkt_(new Date(nowMs)),
+    sources: nextSources,
+    overallStatus: overallStatus
+  });
+}
+
 function buildBootstrapPayload_(payload) {
   ensureTrustFoundation_();
-  const recurringDuplicateCleanup = runRecurringDuplicateCleanup20261213_('bootstrap');
-  const octopusJourneyEntryCleanup = runOctopusJourneyEntryCleanup20261216_('bootstrap');
-  const octopusExitBalanceCorrection = runOctopusExitBalanceCorrection20261216_('bootstrap');
-  const octopusAccessTapCleanup = runOctopusAccessTapCleanup20261217_('bootstrap');
+  let settingsMap = readSettingsMap_();
+  const recurringDuplicateCleanup = runRecurringDuplicateCleanup20261213_('bootstrap', settingsMap);
+  const octopusJourneyEntryCleanup = runOctopusJourneyEntryCleanup20261216_('bootstrap', settingsMap);
+  const octopusExitBalanceCorrection = runOctopusExitBalanceCorrection20261216_('bootstrap', settingsMap);
+  const octopusAccessTapCleanup = runOctopusAccessTapCleanup20261217_('bootstrap', settingsMap);
+  if (
+    !recurringDuplicateCleanup.alreadyDone ||
+    !octopusJourneyEntryCleanup.alreadyDone ||
+    !octopusExitBalanceCorrection.alreadyDone ||
+    !octopusAccessTapCleanup.alreadyDone
+  ) {
+    settingsMap = readSettingsMap_();
+  }
   const opts = payload || {};
   const since = opts.since === 'all'
     ? ''
     : (opts.since ? String(opts.since).slice(0, 10) : defaultBootstrapSince_());
   const cacheKey = since || 'all';
-  const cached = getBootstrapCache_(cacheKey);
+  const cacheVer = getBootstrapCacheVersion_();
+  const cached = getBootstrapCache_(cacheKey, cacheVer);
   if (cached) {
-    const freshHealth = getAutomationHealthPayload_();
-    cached.automationHealth = freshHealth.health;
-    cached.trashCount = freshHealth.trashCount;
-    cached.lastSync = getSetting_('last_gmail_sync');
-    cached.statements = listStatements_({}).statements;
-    cached.lastBackupAt = getSetting_('last_backup_at');
-    cached.savedViews = getSavedViews_();
-    cached.monthCloseChecks = getMonthCloseChecks_();
+    cached.lastSync = String(settingsMap.last_gmail_sync || '');
+    cached.automationHealth = refreshCachedAutomationHealth_(cached.automationHealth, cached.lastSync);
     cached.capabilities = getCapabilities_();
     cached.recurringDuplicateCleanup = recurringDuplicateCleanup;
     cached.octopusJourneyEntryCleanup = octopusJourneyEntryCleanup;
@@ -4066,8 +4306,10 @@ function buildBootstrapPayload_(payload) {
     return cached;
   }
 
-  const healthPayload = getAutomationHealthPayload_();
-  const allTx = SharedCore.activeTransactions(healthPayload.transactions);
+  const rawAllTx = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+  const accounts = getAccountsList_();
+  const healthPayload = getAutomationHealthPayload_({ transactions: rawAllTx, settingsMap: settingsMap });
+  const allTx = SharedCore.activeTransactions(rawAllTx);
   const filteredTx = since
     ? allTx.filter(function (t) { return !t.date || String(t.date) >= since; })
     : allTx;
@@ -4083,16 +4325,16 @@ function buildBootstrapPayload_(payload) {
     rules: readObjects_(SHEETS.RULES),
     budgets: readObjects_(SHEETS.BUDGETS),
     recurring: readObjects_(SHEETS.RECURRING),
-    accounts: getAccountsList_(),
+    accounts: accounts,
     categories: getCategoriesList_(),
-    defaultTripTag: String(getSetting_('default_trip_tag') || ''),
-    taxReserve: getTaxReserveConfig_(),
+    defaultTripTag: String(settingsMap.default_trip_tag || ''),
+    taxReserve: getTaxReserveConfig_(settingsMap),
     notifications: getNotificationSettingsSummary_(),
-    statements: listStatements_({}).statements,
-    lastBackupAt: getSetting_('last_backup_at'),
-    savedViews: getSavedViews_(),
-    monthCloseChecks: getMonthCloseChecks_(),
-    lastSync: getSetting_('last_gmail_sync'),
+    statements: listStatements_({ preloaded: { transactions: rawAllTx, accounts: accounts } }).statements,
+    lastBackupAt: String(settingsMap.last_backup_at || ''),
+    savedViews: getSavedViews_(settingsMap),
+    monthCloseChecks: getMonthCloseChecks_(settingsMap),
+    lastSync: String(settingsMap.last_gmail_sync || ''),
     fxRates: getFxRatesMap_(),
     capabilities: getCapabilities_(),
     recurringDuplicateCleanup: recurringDuplicateCleanup,
@@ -4100,7 +4342,7 @@ function buildBootstrapPayload_(payload) {
     octopusExitBalanceCorrection: octopusExitBalanceCorrection,
     octopusAccessTapCleanup: octopusAccessTapCleanup
   };
-  setBootstrapCache_(cacheKey, result);
+  setBootstrapCache_(cacheKey, result, cacheVer);
   return result;
 }
 
@@ -4166,20 +4408,24 @@ function routeAction_(action, payload, tokenScope) {
     case 'saveCategories':
       return { ok: true, categories: replaceCategories_(payload.categories || []) };
     case 'saveDefaultTripTag': {
-      const nextTag = SharedCore.normalizeTagsString((payload && payload.tag) || '');
-      const ss = SpreadsheetApp.getActiveSpreadsheet();
-      ensureSheet_(ss, SHEETS.SETTINGS, ['key', 'value'], '#1E293B');
-      setSetting_('default_trip_tag', nextTag);
-      invalidateBootstrapCache_();
-      return { ok: true, defaultTripTag: nextTag };
+      return withScriptLock_(function () {
+        const nextTag = SharedCore.normalizeTagsString((payload && payload.tag) || '');
+        const ss = SpreadsheetApp.getActiveSpreadsheet();
+        ensureSheet_(ss, SHEETS.SETTINGS, ['key', 'value'], '#1E293B');
+        setSetting_('default_trip_tag', nextTag);
+        invalidateBootstrapCache_();
+        return { ok: true, defaultTripTag: nextTag };
+      });
     }
     case 'saveTaxReserve': {
-      const nextCfg = SharedCore.normalizeTaxReserveConfig(payload && payload.taxReserve);
-      const ss = SpreadsheetApp.getActiveSpreadsheet();
-      ensureSheet_(ss, SHEETS.SETTINGS, ['key', 'value'], '#1E293B');
-      setSetting_('tax_reserve_json', JSON.stringify(nextCfg));
-      invalidateBootstrapCache_();
-      return { ok: true, taxReserve: nextCfg };
+      return withScriptLock_(function () {
+        const nextCfg = SharedCore.normalizeTaxReserveConfig(payload && payload.taxReserve);
+        const ss = SpreadsheetApp.getActiveSpreadsheet();
+        ensureSheet_(ss, SHEETS.SETTINGS, ['key', 'value'], '#1E293B');
+        setSetting_('tax_reserve_json', JSON.stringify(nextCfg));
+        invalidateBootstrapCache_();
+        return { ok: true, taxReserve: nextCfg };
+      });
     }
     case 'exportBackup':
       return exportBackup_(payload || {});
@@ -4310,9 +4556,7 @@ function classifyIncomingTransaction_(incoming, statusHint) {
 }
 
 function processIncomingTransactionInternal_(payload) {
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
+  return withScriptLock_(function () {
     payload = payload || {};
     let parsed = null;
     const isWalletNotif =
@@ -4476,8 +4720,13 @@ function processIncomingTransactionInternal_(payload) {
     const allRows = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
     const recentRows = allRows.slice(-120);
 
+    // Ensure incoming ID never collides with an existing transaction ID.
+    if (allRows.some(function (row) { return String(row.id || '') === incoming.id; })) {
+      incoming.id = 'tx_' + Utilities.getUuid().slice(0, 8);
+    }
+
     // Exact source_ref idempotency includes soft-deleted rows, so a repeated
-    // notification can never resurrect a transaction the user deleted.
+    // notification can never resurrect a deleted row or hijack another $0 draft.
     if (incoming.source_ref) {
       const exactRef = allRows.filter(function (row) {
         return row.source_ref && String(row.source_ref) === String(incoming.source_ref);
@@ -4485,7 +4734,7 @@ function processIncomingTransactionInternal_(payload) {
       if (exactRef && SharedCore.isDeletedTransaction(exactRef)) {
         return { ok: true, action: 'skipped', skipped: true, id: exactRef.id, reason: '同一通知對應的帳目已刪除，不會重新建立' };
       }
-      if (exactRef && recentRows.indexOf(exactRef) === -1) {
+      if (exactRef) {
         return { ok: true, action: 'merged', id: exactRef.id, reason: '同一通知已入帳' };
       }
     }
@@ -4533,7 +4782,7 @@ function processIncomingTransactionInternal_(payload) {
             checkAndNotifyBudgetAlert_(upgraded.transaction);
           }
         } catch (notifyErr) {
-          console.error('Telegram upgrade notification error:', notifyErr.message);
+          console.error('Telegram upgrade notification error:', redactSecrets_(notifyErr && notifyErr.message));
         }
         return { ok: true, action: 'upgraded', id: placeholder.id, transaction: upgraded.transaction };
       }
@@ -4586,12 +4835,10 @@ function processIncomingTransactionInternal_(payload) {
       notifyNewTransactionIfEnabled_(incoming);
       checkAndNotifyBudgetAlert_(incoming);
     } catch (notifyErr) {
-      console.error('Telegram notification error:', notifyErr.message);
+      console.error('Telegram notification error:', redactSecrets_(notifyErr && notifyErr.message));
     }
     return { ok: true, action: 'created', transaction: normalizeTransactionForOutput_(incoming) };
-  } finally {
-    lock.releaseLock();
-  }
+  }, 15000);
 }
 
 
@@ -4772,38 +5019,35 @@ function addManualTransactionInternal_(payload) {
 function addManualTransaction_(payload, options) {
   const startedAt = Date.now();
   const source = payload && payload.source === 'recurring' ? 'recurring' : 'manual';
-  const opts = options || {};
-  const lock = opts.alreadyLocked ? null : LockService.getScriptLock();
-  if (lock) lock.waitLock(15000);
-  try {
-    const result = addManualTransactionInternal_(payload || {});
-    const idempotent = Boolean(result && result.idempotent);
-    recordAutomationEvent_({
-      source: source,
-      event_type: idempotent ? 'skipped' : 'created',
-      status: 'success',
-      tx_id: result.transaction && result.transaction.id,
-      source_ref: (payload && payload.source_ref) || '',
-      added_count: idempotent ? 0 : 1,
-      skipped_count: idempotent ? 1 : 0,
-      duration_ms: Date.now() - startedAt,
-      details: { stage: idempotent ? 'idempotent_skip' : (source === 'recurring' ? 'recurring_created' : 'manual_created'), reason: result.reason || '' }
-    });
-    return result;
-  } catch (err) {
-    recordAutomationEvent_({
-      source: source,
-      event_type: 'failed',
-      status: 'failed',
-      source_ref: (payload && payload.source_ref) || '',
-      duration_ms: Date.now() - startedAt,
-      error_code: err.message || 'manual_create_failed',
-      details: { stage: 'manual_create_failed' }
-    });
-    throw err;
-  } finally {
-    if (lock) lock.releaseLock();
-  }
+  return withScriptLock_(function () {
+    try {
+      const result = addManualTransactionInternal_(payload || {});
+      const idempotent = Boolean(result && result.idempotent);
+      recordAutomationEvent_({
+        source: source,
+        event_type: idempotent ? 'skipped' : 'created',
+        status: 'success',
+        tx_id: result.transaction && result.transaction.id,
+        source_ref: (payload && payload.source_ref) || '',
+        added_count: idempotent ? 0 : 1,
+        skipped_count: idempotent ? 1 : 0,
+        duration_ms: Date.now() - startedAt,
+        details: { stage: idempotent ? 'idempotent_skip' : (source === 'recurring' ? 'recurring_created' : 'manual_created'), reason: result.reason || '' }
+      });
+      return result;
+    } catch (err) {
+      recordAutomationEvent_({
+        source: source,
+        event_type: 'failed',
+        status: 'failed',
+        source_ref: (payload && payload.source_ref) || '',
+        duration_ms: Date.now() - startedAt,
+        error_code: redactSecrets_(err && err.message) || 'manual_create_failed',
+        details: { stage: 'manual_create_failed' }
+      });
+      throw err;
+    }
+  }, 15000);
 }
 
 function matchRuleOnly_(merchant, rawText) {
@@ -4923,50 +5167,57 @@ function syncHsbcPaymeEmailsInternal_() {
   if (failed === 0) {
     setSetting_('last_gmail_sync', formatTimestampHkt_(new Date()));
   }
-  invalidateBootstrapCache_();
+  if (added > 0 || merged > 0) {
+    invalidateBootstrapCache_();
+  }
   return { ok: true, added: added, merged: merged, skipped: skipped, failed: failed };
 }
 
 function syncHsbcPaymeEmails() {
   const startedAt = Date.now();
-  recordAutomationEvent_({
-    source: 'gmail',
-    event_type: 'sync_started',
-    status: 'success',
-    details: { stage: 'gmail_sync_started' }
-  });
-  try {
-    const result = syncHsbcPaymeEmailsInternal_();
-    const failed = Number(result.failed) || 0;
-    recordAutomationEvent_({
-      source: 'gmail',
-      event_type: failed > 0 ? 'sync_failed' : 'sync_completed',
-      status: failed > 0 ? 'failed' : 'success',
-      added_count: result.added || 0,
-      merged_count: result.merged || 0,
-      skipped_count: result.skipped || 0,
-      duration_ms: Date.now() - startedAt,
-      error_code: failed > 0 ? failed + ' 封電郵處理失敗，將於下次同步重試' : '',
-      details: {
-        stage: failed > 0 ? 'gmail_sync_partial_failure' : 'gmail_sync_completed',
-        added: result.added || 0,
-        merged: result.merged || 0,
-        skipped: result.skipped || 0,
-        failed: failed
+  const locked = tryWithScriptLock_(function () {
+    try {
+      const result = syncHsbcPaymeEmailsInternal_();
+      const added = Number(result.added) || 0;
+      const merged = Number(result.merged) || 0;
+      const skipped = Number(result.skipped) || 0;
+      const failed = Number(result.failed) || 0;
+      if (added > 0 || merged > 0 || skipped > 0 || failed > 0) {
+        recordAutomationEvent_({
+          source: 'gmail',
+          event_type: failed > 0 ? 'sync_failed' : 'sync_completed',
+          status: failed > 0 ? 'failed' : 'success',
+          added_count: added,
+          merged_count: merged,
+          skipped_count: skipped,
+          duration_ms: Date.now() - startedAt,
+          error_code: failed > 0 ? failed + ' 封電郵處理失敗，將於下次同步重試' : '',
+          details: {
+            stage: failed > 0 ? 'gmail_sync_partial_failure' : 'gmail_sync_completed',
+            added: added,
+            merged: merged,
+            skipped: skipped,
+            failed: failed
+          }
+        });
       }
-    });
-    return result;
-  } catch (err) {
-    recordAutomationEvent_({
-      source: 'gmail',
-      event_type: 'sync_failed',
-      status: 'failed',
-      duration_ms: Date.now() - startedAt,
-      error_code: err.message || 'gmail_sync_failed',
-      details: { stage: 'gmail_sync_failed' }
-    });
-    throw err;
+      return result;
+    } catch (err) {
+      recordAutomationEvent_({
+        source: 'gmail',
+        event_type: 'sync_failed',
+        status: 'failed',
+        duration_ms: Date.now() - startedAt,
+        error_code: redactSecrets_(err && err.message) || 'gmail_sync_failed',
+        details: { stage: 'gmail_sync_failed' }
+      });
+      throw err;
+    }
+  }, 5000);
+  if (!locked.acquired) {
+    return { ok: true, added: 0, merged: 0, skipped: 0, failed: 0, busy: true };
   }
+  return locked.result;
 }
 
 /**
@@ -5231,16 +5482,17 @@ function isRecurringAlreadyLogged_(rec, ym, existingTx) {
 }
 
 function runDailyRecurringCheckInternal_() {
-  const lock = LockService.getScriptLock();
-  lock.waitLock(30000);
-  try {
+  return withScriptLock_(function () {
     const hktStr = Utilities.formatDate(new Date(), 'Asia/Hong_Kong', 'yyyy-MM-dd');
     const ym = hktStr.slice(0, 7);
 
     ensureTrustFoundation_();
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RECURRING);
     if (!sheet || sheet.getLastRow() <= 1) return { ok: true, added: 0, merged: 0, skipped: 0, failed: 0 };
-    const rawRows = readObjects_(SHEETS.RECURRING);
+    const rawEntries = readObjectsWithRow_(SHEETS.RECURRING);
+    const rawRows = rawEntries.map(function (entry) { return entry.obj; });
+    const rowNumbers = rawEntries.map(function (entry) { return entry.rowNumber; });
+    if (!rawRows.length) return { ok: true, added: 0, merged: 0, skipped: 0, failed: 0 };
     const rows = SharedCore.mergeRecurringDefinitions(rawRows, rawRows);
     const existingTx = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
     const rawLastRuns = sheet.getRange(2, 10, sheet.getLastRow() - 1, 1).getValues();
@@ -5251,19 +5503,22 @@ function runDailyRecurringCheckInternal_() {
 
     function writeLastRun(rowIndex, value) {
       const next = SharedCore.maxRecurringYearMonth(rows[rowIndex] && rows[rowIndex].last_run_ym, value);
-      if (!next) return;
-      const rawCell = rawLastRuns[rowIndex] ? rawLastRuns[rowIndex][0] : '';
+      const sheetRow = rowNumbers[rowIndex];
+      if (!next || !sheetRow) return;
+      const rawCell = rawLastRuns[sheetRow - 2] ? rawLastRuns[sheetRow - 2][0] : '';
       if (rawCell instanceof Date || String(rawCell || '') !== next) {
-        sheet.getRange(rowIndex + 2, 10).setNumberFormat('@').setValue(next);
-        rawLastRuns[rowIndex][0] = next;
+        sheet.getRange(sheetRow, 10).setNumberFormat('@').setValue(next);
+        if (rawLastRuns[sheetRow - 2]) rawLastRuns[sheetRow - 2][0] = next;
         touched = true;
       }
       rows[rowIndex].last_run_ym = next;
     }
 
     rows.forEach(function (row, index) {
+      const sheetRow = rowNumbers[index];
+      if (!sheetRow) return;
       if (String(rawRows[index].id || '') !== String(row.id || '')) {
-        sheet.getRange(index + 2, 1).setValue(row.id);
+        sheet.getRange(sheetRow, 1).setValue(sanitizeSheetValue_('id', row.id));
         touched = true;
       }
       if (SharedCore.normalizeRecurringYearMonth(rawRows[index].last_run_ym) !== SharedCore.normalizeRecurringYearMonth(row.last_run_ym)) {
@@ -5313,25 +5568,17 @@ function runDailyRecurringCheckInternal_() {
           notifyNewTransactionIfEnabled_(created.transaction);
         }
       } catch (notifyErr) {
-        console.error('Telegram recurring notification error:', notifyErr.message);
+        console.error('Telegram recurring notification error:', redactSecrets_(notifyErr && notifyErr.message));
       }
     });
     if (touched) invalidateBootstrapCache_();
     return { ok: true, added: added, merged: 0, skipped: skipped, failed: 0 };
-  } finally {
-    lock.releaseLock();
-  }
+  }, 30000);
 }
 
 
 function runDailyRecurringCheck() {
   const startedAt = Date.now();
-  recordAutomationEvent_({
-    source: 'recurring',
-    event_type: 'sync_started',
-    status: 'success',
-    details: { stage: 'recurring_check_started' }
-  });
   try {
     const recurringDuplicateCleanup = runRecurringDuplicateCleanup20261213_('daily_recurring_trigger');
     const octopusJourneyEntryCleanup = runOctopusJourneyEntryCleanup20261216_('daily_recurring_trigger');
@@ -5342,7 +5589,8 @@ function runDailyRecurringCheck() {
     result.octopusJourneyEntryCleanup = octopusJourneyEntryCleanup;
     result.octopusExitBalanceCorrection = octopusExitBalanceCorrection;
     result.octopusAccessTapCleanup = octopusAccessTapCleanup;
-    try { checkAndNotifyStatementReminders_(); } catch (reminderErr) { console.error('Statement reminder error:', reminderErr.message); }
+    try { checkAndNotifyStatementReminders_(); } catch (reminderErr) { console.error('Statement reminder error:', redactSecrets_(reminderErr && reminderErr.message)); }
+    try { result.prunedAutomationEvents = pruneAutomationEvents_(500); } catch (pruneErr) { console.error('AutomationEvents prune error:', redactSecrets_(pruneErr && pruneErr.message)); }
     recordAutomationEvent_({
       source: 'recurring',
       event_type: 'sync_completed',
@@ -5359,7 +5607,7 @@ function runDailyRecurringCheck() {
       event_type: 'sync_failed',
       status: 'failed',
       duration_ms: Date.now() - startedAt,
-      error_code: err.message || 'recurring_check_failed',
+      error_code: redactSecrets_(err && err.message) || 'recurring_check_failed',
       details: { stage: 'recurring_check_failed' }
     });
     throw err;
@@ -5450,10 +5698,11 @@ function generateMonthlyInsight_(yearMonth) {
 }
 
 function callGeminiText_(apiKey, prompt) {
-  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' + encodeURIComponent(apiKey);
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
   const res = UrlFetchApp.fetch(url, {
     method: 'post',
     contentType: 'application/json',
+    headers: { 'x-goog-api-key': String(apiKey || '').trim() },
     muteHttpExceptions: true,
     payload: JSON.stringify({
       contents: [{ parts: [{ text: prompt }] }],
@@ -5466,10 +5715,11 @@ function callGeminiText_(apiKey, prompt) {
 }
 
 function callGeminiMultimodal_(apiKey, prompt, mimeType, base64Data) {
-  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' + encodeURIComponent(apiKey);
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
   const res = UrlFetchApp.fetch(url, {
     method: 'post',
     contentType: 'application/json',
+    headers: { 'x-goog-api-key': String(apiKey || '').trim() },
     muteHttpExceptions: true,
     payload: JSON.stringify({
       contents: [{
@@ -5855,10 +6105,10 @@ function normalizeMerchant_(raw) {
 function detectTransferType_(merchant, rawText) {
   const s = (String(merchant || '') + ' ' + String(rawText || '')).toLowerCase();
   const kws = [
-    'octopus add value', 'octopus top', 'aavs', '八達通增值',
-    'payme top', 'payme 增值', 'payme from hsbc', 'payme 提現',
+    'octopus add value', 'octopus top', 'aavs', '八達通自動增值', '八達通增值',
+    'payme top', 'payme 增值', '增值 payme', 'payme from hsbc', 'payme 提現',
     'bank transfer was successful', 'from your payme wallet to your bank account',
-    'card payment', '信用卡還款', '您已繳付信用卡款項', '繳付您的信用卡款項'
+    'card payment', 'autopay card', '信用卡還款', '繳付信用卡', '您已繳付信用卡款項', '繳付您的信用卡款項'
   ];
   for (let i = 0; i < kws.length; i++) {
     if (s.indexOf(kws[i]) !== -1) return 'transfer';
@@ -5911,18 +6161,19 @@ function normalizeSheetCell_(header, val, ssTz) {
     }
     return val === '' || val === null || val === undefined ? '' : String(val);
   }
+  const isDateOnlyHeader = header === 'date' || header === 'cycle_start_date' || header === 'cycle_end_date' || header === 'statement_date' || header === 'due_date';
   if (val instanceof Date) {
-    if (header === 'date') {
+    if (isDateOnlyHeader) {
       return Utilities.formatDate(val, ssTz || 'Asia/Hong_Kong', 'yyyy-MM-dd');
     }
     return formatTimestampHkt_(val);
   }
   if (typeof val === 'string') {
     const s = val.trim();
-    if (header === 'date' && /^\d{4}-\d{2}-\d{2}T/.test(s)) {
+    if (isDateOnlyHeader && /^\d{4}-\d{2}-\d{2}T/.test(s)) {
       return formatDateHkt_(new Date(s));
     }
-    if ((header === 'timestamp' || header === 'updated_at' || header === 'created_at' || header === 'deleted_at' || header === 'occurred_at' || header === 'undo_expires_at' || header === 'reverted_at') && /^\d{4}-\d{2}-\d{2}T/.test(s)) {
+    if ((header === 'timestamp' || header === 'updated_at' || header === 'created_at' || header === 'deleted_at' || header === 'occurred_at' || header === 'undo_expires_at' || header === 'reverted_at' || header === 'paid_at' || header === 'reconciled_at') && /^\d{4}-\d{2}-\d{2}T/.test(s)) {
       const parsed = new Date(s);
       if (!isNaN(parsed.getTime())) {
         return formatTimestampHkt_(parsed);
@@ -5937,7 +6188,7 @@ function appendNote_(oldNote, tag) {
   return oldNote.indexOf(tag) !== -1 ? oldNote : oldNote + ' · ' + tag;
 }
 
-function readObjects_(sheetName) {
+function readObjectsWithRow_(sheetName) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName(sheetName);
   if (!sheet || sheet.getLastRow() <= 1) return [];
@@ -5953,139 +6204,153 @@ function readObjects_(sheetName) {
       if (cellVal !== '' && cellVal !== null && cellVal !== undefined) hasAnyVal = true;
       obj[headers[c]] = normalizeSheetCell_(headers[c], cellVal, ssTz);
     }
-    if (hasAnyVal) out.push(obj);
+    if (hasAnyVal) out.push({ obj: obj, rowNumber: r + 1 });
   }
   return out;
 }
 
+function readObjects_(sheetName) {
+  return readObjectsWithRow_(sheetName).map(function (entry) { return entry.obj; });
+}
+
 function appendObject_(sheetName, obj) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
-  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-  const row = headers.map(function (h) { return obj[h] !== undefined ? obj[h] : ''; });
-  sheet.appendRow(row);
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function (h) {
+    return String(h || '').trim();
+  });
+  const nextRow = Math.max(2, sheet.getLastRow() + 1);
+  applyTextFormatsForColumns_(sheet, nextRow, 1, headers);
+  const row = headers.map(function (h) { return sanitizeSheetValue_(h, obj ? obj[h] : ''); });
+  sheet.getRange(nextRow, 1, 1, headers.length).setValues([row]);
 }
 
 function updateTransactionById_(id, updates, learnRule, options) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName(SHEETS.TX);
-  const headers = ensureColumns_(sheet, TX_REQUIRED_HEADERS, '#0F172A');
-  const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
-  const data = sheet.getDataRange().getValues();
-  const idCol = headers.indexOf('id');
-  const dateCol = headers.indexOf('date');
+  return withScriptLock_(function () {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEETS.TX);
+    const headers = ensureColumns_(sheet, TX_REQUIRED_HEADERS, '#0F172A');
+    const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
+    const data = sheet.getDataRange().getValues();
+    const idCol = headers.indexOf('id');
 
-  for (let r = 1; r < data.length; r++) {
-    if (data[r][idCol] === id) {
-      const currentRaw = {};
-      headers.forEach(function (h, idx) {
-        currentRaw[h] = normalizeSheetCell_(h, data[r][idx], ssTz);
-      });
-      const current = normalizeTransactionForOutput_(currentRaw);
-      const earlyOptions = options || {};
-      const mutationId = String(earlyOptions.clientMutationId || (updates && updates.client_mutation_id) || '');
-      if (mutationId && String(current.client_mutation_id || '') === mutationId) {
+    for (let r = 1; r < data.length; r++) {
+      if (data[r][idCol] === id) {
+        const currentRaw = {};
+        headers.forEach(function (h, idx) {
+          currentRaw[h] = normalizeSheetCell_(h, data[r][idx], ssTz);
+        });
+        const current = normalizeTransactionForOutput_(currentRaw);
+        const earlyOptions = options || {};
+        const mutationId = String(earlyOptions.clientMutationId || (updates && updates.client_mutation_id) || '');
+        if (mutationId && String(current.client_mutation_id || '') === mutationId) {
+          return {
+            ok: true,
+            transaction: current,
+            rules: readObjects_(SHEETS.RULES),
+            undo: null,
+            idempotent: true
+          };
+        }
+        if (SharedCore.isDeletedTransaction(current)) {
+          throw new Error('此帳目已在回收桶，請先還原再編輯');
+        }
+        if (earlyOptions.expectedRowVersion !== undefined && earlyOptions.expectedRowVersion !== null && earlyOptions.expectedRowVersion !== '' &&
+            Number(earlyOptions.expectedRowVersion) !== Number(current.row_version || 1)) {
+          const conflictError = new Error('CONFLICT: 帳目已在其他裝置修改（目前版本 ' + current.row_version + '）');
+          conflictError.code = 'ROW_VERSION_CONFLICT';
+          throw conflictError;
+        }
+        const nextStatus = (updates && updates.status !== undefined && updates.status !== '')
+          ? updates.status
+          : 'verified';
+        const merged = Object.assign({}, current, updates, { status: nextStatus });
+        if (merged.type === 'transfer') {
+          merged.category = '內部轉帳';
+          merged.category_allocations_json = '';
+        } else if (merged.type === 'income') {
+          merged.category = '收入';
+          merged.category_allocations_json = '';
+        } else if (merged.type === 'investment') {
+          merged.category = '投資儲蓄';
+          merged.category_allocations_json = '';
+        }
+
+        if (merged.date) merged.date = String(merged.date).slice(0, 10);
+        if (typeof merged.timestamp === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(merged.timestamp.trim())) {
+          const tsParsed = new Date(merged.timestamp.trim());
+          if (!isNaN(tsParsed.getTime())) merged.timestamp = formatTimestampHkt_(tsParsed);
+        }
+        const gross = Number(merged.amount_hkd) || 0;
+        const rec = Math.min(gross, Math.max(0, Number(merged.recovered_hkd) || 0));
+        merged.recovered_hkd = rec;
+        merged.my_share_hkd = Math.round((gross - rec) * 100) / 100;
+        merged.dedup_key = (merged.date || formatDateHkt_(new Date())) + '_' + gross.toFixed(2);
+        merged.split_with = String(merged.split_with || '').trim();
+        merged.linked_tx_id = String(merged.linked_tx_id || '').trim();
+        merged.tags = SharedCore.normalizeTagsString(merged.tags || '');
+        merged.split_expected_hkd = Math.round(Math.max(0, Number(merged.split_expected_hkd) || 0) * 100) / 100;
+        if (mutationId) merged.client_mutation_id = mutationId;
+        if (merged.category_allocations_json) {
+          let allocationCheck = SharedCore.normalizeCategoryAllocations(merged.category_allocations_json, gross, merged.category);
+          if (!allocationCheck.valid && updates.category_allocations_json === undefined && allocationCheck.totalAllocated > 0) {
+            const scale = gross / allocationCheck.totalAllocated;
+            const scaled = allocationCheck.allocations.map(function (item) {
+              return { category: item.category, amount_hkd: Math.round(item.amount_hkd * scale * 100) / 100 };
+            });
+            const scaledTotal = scaled.reduce(function (sum, item) { return sum + item.amount_hkd; }, 0);
+            if (scaled.length) scaled[scaled.length - 1].amount_hkd = Math.round((scaled[scaled.length - 1].amount_hkd + gross - scaledTotal) * 100) / 100;
+            merged.category_allocations_json = JSON.stringify(scaled);
+            allocationCheck = SharedCore.normalizeCategoryAllocations(merged.category_allocations_json, gross, merged.category);
+          }
+          if (!allocationCheck.valid) {
+            throw new Error('分類分配總額必須等於交易總額（尚差 HK$' + allocationCheck.remaining.toFixed(2) + '）');
+          }
+          merged.category_allocations_json = JSON.stringify(allocationCheck.allocations);
+          if (allocationCheck.allocations.length) merged.category = allocationCheck.allocations[0].category;
+        }
+        const updateOptions = options || {};
+        if (
+          updateOptions.actor === 'user' &&
+          updates.classification_source === undefined &&
+          (merged.category !== current.category || merged.type !== current.type)
+        ) {
+          setClassification_(merged, 'manual', 1, '用戶手動修改分類');
+        }
+        touchTransactionMetadata_(current, merged);
+
+        applyTextFormatsForColumns_(sheet, r + 1, 1, headers);
+        const rowVals = headers.map(function (h) { return sanitizeSheetValue_(h, merged[h]); });
+        sheet.getRange(r + 1, 1, 1, headers.length).setValues([rowVals]);
+        invalidateBootstrapCache_();
+
+        if (learnRule && merged.merchant && merged.type !== 'income' && !isGenericPlaceholderMerchant_(merged.merchant)) {
+          upsertRule_({
+            pattern: merged.merchant,
+            match_type: 'contains',
+            category: merged.category,
+            type: merged.type,
+            normalized_name: merged.merchant
+          });
+        }
+        const auditResult = auditTransactionPairs_(
+          [{ before: current, after: normalizeTransactionForOutput_(merged) }],
+          {
+            actor: updateOptions.actor || 'user',
+            action: updateOptions.action || 'update_transaction',
+            label: updateOptions.label || '復原修改'
+          }
+        );
         return {
           ok: true,
-          transaction: current,
+          transaction: normalizeTransactionForOutput_(merged),
           rules: readObjects_(SHEETS.RULES),
-          undo: null,
-          idempotent: true
+          undo: auditResult.undo,
+          actionGroupId: auditResult.actionGroupId
         };
       }
-      if (SharedCore.isDeletedTransaction(current)) {
-        throw new Error('此帳目已在回收桶，請先還原再編輯');
-      }
-      if (earlyOptions.expectedRowVersion !== undefined && earlyOptions.expectedRowVersion !== null && earlyOptions.expectedRowVersion !== '' &&
-          Number(earlyOptions.expectedRowVersion) !== Number(current.row_version || 1)) {
-        const conflictError = new Error('CONFLICT: 帳目已在其他裝置修改（目前版本 ' + current.row_version + '）');
-        conflictError.code = 'ROW_VERSION_CONFLICT';
-        throw conflictError;
-      }
-      const nextStatus = (updates && updates.status !== undefined && updates.status !== '')
-        ? updates.status
-        : 'verified';
-      const merged = Object.assign({}, current, updates, { status: nextStatus });
-      if (merged.type === 'transfer') merged.category = '內部轉帳';
-      else if (merged.type === 'income') merged.category = '收入';
-      else if (merged.type === 'investment') merged.category = '投資儲蓄';
-
-      if (merged.date) merged.date = String(merged.date).slice(0, 10);
-      if (typeof merged.timestamp === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(merged.timestamp.trim())) {
-        const tsParsed = new Date(merged.timestamp.trim());
-        if (!isNaN(tsParsed.getTime())) merged.timestamp = formatTimestampHkt_(tsParsed);
-      }
-      const gross = Number(merged.amount_hkd) || 0;
-      const rec = Math.min(gross, Math.max(0, Number(merged.recovered_hkd) || 0));
-      merged.recovered_hkd = rec;
-      merged.my_share_hkd = Math.round((gross - rec) * 100) / 100;
-      merged.dedup_key = (merged.date || formatDateHkt_(new Date())) + '_' + gross.toFixed(2);
-      merged.split_with = String(merged.split_with || '').trim();
-      merged.linked_tx_id = String(merged.linked_tx_id || '').trim();
-      merged.tags = SharedCore.normalizeTagsString(merged.tags || '');
-      merged.split_expected_hkd = Math.round(Math.max(0, Number(merged.split_expected_hkd) || 0) * 100) / 100;
-      if (mutationId) merged.client_mutation_id = mutationId;
-      if (merged.category_allocations_json) {
-        let allocationCheck = SharedCore.normalizeCategoryAllocations(merged.category_allocations_json, gross, merged.category);
-        if (!allocationCheck.valid && updates.category_allocations_json === undefined && allocationCheck.totalAllocated > 0) {
-          const scale = gross / allocationCheck.totalAllocated;
-          const scaled = allocationCheck.allocations.map(function (item) {
-            return { category: item.category, amount_hkd: Math.round(item.amount_hkd * scale * 100) / 100 };
-          });
-          const scaledTotal = scaled.reduce(function (sum, item) { return sum + item.amount_hkd; }, 0);
-          if (scaled.length) scaled[scaled.length - 1].amount_hkd = Math.round((scaled[scaled.length - 1].amount_hkd + gross - scaledTotal) * 100) / 100;
-          merged.category_allocations_json = JSON.stringify(scaled);
-          allocationCheck = SharedCore.normalizeCategoryAllocations(merged.category_allocations_json, gross, merged.category);
-        }
-        if (!allocationCheck.valid) {
-          throw new Error('分類分配總額必須等於交易總額（尚差 HK$' + allocationCheck.remaining.toFixed(2) + '）');
-        }
-        merged.category_allocations_json = JSON.stringify(allocationCheck.allocations);
-        if (allocationCheck.allocations.length) merged.category = allocationCheck.allocations[0].category;
-      }
-      const updateOptions = options || {};
-      if (
-        updateOptions.actor === 'user' &&
-        updates.classification_source === undefined &&
-        (merged.category !== current.category || merged.type !== current.type)
-      ) {
-        setClassification_(merged, 'manual', 1, '用戶手動修改分類');
-      }
-      touchTransactionMetadata_(current, merged);
-
-      if (dateCol !== -1) {
-        sheet.getRange(r + 1, dateCol + 1).setNumberFormat('@');
-      }
-      const rowVals = headers.map(function (h) { return merged[h] !== undefined ? merged[h] : ''; });
-      sheet.getRange(r + 1, 1, 1, headers.length).setValues([rowVals]);
-      invalidateBootstrapCache_();
-
-      if (learnRule && merged.merchant && merged.type !== 'income' && !isGenericPlaceholderMerchant_(merged.merchant)) {
-        upsertRule_({
-          pattern: merged.merchant,
-          match_type: 'contains',
-          category: merged.category,
-          type: merged.type,
-          normalized_name: merged.merchant
-        });
-      }
-      const auditResult = auditTransactionPairs_(
-        [{ before: current, after: normalizeTransactionForOutput_(merged) }],
-        {
-          actor: updateOptions.actor || 'user',
-          action: updateOptions.action || 'update_transaction',
-          label: updateOptions.label || '復原修改'
-        }
-      );
-      return {
-        ok: true,
-        transaction: normalizeTransactionForOutput_(merged),
-        rules: readObjects_(SHEETS.RULES),
-        undo: auditResult.undo,
-        actionGroupId: auditResult.actionGroupId
-      };
     }
-  }
-  throw new Error('找不到帳目 ID: ' + id);
+    throw new Error('找不到帳目 ID: ' + id);
+  }, 15000);
 }
 
 function softDeleteTransactions_(ids, actor, options) {
@@ -6096,9 +6361,7 @@ function softDeleteTransactions_(ids, actor, options) {
     return { ok: true, deletedCount: 0, transactions: [], undo: null };
   }
   const deleteOpts = options || {};
-  const lock = deleteOpts.alreadyLocked ? null : LockService.getScriptLock();
-  if (lock) lock.waitLock(15000);
-  try {
+  return withScriptLock_(function () {
     ensureTrustFoundation_();
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = ss.getSheetByName(SHEETS.TX);
@@ -6114,6 +6377,7 @@ function softDeleteTransactions_(ids, actor, options) {
     const deletedAt = nowHkt_();
     const pairs = [];
     const deletedTransactions = [];
+    const modifiedRows = [];
 
     for (let r = 1; r < data.length; r++) {
       const rowId = String(data[r][idCol] || '');
@@ -6139,11 +6403,32 @@ function softDeleteTransactions_(ids, actor, options) {
         client_mutation_id: deleteOptions.clientMutationId || before.client_mutation_id || ''
       });
       touchTransactionMetadata_(before, after, deletedAt);
-      const rowVals = headers.map(function (header) { return after[header] !== undefined ? after[header] : ''; });
-      sheet.getRange(r + 1, 1, 1, headers.length).setValues([rowVals]);
+      const rowVals = headers.map(function (header) { return sanitizeSheetValue_(header, after[header]); });
+      data[r] = rowVals;
+      modifiedRows.push({ rowIndex: r, rowVals: rowVals });
       const normalizedAfter = normalizeTransactionForOutput_(after);
       pairs.push({ before: before, after: normalizedAfter });
       deletedTransactions.push(normalizedAfter);
+    }
+
+    if (modifiedRows.length === 1) {
+      const only = modifiedRows[0];
+      applyTextFormatsForColumns_(sheet, only.rowIndex + 1, 1, headers);
+      sheet.getRange(only.rowIndex + 1, 1, 1, headers.length).setValues([only.rowVals]);
+    } else if (modifiedRows.length > 1) {
+      const modifiedSet = {};
+      modifiedRows.forEach(function (m) { modifiedSet[m.rowIndex] = true; });
+      for (let r = 1; r < data.length; r++) {
+        if (modifiedSet[r]) continue;
+        data[r] = headers.map(function (header, idx) {
+          const val = TEXT_ONLY_DATE_HEADERS_[header]
+            ? normalizeSheetCell_(header, data[r][idx], ssTz)
+            : data[r][idx];
+          return sanitizeSheetValue_(header, val);
+        });
+      }
+      applyTextFormatsForColumns_(sheet, 2, data.length - 1, headers);
+      sheet.getRange(2, 1, data.length - 1, headers.length).setValues(data.slice(1));
     }
 
     if (pairs.length) invalidateBootstrapCache_();
@@ -6160,9 +6445,7 @@ function softDeleteTransactions_(ids, actor, options) {
       undo: auditResult.undo,
       actionGroupId: auditResult.actionGroupId
     };
-  } finally {
-    if (lock) lock.releaseLock();
-  }
+  }, 15000);
 }
 
 function deleteTransaction_(id, payload) {
@@ -6176,8 +6459,8 @@ function deleteTransaction_(id, payload) {
 
 const RECURRING_DUPLICATE_CLEANUP_20261213_KEY_ = 'recurring_duplicate_cleanup_20261213_done';
 
-function recurringDuplicateCleanupGateDone_() {
-  const raw = String(getSetting_(RECURRING_DUPLICATE_CLEANUP_20261213_KEY_) || '').trim();
+function parseCleanupDoneFlag_(rawVal) {
+  const raw = String(rawVal || '').trim();
   if (!raw) return false;
   try {
     const parsed = JSON.parse(raw);
@@ -6185,6 +6468,11 @@ function recurringDuplicateCleanupGateDone_() {
   } catch (e) {
     return true;
   }
+}
+
+function recurringDuplicateCleanupGateDone_(settingsMap) {
+  const raw = settingsMap ? settingsMap[RECURRING_DUPLICATE_CLEANUP_20261213_KEY_] : getSetting_(RECURRING_DUPLICATE_CLEANUP_20261213_KEY_);
+  return parseCleanupDoneFlag_(raw);
 }
 
 function repairRecurringLastRunForCleanup_(recurringIds, yearMonth) {
@@ -6212,7 +6500,7 @@ function repairRecurringLastRunForCleanup_(recurringIds, yearMonth) {
   return repaired;
 }
 
-function runRecurringDuplicateCleanup20261213_(trigger) {
+function runRecurringDuplicateCleanup20261213_(trigger, settingsMap) {
   const emptyResult = {
     count: 0,
     deletedCount: 0,
@@ -6223,14 +6511,12 @@ function runRecurringDuplicateCleanup20261213_(trigger) {
   };
   try {
     ensureTrustFoundation_();
-    if (recurringDuplicateCleanupGateDone_()) {
+    if (recurringDuplicateCleanupGateDone_(settingsMap)) {
       emptyResult.alreadyDone = true;
       return emptyResult;
     }
-    const lock = LockService.getScriptLock();
-    lock.waitLock(30000);
-    try {
-      // Re-check under lock: another bootstrap/trigger may have completed it.
+    return withScriptLock_(function () {
+      // Re-check under lock directly from Settings sheet.
       if (recurringDuplicateCleanupGateDone_()) {
         emptyResult.alreadyDone = true;
         return emptyResult;
@@ -6242,8 +6528,6 @@ function runRecurringDuplicateCleanup20261213_(trigger) {
         duplicateDate: '2026-12-13'
       });
 
-      // Repair first; if soft-delete then fails, gate remains unset and the
-      // planner will still find the duplicates on the next authenticated run.
       repairRecurringLastRunForCleanup_(plan.repairRecurringIds, plan.yearMonth);
 
       let deleteResult = { deletedCount: 0, actionGroupId: '', undo: null };
@@ -6295,9 +6579,7 @@ function runRecurringDuplicateCleanup20261213_(trigger) {
         alreadyDone: false,
         trigger: trigger || ''
       };
-    } finally {
-      lock.releaseLock();
-    }
+    }, 30000);
   } catch (err) {
     try {
       recordAutomationEvent_({
@@ -6311,25 +6593,19 @@ function runRecurringDuplicateCleanup20261213_(trigger) {
         }
       });
     } catch (logErr) {}
-    try { console.error('Recurring duplicate cleanup failed:', err && err.message); } catch (e) {}
-    return Object.assign({}, emptyResult, { error: String((err && err.message) || err || 'cleanup_failed').slice(0, 200) });
+    try { console.error('Recurring duplicate cleanup failed:', redactSecrets_(err && err.message)); } catch (e) {}
+    return Object.assign({}, emptyResult, { error: redactSecrets_((err && err.message) || err || 'cleanup_failed').slice(0, 200) });
   }
 }
 
 const OCTOPUS_JOURNEY_ENTRY_CLEANUP_20261216_KEY_ = 'octopus_journey_entry_cleanup_20261216_done';
 
-function octopusJourneyEntryCleanupGateDone_() {
-  const raw = String(getSetting_(OCTOPUS_JOURNEY_ENTRY_CLEANUP_20261216_KEY_) || '').trim();
-  if (!raw) return false;
-  try {
-    const parsed = JSON.parse(raw);
-    return Boolean(parsed && parsed.done);
-  } catch (e) {
-    return true;
-  }
+function octopusJourneyEntryCleanupGateDone_(settingsMap) {
+  const raw = settingsMap ? settingsMap[OCTOPUS_JOURNEY_ENTRY_CLEANUP_20261216_KEY_] : getSetting_(OCTOPUS_JOURNEY_ENTRY_CLEANUP_20261216_KEY_);
+  return parseCleanupDoneFlag_(raw);
 }
 
-function runOctopusJourneyEntryCleanup20261216_(trigger) {
+function runOctopusJourneyEntryCleanup20261216_(trigger, settingsMap) {
   const emptyResult = {
     count: 0,
     deletedCount: 0,
@@ -6339,13 +6615,11 @@ function runOctopusJourneyEntryCleanup20261216_(trigger) {
   };
   try {
     ensureTrustFoundation_();
-    if (octopusJourneyEntryCleanupGateDone_()) {
+    if (octopusJourneyEntryCleanupGateDone_(settingsMap)) {
       emptyResult.alreadyDone = true;
       return emptyResult;
     }
-    const lock = LockService.getScriptLock();
-    lock.waitLock(30000);
-    try {
+    return withScriptLock_(function () {
       if (octopusJourneyEntryCleanupGateDone_()) {
         emptyResult.alreadyDone = true;
         return emptyResult;
@@ -6404,9 +6678,7 @@ function runOctopusJourneyEntryCleanup20261216_(trigger) {
         alreadyDone: false,
         trigger: trigger || ''
       };
-    } finally {
-      lock.releaseLock();
-    }
+    }, 30000);
   } catch (err) {
     try {
       recordAutomationEvent_({
@@ -6420,25 +6692,19 @@ function runOctopusJourneyEntryCleanup20261216_(trigger) {
         }
       });
     } catch (logErr) {}
-    try { console.error('Octopus journey entry cleanup failed:', err && err.message); } catch (e) {}
-    return Object.assign({}, emptyResult, { error: String((err && err.message) || err || 'cleanup_failed').slice(0, 200) });
+    try { console.error('Octopus journey entry cleanup failed:', redactSecrets_(err && err.message)); } catch (e) {}
+    return Object.assign({}, emptyResult, { error: redactSecrets_((err && err.message) || err || 'cleanup_failed').slice(0, 200) });
   }
 }
 
 const OCTOPUS_ACCESS_TAP_CLEANUP_20261217_KEY_ = 'octopus_access_tap_cleanup_20261217_done';
 
-function octopusAccessTapCleanupGateDone_() {
-  const raw = String(getSetting_(OCTOPUS_ACCESS_TAP_CLEANUP_20261217_KEY_) || '').trim();
-  if (!raw) return false;
-  try {
-    const parsed = JSON.parse(raw);
-    return Boolean(parsed && parsed.done);
-  } catch (e) {
-    return true;
-  }
+function octopusAccessTapCleanupGateDone_(settingsMap) {
+  const raw = settingsMap ? settingsMap[OCTOPUS_ACCESS_TAP_CLEANUP_20261217_KEY_] : getSetting_(OCTOPUS_ACCESS_TAP_CLEANUP_20261217_KEY_);
+  return parseCleanupDoneFlag_(raw);
 }
 
-function runOctopusAccessTapCleanup20261217_(trigger) {
+function runOctopusAccessTapCleanup20261217_(trigger, settingsMap) {
   const emptyResult = {
     count: 0,
     deletedCount: 0,
@@ -6448,13 +6714,11 @@ function runOctopusAccessTapCleanup20261217_(trigger) {
   };
   try {
     ensureTrustFoundation_();
-    if (octopusAccessTapCleanupGateDone_()) {
+    if (octopusAccessTapCleanupGateDone_(settingsMap)) {
       emptyResult.alreadyDone = true;
       return emptyResult;
     }
-    const lock = LockService.getScriptLock();
-    lock.waitLock(30000);
-    try {
+    return withScriptLock_(function () {
       if (octopusAccessTapCleanupGateDone_()) {
         emptyResult.alreadyDone = true;
         return emptyResult;
@@ -6513,9 +6777,7 @@ function runOctopusAccessTapCleanup20261217_(trigger) {
         alreadyDone: false,
         trigger: trigger || ''
       };
-    } finally {
-      lock.releaseLock();
-    }
+    }, 30000);
   } catch (err) {
     try {
       recordAutomationEvent_({
@@ -6529,25 +6791,19 @@ function runOctopusAccessTapCleanup20261217_(trigger) {
         }
       });
     } catch (logErr) {}
-    try { console.error('Octopus access tap cleanup failed:', err && err.message); } catch (e) {}
-    return Object.assign({}, emptyResult, { error: String((err && err.message) || err || 'cleanup_failed').slice(0, 200) });
+    try { console.error('Octopus access tap cleanup failed:', redactSecrets_(err && err.message)); } catch (e) {}
+    return Object.assign({}, emptyResult, { error: redactSecrets_((err && err.message) || err || 'cleanup_failed').slice(0, 200) });
   }
 }
 
 const OCTOPUS_EXIT_BALANCE_CORRECTION_20261216_KEY_ = 'octopus_exit_balance_correction_20261216_done';
 
-function octopusExitBalanceCorrectionGateDone_() {
-  const raw = String(getSetting_(OCTOPUS_EXIT_BALANCE_CORRECTION_20261216_KEY_) || '').trim();
-  if (!raw) return false;
-  try {
-    const parsed = JSON.parse(raw);
-    return Boolean(parsed && parsed.done);
-  } catch (e) {
-    return true;
-  }
+function octopusExitBalanceCorrectionGateDone_(settingsMap) {
+  const raw = settingsMap ? settingsMap[OCTOPUS_EXIT_BALANCE_CORRECTION_20261216_KEY_] : getSetting_(OCTOPUS_EXIT_BALANCE_CORRECTION_20261216_KEY_);
+  return parseCleanupDoneFlag_(raw);
 }
 
-function runOctopusExitBalanceCorrection20261216_(trigger) {
+function runOctopusExitBalanceCorrection20261216_(trigger, settingsMap) {
   const emptyResult = {
     count: 0,
     correctedCount: 0,
@@ -6557,13 +6813,11 @@ function runOctopusExitBalanceCorrection20261216_(trigger) {
   };
   try {
     ensureTrustFoundation_();
-    if (octopusExitBalanceCorrectionGateDone_()) {
+    if (octopusExitBalanceCorrectionGateDone_(settingsMap)) {
       emptyResult.alreadyDone = true;
       return emptyResult;
     }
-    const lock = LockService.getScriptLock();
-    lock.waitLock(30000);
-    try {
+    return withScriptLock_(function () {
       if (octopusExitBalanceCorrectionGateDone_()) {
         emptyResult.alreadyDone = true;
         return emptyResult;
@@ -6626,8 +6880,9 @@ function runOctopusExitBalanceCorrection20261216_(trigger) {
         }
 
         prepared.forEach(function (item) {
+          applyTextFormatsForColumns_(sheet, item.rowIndex + 1, 1, headers);
           const rowVals = headers.map(function (header) {
-            return item.after[header] !== undefined ? item.after[header] : '';
+            return sanitizeSheetValue_(header, item.after[header]);
           });
           sheet.getRange(item.rowIndex + 1, 1, 1, headers.length).setValues([rowVals]);
         });
@@ -6680,9 +6935,7 @@ function runOctopusExitBalanceCorrection20261216_(trigger) {
         alreadyDone: false,
         trigger: trigger || ''
       };
-    } finally {
-      lock.releaseLock();
-    }
+    }, 30000);
   } catch (err) {
     try {
       recordAutomationEvent_({
@@ -6696,8 +6949,8 @@ function runOctopusExitBalanceCorrection20261216_(trigger) {
         }
       });
     } catch (logErr) {}
-    try { console.error('Octopus exit balance correction failed:', err && err.message); } catch (e) {}
-    return Object.assign({}, emptyResult, { error: String((err && err.message) || err || 'correction_failed').slice(0, 200) });
+    try { console.error('Octopus exit balance correction failed:', redactSecrets_(err && err.message)); } catch (e) {}
+    return Object.assign({}, emptyResult, { error: redactSecrets_((err && err.message) || err || 'correction_failed').slice(0, 200) });
   }
 }
 
@@ -6706,9 +6959,7 @@ function restoreTransactions_(ids) {
     return String(id || '').trim();
   }).filter(Boolean)));
   if (!cleanIds.length) return { ok: true, restoredCount: 0, transactions: [], undo: null };
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
+  return withScriptLock_(function () {
     ensureTrustFoundation_();
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = ss.getSheetByName(SHEETS.TX);
@@ -6723,6 +6974,7 @@ function restoreTransactions_(ids) {
     cleanIds.forEach(function (id) { idSet[id] = true; });
     const pairs = [];
     const restored = [];
+    const modifiedRows = [];
     for (let r = 1; r < data.length; r++) {
       const rowId = String(data[r][idCol] || '');
       if (!idSet[rowId]) continue;
@@ -6734,12 +6986,31 @@ function restoreTransactions_(ids) {
       if (!SharedCore.isDeletedTransaction(before)) continue;
       const after = Object.assign({}, before, { deleted_at: '', deleted_by: '' });
       touchTransactionMetadata_(before, after);
-      sheet.getRange(r + 1, 1, 1, headers.length).setValues([
-        headers.map(function (header) { return after[header] !== undefined ? after[header] : ''; })
-      ]);
+      const rowVals = headers.map(function (header) { return sanitizeSheetValue_(header, after[header]); });
+      data[r] = rowVals;
+      modifiedRows.push({ rowIndex: r, rowVals: rowVals });
       const normalizedAfter = normalizeTransactionForOutput_(after);
       pairs.push({ before: before, after: normalizedAfter });
       restored.push(normalizedAfter);
+    }
+    if (modifiedRows.length === 1) {
+      const only = modifiedRows[0];
+      applyTextFormatsForColumns_(sheet, only.rowIndex + 1, 1, headers);
+      sheet.getRange(only.rowIndex + 1, 1, 1, headers.length).setValues([only.rowVals]);
+    } else if (modifiedRows.length > 1) {
+      const modifiedSet = {};
+      modifiedRows.forEach(function (m) { modifiedSet[m.rowIndex] = true; });
+      for (let r = 1; r < data.length; r++) {
+        if (modifiedSet[r]) continue;
+        data[r] = headers.map(function (header, idx) {
+          const val = TEXT_ONLY_DATE_HEADERS_[header]
+            ? normalizeSheetCell_(header, data[r][idx], ssTz)
+            : data[r][idx];
+          return sanitizeSheetValue_(header, val);
+        });
+      }
+      applyTextFormatsForColumns_(sheet, 2, data.length - 1, headers);
+      sheet.getRange(2, 1, data.length - 1, headers.length).setValues(data.slice(1));
     }
     if (pairs.length) invalidateBootstrapCache_();
     const auditResult = auditTransactionPairs_(pairs, {
@@ -6754,9 +7025,7 @@ function restoreTransactions_(ids) {
       undo: auditResult.undo,
       actionGroupId: auditResult.actionGroupId
     };
-  } finally {
-    lock.releaseLock();
-  }
+  }, 15000);
 }
 
 function listTrash_(payload) {
@@ -6786,9 +7055,7 @@ function purgeTrash_(payload) {
     return String(id || '').trim();
   }).filter(Boolean)));
   if (!cleanIds.length) return { ok: true, purgedCount: 0 };
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
+  return withScriptLock_(function () {
     ensureTrustFoundation_();
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = ss.getSheetByName(SHEETS.TX);
@@ -6841,9 +7108,7 @@ function purgeTrash_(payload) {
       invalidateBootstrapCache_();
     }
     return { ok: true, purgedCount: rowsToPurge.length, actionGroupId: groupId };
-  } finally {
-    lock.releaseLock();
-  }
+  }, 15000);
 }
 
 function listAuditLog_(payload) {
@@ -6874,9 +7139,7 @@ function listAuditLog_(payload) {
 function revertActionGroup_(payload) {
   const actionGroupId = String((payload && payload.actionGroupId) || '').trim();
   if (!actionGroupId) throw new Error('缺少 Undo action group');
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
+  return withScriptLock_(function () {
     ensureTrustFoundation_();
     const auditSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.AUDIT_LOG);
     const auditHeaders = ensureColumns_(auditSheet, AUDIT_LOG_HEADERS, '#713F12');
@@ -6915,9 +7178,10 @@ function revertActionGroup_(payload) {
       rowById[String(data[r][idCol] || '')] = r;
     }
 
+    // Phase 1: Validate and prepare all reverted rows purely in memory before any sheet write.
     const pairs = [];
     const revertedTransactions = [];
-    // Apply in reverse order so repeated edits to one row unwind correctly.
+    const modifiedSet = {};
     entries.slice().reverse().forEach(function (entry) {
       const rowIdx = rowById[entry.entityId];
       if (rowIdx === undefined) throw new Error('找不到要復原的帳目：' + entry.entityId);
@@ -6948,19 +7212,47 @@ function revertActionGroup_(payload) {
         restored = Object.assign({}, current, entry.before);
       }
       touchTransactionMetadata_(current, restored);
-      const rowVals = headers.map(function (header) { return restored[header] !== undefined ? restored[header] : ''; });
-      data[rowIdx] = rowVals;
-      sheet.getRange(rowIdx + 1, 1, 1, headers.length).setValues([rowVals]);
+      data[rowIdx] = headers.map(function (header) { return sanitizeSheetValue_(header, restored[header]); });
+      modifiedSet[rowIdx] = true;
       const normalizedRestored = normalizeTransactionForOutput_(restored);
       pairs.push({ before: current, after: normalizedRestored });
       revertedTransactions.push(normalizedRestored);
     });
 
+    // Phase 2: Commit transaction mutations and audit reverted_at in batched writes.
+    const modifiedIndices = Object.keys(modifiedSet).map(Number);
+    if (modifiedIndices.length === 1) {
+      const onlyIdx = modifiedIndices[0];
+      applyTextFormatsForColumns_(sheet, onlyIdx + 1, 1, headers);
+      sheet.getRange(onlyIdx + 1, 1, 1, headers.length).setValues([data[onlyIdx]]);
+    } else if (modifiedIndices.length > 1) {
+      for (let r = 1; r < data.length; r++) {
+        if (modifiedSet[r]) continue;
+        data[r] = headers.map(function (header, idx) {
+          const val = TEXT_ONLY_DATE_HEADERS_[header]
+            ? normalizeSheetCell_(header, data[r][idx], ssTz)
+            : data[r][idx];
+          return sanitizeSheetValue_(header, val);
+        });
+      }
+      applyTextFormatsForColumns_(sheet, 2, data.length - 1, headers);
+      sheet.getRange(2, 1, data.length - 1, headers.length).setValues(data.slice(1));
+    }
+
     const revertedAt = nowHkt_();
     const revertedCol = auditIdx.reverted_at + 1;
-    entries.forEach(function (entry) {
-      auditSheet.getRange(entry.rowNumber, revertedCol).setValue(revertedAt);
-    });
+    if (entries.length === 1) {
+      auditSheet.getRange(entries[0].rowNumber, revertedCol).setValue(revertedAt);
+    } else if (auditData.length > 1) {
+      const auditColIdx = auditIdx.reverted_at;
+      const colVals = [];
+      const rowNumSet = {};
+      entries.forEach(function (entry) { rowNumSet[entry.rowNumber] = true; });
+      for (let r = 1; r < auditData.length; r++) {
+        colVals.push([rowNumSet[r + 1] ? revertedAt : auditData[r][auditColIdx]]);
+      }
+      auditSheet.getRange(2, revertedCol, colVals.length, 1).setValues(colVals);
+    }
     invalidateBootstrapCache_();
     const auditResult = auditTransactionPairs_(pairs, {
       actor: 'user',
@@ -6975,18 +7267,14 @@ function revertActionGroup_(payload) {
       undo: auditResult.undo,
       actionGroupId: auditResult.actionGroupId
     };
-  } finally {
-    lock.releaseLock();
-  }
+  }, 15000);
 }
 
 function batchUpdateTransactions_(ids, updates, learnRule, options) {
   if (!Array.isArray(ids) || !ids.length) {
     return { ok: true, updatedCount: 0, transactions: [], rules: readObjects_(SHEETS.RULES) };
   }
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
+  return withScriptLock_(function () {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = ss.getSheetByName(SHEETS.TX);
     if (!sheet || sheet.getLastRow() <= 1) {
@@ -6996,7 +7284,6 @@ function batchUpdateTransactions_(ids, updates, learnRule, options) {
     const ssTz = ss.getSpreadsheetTimeZone() || 'Asia/Hong_Kong';
     const data = sheet.getDataRange().getValues();
     const idCol = headers.indexOf('id');
-    const dateCol = headers.indexOf('date');
 
     const idSet = {};
     for (let i = 0; i < ids.length; i++) {
@@ -7011,23 +7298,33 @@ function batchUpdateTransactions_(ids, updates, learnRule, options) {
 
     const updatedList = [];
     const auditPairs = [];
+    const modifiedIndices = [];
     const updateOptions = options || {};
     for (let r = 1; r < data.length; r++) {
-      if (dateCol !== -1) {
-        data[r][dateCol] = normalizeSheetCell_('date', data[r][dateCol], ssTz);
-      }
       const rowId = String(data[r][idCol] || '');
-      if (!idSet[rowId]) continue;
+      if (!idSet[rowId]) {
+        data[r] = headers.map(function (h, idx) {
+          const val = TEXT_ONLY_DATE_HEADERS_[h]
+            ? normalizeSheetCell_(h, data[r][idx], ssTz)
+            : data[r][idx];
+          return sanitizeSheetValue_(h, val);
+        });
+        continue;
+      }
 
       const currentRaw = {};
       for (let idx = 0; idx < headers.length; idx++) {
         currentRaw[headers[idx]] = normalizeSheetCell_(headers[idx], data[r][idx], ssTz);
       }
       const current = normalizeTransactionForOutput_(currentRaw);
-      if (SharedCore.isDeletedTransaction(current)) continue;
+      if (SharedCore.isDeletedTransaction(current)) {
+        data[r] = headers.map(function (h) { return sanitizeSheetValue_(h, current[h]); });
+        continue;
+      }
 
       const isZeroOctopus = current.source === 'octopus' && Number(current.amount_hkd) === 0;
       if (isZeroOctopus && isStrictStatusVerifyOnly) {
+        data[r] = headers.map(function (h) { return sanitizeSheetValue_(h, current[h]); });
         continue;
       }
 
@@ -7064,9 +7361,23 @@ function batchUpdateTransactions_(ids, updates, learnRule, options) {
         }
       }
 
-      if (merged.type === 'transfer') merged.category = '內部轉帳';
-      else if (merged.type === 'income') merged.category = '收入';
-      else if (merged.type === 'investment') merged.category = '投資儲蓄';
+      if (
+        upd.category_allocations_json === undefined &&
+        (upd.category !== undefined || (upd.type !== undefined && upd.type !== current.type) || upd.amount_hkd !== undefined || upd.amount_orig !== undefined)
+      ) {
+        merged.category_allocations_json = '';
+      }
+
+      if (merged.type === 'transfer') {
+        merged.category = '內部轉帳';
+        merged.category_allocations_json = '';
+      } else if (merged.type === 'income') {
+        merged.category = '收入';
+        merged.category_allocations_json = '';
+      } else if (merged.type === 'investment') {
+        merged.category = '投資儲蓄';
+        merged.category_allocations_json = '';
+      }
 
       if (merged.date) merged.date = String(merged.date).slice(0, 10);
       if (typeof merged.timestamp === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(merged.timestamp.trim())) {
@@ -7096,16 +7407,20 @@ function batchUpdateTransactions_(ids, updates, learnRule, options) {
         setClassification_(merged, 'manual', 1, '用戶批量修改分類');
       }
       touchTransactionMetadata_(current, merged);
-      data[r] = headers.map(function (h) { return merged[h] !== undefined ? merged[h] : ''; });
+      data[r] = headers.map(function (h) { return sanitizeSheetValue_(h, merged[h]); });
+      modifiedIndices.push(r);
       const normalizedMerged = normalizeTransactionForOutput_(merged);
       updatedList.push(normalizedMerged);
       auditPairs.push({ before: current, after: normalizedMerged });
     }
 
-    if (updatedList.length > 0) {
-      if (dateCol !== -1) {
-        sheet.getRange(2, dateCol + 1, data.length - 1, 1).setNumberFormat('@');
-      }
+    if (modifiedIndices.length === 1) {
+      const onlyIdx = modifiedIndices[0];
+      applyTextFormatsForColumns_(sheet, onlyIdx + 1, 1, headers);
+      sheet.getRange(onlyIdx + 1, 1, 1, headers.length).setValues([data[onlyIdx]]);
+      invalidateBootstrapCache_();
+    } else if (modifiedIndices.length > 1) {
+      applyTextFormatsForColumns_(sheet, 2, data.length - 1, headers);
       sheet.getRange(2, 1, data.length - 1, headers.length).setValues(data.slice(1));
       invalidateBootstrapCache_();
     }
@@ -7142,9 +7457,7 @@ function batchUpdateTransactions_(ids, updates, learnRule, options) {
       undo: auditResult.undo,
       actionGroupId: auditResult.actionGroupId
     };
-  } finally {
-    lock.releaseLock();
-  }
+  }, 15000);
 }
 
 function batchDeleteTransactions_(ids) {
@@ -7152,145 +7465,186 @@ function batchDeleteTransactions_(ids) {
 }
 
 function replaceBudgets_(budgets) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.BUDGETS);
-  if (sheet.getLastRow() > 1) sheet.getRange(2, 1, sheet.getLastRow() - 1, 3).clearContent();
-  if (budgets.length) {
-    const rows = budgets.map(function (b) {
-      const thresh = Math.min(100, Math.max(10, Number(b.alert_threshold_pct) || 80));
-      return [b.category, Number(b.monthly_limit_hkd) || 0, thresh];
-    });
-    sheet.getRange(2, 1, rows.length, 3).setValues(rows);
-  }
-  invalidateBootstrapCache_();
-  return readObjects_(SHEETS.BUDGETS);
+  return withScriptLock_(function () {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const headers = ['category', 'monthly_limit_hkd', 'alert_threshold_pct'];
+    const sheet = ensureSheet_(ss, SHEETS.BUDGETS, headers, '#334155');
+    ensureColumns_(sheet, headers, '#334155');
+    const oldLastRow = sheet.getLastRow();
+    if (oldLastRow > 1) sheet.getRange(2, 1, oldLastRow - 1, headers.length).clearContent();
+    const list = Array.isArray(budgets) ? budgets : [];
+    if (list.length) {
+      const rows = list.map(function (b) {
+        const thresh = Math.min(100, Math.max(10, Number(b && b.alert_threshold_pct) || 80));
+        return [
+          sanitizeSheetValue_('category', String((b && b.category) || '').trim()),
+          Math.max(0, Number(b && b.monthly_limit_hkd) || 0),
+          thresh
+        ];
+      });
+      sheet.getRange(2, 1, rows.length, headers.length).setValues(rows);
+      if (oldLastRow - 1 > rows.length) {
+        sheet.deleteRows(rows.length + 2, (oldLastRow - 1) - rows.length);
+      }
+    } else if (oldLastRow > 1) {
+      sheet.deleteRows(2, oldLastRow - 1);
+    }
+    invalidateBootstrapCache_();
+    return readObjects_(SHEETS.BUDGETS);
+  }, 20000);
 }
 
 function replaceRecurring_(list) {
-  const lock = LockService.getScriptLock();
-  lock.waitLock(30000);
-  try {
+  return withScriptLock_(function () {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const headers = ['id', 'name', 'day_of_month', 'amount', 'currency', 'category', 'type', 'payment_method', 'active', 'last_run_ym'];
     const sheet = ensureSheet_(ss, SHEETS.RECURRING, headers, '#312E81');
     ensureColumns_(sheet, headers, '#312E81');
     const current = readObjects_(SHEETS.RECURRING);
     const merged = SharedCore.mergeRecurringDefinitions(current, Array.isArray(list) ? list : []);
-    if (sheet.getLastRow() > 1) sheet.getRange(2, 1, sheet.getLastRow() - 1, 10).clearContent();
+    const oldLastRow = sheet.getLastRow();
+    if (oldLastRow > 1) sheet.getRange(2, 1, oldLastRow - 1, headers.length).clearContent();
     if (merged.length) {
       const rows = merged.map(function (r) {
         return [
-          r.id,
-          r.name,
-          r.day_of_month,
-          r.amount,
-          r.currency || 'HKD',
-          r.category,
-          r.type || 'expense',
-          r.payment_method || '',
+          sanitizeSheetValue_('id', r.id),
+          sanitizeSheetValue_('name', r.name),
+          Number(r.day_of_month) || 1,
+          Number(r.amount) || 0,
+          sanitizeSheetValue_('currency', r.currency || 'HKD'),
+          sanitizeSheetValue_('category', r.category),
+          sanitizeSheetValue_('type', r.type || 'expense'),
+          sanitizeSheetValue_('payment_method', r.payment_method || ''),
           r.active !== false && String(r.active).toLowerCase() !== 'false',
           SharedCore.normalizeRecurringYearMonth(r.last_run_ym)
         ];
       });
-      sheet.getRange(2, 10, rows.length, 1).setNumberFormat('@');
-      sheet.getRange(2, 1, rows.length, 10).setValues(rows);
+      applyTextFormatsForColumns_(sheet, 2, rows.length, headers);
+      sheet.getRange(2, 1, rows.length, headers.length).setValues(rows);
+      if (oldLastRow - 1 > rows.length) {
+        sheet.deleteRows(rows.length + 2, (oldLastRow - 1) - rows.length);
+      }
+    } else if (oldLastRow > 1) {
+      sheet.deleteRows(2, oldLastRow - 1);
     }
     invalidateBootstrapCache_();
     return readObjects_(SHEETS.RECURRING);
-  } finally {
-    lock.releaseLock();
-  }
+  }, 30000);
 }
 
 function replaceAccounts_(list) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ensureSheet_(ss, SHEETS.ACCOUNTS, ACCOUNT_HEADERS, '#0F766E');
-  const oldLastRow = sheet.getLastRow();
-  if (oldLastRow > 1) {
-    sheet.getRange(2, 1, oldLastRow - 1, ACCOUNT_HEADERS.length).clearContent();
-  }
-  const cleanList = Array.isArray(list) ? list : [];
-  if (cleanList.length) {
-    const rows = cleanList.map(function (a, idx) {
-      return [
-        String((a && a.id) || ('acc_' + Utilities.getUuid().slice(0, 6))).trim(),
-        String((a && a.name) || ('帳戶 ' + (idx + 1))).trim(),
-        String((a && a.type) || 'credit_card').trim(),
-        String((a && a.aliases) || '').trim(),
-        Math.min(31, Math.max(0, Number(a && a.statement_day) || 0)),
-        Math.min(31, Math.max(0, Number(a && a.due_day) || 0)),
-        Math.max(0, Number(a && a.monthly_target_hkd) || 0),
-        String((a && a.color) || '#6366F1').trim(),
-        !a || a.active !== false
-      ];
-    });
-    sheet.getRange(2, 1, rows.length, ACCOUNT_HEADERS.length).setValues(rows);
-    if (oldLastRow - 1 > rows.length) {
-      sheet.deleteRows(rows.length + 2, (oldLastRow - 1) - rows.length);
+  return withScriptLock_(function () {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ensureSheet_(ss, SHEETS.ACCOUNTS, ACCOUNT_HEADERS, '#0F766E');
+    ensureColumns_(sheet, ACCOUNT_HEADERS, '#0F766E');
+    const oldLastRow = sheet.getLastRow();
+    if (oldLastRow > 1) {
+      sheet.getRange(2, 1, oldLastRow - 1, ACCOUNT_HEADERS.length).clearContent();
     }
-  }
-  invalidateBootstrapCache_();
-  return getAccountsList_();
+    const cleanList = Array.isArray(list) ? list : [];
+    if (cleanList.length) {
+      const rows = cleanList.map(function (a, idx) {
+        const rawColor = String((a && a.color) || '#6366F1').trim();
+        const safeColor = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(rawColor) ? rawColor : '#6366F1';
+        return [
+          sanitizeSheetValue_('id', String((a && a.id) || ('acc_' + Utilities.getUuid().slice(0, 6))).trim()),
+          sanitizeSheetValue_('name', String((a && a.name) || ('帳戶 ' + (idx + 1))).trim()),
+          sanitizeSheetValue_('type', String((a && a.type) || 'credit_card').trim()),
+          sanitizeSheetValue_('aliases', String((a && a.aliases) || '').trim()),
+          Math.min(31, Math.max(0, Number(a && a.statement_day) || 0)),
+          Math.min(31, Math.max(0, Number(a && a.due_day) || 0)),
+          Math.max(0, Number(a && a.monthly_target_hkd) || 0),
+          sanitizeSheetValue_('color', safeColor),
+          !a || a.active !== false
+        ];
+      });
+      sheet.getRange(2, 1, rows.length, ACCOUNT_HEADERS.length).setValues(rows);
+      if (oldLastRow - 1 > rows.length) {
+        sheet.deleteRows(rows.length + 2, (oldLastRow - 1) - rows.length);
+      }
+    } else if (oldLastRow > 1) {
+      sheet.deleteRows(2, oldLastRow - 1);
+    }
+    invalidateBootstrapCache_();
+    return getAccountsList_();
+  }, 20000);
 }
 
 function replaceCategories_(list) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ensureSheet_(ss, SHEETS.CATEGORIES, CATEGORY_HEADERS, '#7C2D12');
-  const incoming = Array.isArray(list) ? list : [];
-  const normalized = [];
-  const seen = {};
+  return withScriptLock_(function () {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ensureSheet_(ss, SHEETS.CATEGORIES, CATEGORY_HEADERS, '#7C2D12');
+    ensureColumns_(sheet, CATEGORY_HEADERS, '#7C2D12');
+    const incoming = Array.isArray(list) ? list : [];
+    const normalized = [];
+    const seen = {};
 
-  for (let i = 0; i < incoming.length; i++) {
-    const item = incoming[i];
-    if (!item) continue;
-    const lbl = String(item.label || item.id || '').trim();
-    if (!lbl || seen[lbl]) continue;
-    seen[lbl] = true;
-    const isOther = lbl === '其他';
-    normalized.push({
-      id: String(item.id || lbl).trim() || lbl,
-      label: lbl,
-      color: String(item.color || '#94A3B8').trim(),
-      icon_key: String(item.icon_key || 'dots').trim(),
-      sort_order: Number(item.sort_order) || (normalized.length + 1),
-      active: isOther ? true : (item.active !== false && String(item.active).toLowerCase() !== 'false')
-    });
-  }
-  if (!seen['其他']) {
-    normalized.push({
-      id: '其他',
-      label: '其他',
-      color: '#94A3B8',
-      icon_key: 'dots',
-      sort_order: normalized.length + 1,
-      active: true
-    });
-  }
-  normalized.sort(function (a, b) { return a.sort_order - b.sort_order; });
-
-  const oldLastRow = sheet.getLastRow();
-  if (oldLastRow > 1) {
-    sheet.getRange(2, 1, oldLastRow - 1, CATEGORY_HEADERS.length).clearContent();
-  }
-  if (normalized.length) {
-    const rows = normalized.map(function (c, idx) {
-      return [c.id, c.label, c.color, c.icon_key, idx + 1, c.active];
-    });
-    sheet.getRange(2, 1, rows.length, CATEGORY_HEADERS.length).setValues(rows);
-    if (oldLastRow - 1 > rows.length) {
-      sheet.deleteRows(rows.length + 2, (oldLastRow - 1) - rows.length);
+    for (let i = 0; i < incoming.length; i++) {
+      const item = incoming[i];
+      if (!item) continue;
+      const lbl = String(item.label || item.id || '').trim();
+      if (!lbl || seen[lbl]) continue;
+      seen[lbl] = true;
+      const isOther = lbl === '其他';
+      const rawColor = String(item.color || '#94A3B8').trim();
+      const safeColor = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(rawColor) ? rawColor : '#94A3B8';
+      normalized.push({
+        id: String(item.id || lbl).trim() || lbl,
+        label: lbl,
+        color: safeColor,
+        icon_key: String(item.icon_key || 'dots').trim(),
+        sort_order: Number(item.sort_order) || (normalized.length + 1),
+        active: isOther ? true : (item.active !== false && String(item.active).toLowerCase() !== 'false')
+      });
     }
-  }
-  invalidateBootstrapCache_();
-  return getCategoriesList_();
+    if (!seen['其他']) {
+      normalized.push({
+        id: '其他',
+        label: '其他',
+        color: '#94A3B8',
+        icon_key: 'dots',
+        sort_order: normalized.length + 1,
+        active: true
+      });
+    }
+    normalized.sort(function (a, b) { return a.sort_order - b.sort_order; });
+
+    const oldLastRow = sheet.getLastRow();
+    if (oldLastRow > 1) {
+      sheet.getRange(2, 1, oldLastRow - 1, CATEGORY_HEADERS.length).clearContent();
+    }
+    if (normalized.length) {
+      const rows = normalized.map(function (c, idx) {
+        return [
+          sanitizeSheetValue_('id', c.id),
+          sanitizeSheetValue_('label', c.label),
+          sanitizeSheetValue_('color', c.color),
+          sanitizeSheetValue_('icon_key', c.icon_key),
+          idx + 1,
+          c.active
+        ];
+      });
+      sheet.getRange(2, 1, rows.length, CATEGORY_HEADERS.length).setValues(rows);
+      if (oldLastRow - 1 > rows.length) {
+        sheet.deleteRows(rows.length + 2, (oldLastRow - 1) - rows.length);
+      }
+    } else if (oldLastRow > 1) {
+      sheet.deleteRows(2, oldLastRow - 1);
+    }
+    invalidateBootstrapCache_();
+    return getCategoriesList_();
+  }, 20000);
 }
 
 /* ==================== Milestone 6.2-6.5 Backend ==================== */
 
-function getJsonSetting_(key, fallback) {
-  const raw = getSetting_(key);
+function getJsonSetting_(key, fallback, settingsMap) {
+  const raw = settingsMap && Object.prototype.hasOwnProperty.call(settingsMap, key)
+    ? settingsMap[key]
+    : getSetting_(key);
   if (!raw) return fallback;
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = typeof raw === 'object' ? raw : JSON.parse(String(raw));
     return parsed === null || parsed === undefined ? fallback : parsed;
   } catch (e) {
     return fallback;
@@ -7303,29 +7657,31 @@ function setJsonSetting_(key, value) {
   setSetting_(key, JSON.stringify(value || {}));
 }
 
-function getSavedViews_() {
-  const views = getJsonSetting_('saved_views_json', []);
+function getSavedViews_(settingsMap) {
+  const views = getJsonSetting_('saved_views_json', [], settingsMap);
   return Array.isArray(views) ? views.slice(0, 50) : [];
 }
 
 function saveSavedViews_(payload) {
-  const incoming = Array.isArray(payload && payload.savedViews) ? payload.savedViews : [];
-  const clean = incoming.slice(0, 50).map(function (view, idx) {
-    return {
-      id: String((view && view.id) || ('view_' + Utilities.getUuid().slice(0, 8))),
-      name: String((view && view.name) || ('檢視 ' + (idx + 1))).slice(0, 80),
-      filters: SharedCore.sanitizeBackupValue((view && view.filters) || {}),
-      created_at: String((view && view.created_at) || nowHkt_()),
-      updated_at: nowHkt_()
-    };
-  });
-  setJsonSetting_('saved_views_json', clean);
-  invalidateBootstrapCache_();
-  return { ok: true, savedViews: clean };
+  return withScriptLock_(function () {
+    const incoming = Array.isArray(payload && payload.savedViews) ? payload.savedViews : [];
+    const clean = incoming.slice(0, 50).map(function (view, idx) {
+      return {
+        id: String((view && view.id) || ('view_' + Utilities.getUuid().slice(0, 8))),
+        name: String((view && view.name) || ('檢視 ' + (idx + 1))).slice(0, 80),
+        filters: SharedCore.sanitizeBackupValue((view && view.filters) || {}),
+        created_at: String((view && view.created_at) || nowHkt_()),
+        updated_at: nowHkt_()
+      };
+    });
+    setJsonSetting_('saved_views_json', clean);
+    invalidateBootstrapCache_();
+    return { ok: true, savedViews: clean };
+  }, 20000);
 }
 
-function getMonthCloseChecks_() {
-  const checks = getJsonSetting_('month_close_checks_json', {});
+function getMonthCloseChecks_(settingsMap) {
+  const checks = getJsonSetting_('month_close_checks_json', {}, settingsMap);
   return checks && typeof checks === 'object' && !Array.isArray(checks) ? checks : {};
 }
 
@@ -7334,16 +7690,18 @@ function saveMonthCloseCheck_(payload) {
   const yearMonth = String(opts.yearMonth || '').slice(0, 7);
   const itemId = String(opts.itemId || '').trim();
   if (!/^\d{4}-\d{2}$/.test(yearMonth) || !itemId) throw new Error('缺少月份或結算項目');
-  const checks = getMonthCloseChecks_();
-  const key = yearMonth + ':' + itemId;
-  if (opts.done) {
-    checks[key] = { done: true, completed_at: nowHkt_() };
-  } else {
-    delete checks[key];
-  }
-  setJsonSetting_('month_close_checks_json', checks);
-  invalidateBootstrapCache_();
-  return { ok: true, monthCloseChecks: checks };
+  return withScriptLock_(function () {
+    const checks = Object.assign({}, getMonthCloseChecks_());
+    const key = yearMonth + ':' + itemId;
+    if (opts.done) {
+      checks[key] = { done: true, completed_at: nowHkt_() };
+    } else {
+      delete checks[key];
+    }
+    setJsonSetting_('month_close_checks_json', checks);
+    invalidateBootstrapCache_();
+    return { ok: true, monthCloseChecks: checks };
+  }, 20000);
 }
 
 function sheetHeadersFor_(sheetName) {
@@ -7373,10 +7731,14 @@ function appendSheetObjects_(sheetName, objects) {
   const ensured = ensureDataSheet_(sheetName);
   const sheet = ensured.sheet;
   const headers = ensured.headers;
+  const startRow = sheet.getLastRow() + 1;
   const values = list.map(function (obj) {
-    return headers.map(function (header) { return obj && obj[header] !== undefined ? obj[header] : ''; });
+    return headers.map(function (header) {
+      return sanitizeSheetValue_(header, obj && obj[header] !== undefined ? obj[header] : '');
+    });
   });
-  sheet.getRange(sheet.getLastRow() + 1, 1, values.length, headers.length).setValues(values);
+  applyTextFormatsForColumns_(sheet, startRow, values.length, headers);
+  sheet.getRange(startRow, 1, values.length, headers.length).setValues(values);
   return values.length;
 }
 
@@ -7391,8 +7753,11 @@ function replaceSheetObjects_(sheetName, objects) {
   }
   if (list.length) {
     const values = list.map(function (obj) {
-      return headers.map(function (header) { return obj && obj[header] !== undefined ? obj[header] : ''; });
+      return headers.map(function (header) {
+        return sanitizeSheetValue_(header, obj && obj[header] !== undefined ? obj[header] : '');
+      });
     });
+    applyTextFormatsForColumns_(sheet, 2, values.length, headers);
     sheet.getRange(2, 1, values.length, headers.length).setValues(values);
     if (oldLastRow - 1 > values.length) {
       sheet.deleteRows(values.length + 2, (oldLastRow - 1) - values.length);
@@ -7437,12 +7802,16 @@ function readStatements_() {
 
 function listStatements_(payload) {
   ensureTrustFoundation_();
-  const accounts = getAccountsList_();
-  const transactions = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+  const preloaded = payload && payload.preloaded && typeof payload.preloaded === 'object' ? payload.preloaded : null;
+  const accounts = preloaded && Array.isArray(preloaded.accounts) ? preloaded.accounts : getAccountsList_();
+  const transactions = preloaded && Array.isArray(preloaded.transactions)
+    ? preloaded.transactions
+    : readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+  const savedStatements = preloaded && Array.isArray(preloaded.statements) ? preloaded.statements : readStatements_();
   const referenceDate = payload && payload.referenceDate
     ? String(payload.referenceDate).slice(0, 10)
     : Utilities.formatDate(new Date(), 'Asia/Hong_Kong', 'yyyy-MM-dd');
-  const statements = SharedCore.generateStatementCycles(accounts, readStatements_(), transactions, referenceDate)
+  const statements = SharedCore.generateStatementCycles(accounts, savedStatements, transactions, referenceDate)
     .map(function (statement) {
       const summary = SharedCore.computeStatementSummary(statement, transactions, accounts, referenceDate);
       return Object.assign({}, normalizeStatement_(statement), {
@@ -7464,16 +7833,16 @@ function saveStatement_(payload) {
   if (!incoming.id) {
     incoming.id = 'stmt_' + incoming.account_id.replace(/[^a-zA-Z0-9_-]/g, '_') + '_' + incoming.cycle_end_date.replace(/-/g, '');
   }
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
+  return withScriptLock_(function () {
     ensureTrustFoundation_();
     const accounts = getAccountsList_();
     const account = accounts.filter(function (acc) { return String(acc.id || acc.name) === incoming.account_id; })[0];
     if (!account) throw new Error('找不到結單帳戶');
     const transactions = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
     if (incoming.paid_tx_id) {
-      const paidTx = transactions.filter(function (tx) { return String(tx.id) === incoming.paid_tx_id; })[0];
+      const paidTx = transactions.filter(function (tx) {
+        return String(tx.id) === incoming.paid_tx_id && !SharedCore.isDeletedTransaction(tx);
+      })[0];
       if (!paidTx) throw new Error('找不到還款交易');
       if (paidTx.type !== 'transfer') throw new Error('還款連結必須是內部轉帳／還款交易，避免重複計入消費');
     }
@@ -7512,11 +7881,9 @@ function saveStatement_(payload) {
     return {
       ok: true,
       statement: Object.assign({}, incoming, { summary: savedSummary }),
-      statements: listStatements_({}).statements
+      statements: listStatements_({ preloaded: { accounts: accounts, transactions: transactions, statements: nextList } }).statements
     };
-  } finally {
-    lock.releaseLock();
-  }
+  }, 15000);
 }
 
 function createStatementAdjustment_(payload) {
@@ -7525,41 +7892,45 @@ function createStatementAdjustment_(payload) {
   const reason = String(opts.reason || '').trim();
   if (!statementId) throw new Error('缺少結單 ID');
   if (!reason) throw new Error('請填寫對帳調整原因');
-  const listed = listStatements_({}).statements;
-  const statement = listed.filter(function (item) { return item.id === statementId; })[0];
-  if (!statement) throw new Error('找不到結單');
-  const summary = statement.summary || SharedCore.computeStatementSummary(statement, readObjects_(SHEETS.TX), getAccountsList_());
-  if (summary.differenceHkd === null || Math.abs(summary.differenceHkd) <= 0.01) {
-    throw new Error('結單差額為零，無需調整');
-  }
-  const account = getAccountsList_().filter(function (acc) {
-    return String(acc.id || acc.name) === String(statement.account_id);
-  })[0];
-  const diff = summary.differenceHkd;
-  const result = addManualTransaction_({
-    date: statement.cycle_end_date,
-    timestamp: statement.cycle_end_date + 'T12:00:00+08:00',
-    source: 'statement_adjustment',
-    type: diff > 0 ? 'expense' : 'refund',
-    merchant: (account ? account.name : '信用卡') + ' 對帳調整',
-    merchant_raw: 'Statement adjustment ' + statement.id,
-    category: '其他',
-    amount_orig: Math.abs(diff),
-    amount_hkd: Math.abs(diff),
-    currency: 'HKD',
-    payment_method: account ? account.name : '信用卡',
-    status: 'verified',
-    note: '[對帳調整] ' + reason + ' · 結單 ' + statement.id,
-    source_ref: 'statement-adjustment:' + statement.id + ':' + Utilities.getUuid().slice(0, 8),
-    classification_source: 'manual',
-    classification_confidence: 1,
-    classification_reason: '用戶確認結單對帳調整'
-  });
-  return {
-    ok: true,
-    transaction: result.transaction,
-    statements: listStatements_({}).statements
-  };
+  return withScriptLock_(function () {
+    const accounts = getAccountsList_();
+    const transactions = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+    const listed = listStatements_({ preloaded: { accounts: accounts, transactions: transactions } }).statements;
+    const statement = listed.filter(function (item) { return item.id === statementId; })[0];
+    if (!statement) throw new Error('找不到結單');
+    const summary = statement.summary || SharedCore.computeStatementSummary(statement, transactions, accounts);
+    if (summary.differenceHkd === null || Math.abs(summary.differenceHkd) <= 0.01) {
+      throw new Error('結單差額為零，無需調整');
+    }
+    const account = accounts.filter(function (acc) {
+      return String(acc.id || acc.name) === String(statement.account_id);
+    })[0];
+    const diff = summary.differenceHkd;
+    const result = addManualTransaction_({
+      date: statement.cycle_end_date,
+      timestamp: statement.cycle_end_date + 'T12:00:00+08:00',
+      source: 'statement_adjustment',
+      type: diff > 0 ? 'expense' : 'refund',
+      merchant: (account ? account.name : '信用卡') + ' 對帳調整',
+      merchant_raw: 'Statement adjustment ' + statement.id,
+      category: '其他',
+      amount_orig: Math.abs(diff),
+      amount_hkd: Math.abs(diff),
+      currency: 'HKD',
+      payment_method: account ? account.name : '信用卡',
+      status: 'verified',
+      note: '[對帳調整] ' + reason + ' · 結單 ' + statement.id,
+      source_ref: 'statement-adjustment:' + statement.id + ':' + Utilities.getUuid().slice(0, 8),
+      classification_source: 'manual',
+      classification_confidence: 1,
+      classification_reason: '用戶確認結單對帳調整'
+    });
+    return {
+      ok: true,
+      transaction: result.transaction,
+      statements: listStatements_({}).statements
+    };
+  }, 20000);
 }
 
 function collectBackupData_(options) {
@@ -7678,160 +8049,159 @@ function applyRestore_(payload) {
     if (opts.currentBackupDownloaded !== true) throw new Error('取代還原前必須先下載現況備份');
     if (String(opts.confirmText || '').trim() !== '取代還原') throw new Error('請輸入「取代還原」確認');
   }
-  const lock = LockService.getScriptLock();
-  lock.waitLock(30000);
-  const completed = [];
-  const failed = [];
-  let preview = null;
-  try {
-    ensureTrustFoundation_();
-    const current = collectBackupData_({ includeAuditLog: false });
-    preview = SharedCore.planRestore(current, backup, mode);
-    if (!preview.valid) {
-      throw new Error('還原預覽發現無效紀錄，已停止寫入');
-    }
-    const incoming = backup.data || {};
-    const collectionSheets = {
-      transactions: SHEETS.TX,
-      merchantRules: SHEETS.RULES,
-      budgets: SHEETS.BUDGETS,
-      recurring: SHEETS.RECURRING,
-      accounts: SHEETS.ACCOUNTS,
-      categories: SHEETS.CATEGORIES,
-      statements: SHEETS.STATEMENTS
-    };
-    const currentByCollection = {
-      transactions: current.transactions,
-      merchantRules: current.merchantRules,
-      budgets: current.budgets,
-      recurring: current.recurring,
-      accounts: current.accounts,
-      categories: current.categories,
-      statements: current.statements
-    };
-    Object.keys(collectionSheets).forEach(function (collection) {
-      try {
-        const incomingList = Array.isArray(incoming[collection]) ? incoming[collection] : [];
-        if (collection === 'recurring' && mode === 'replace') {
-          const mergedRecurring = SharedCore.mergeRecurringDefinitions(currentByCollection.recurring || [], incomingList);
-          replaceSheetObjects_(collectionSheets[collection], mergedRecurring);
-          completed.push(collection + ':' + mergedRecurring.length);
-        } else if (collection === 'recurring') {
-          const mergedIncoming = SharedCore.mergeRecurringDefinitions(currentByCollection.recurring || [], incomingList);
-          const finalRecurring = (currentByCollection.recurring || []).map(function (item) {
-            const match = mergedIncoming.filter(function (candidate) {
-              return String(candidate.id || '') === String(item.id || '') ||
-                SharedCore.recurringDefinitionSignature(candidate) === SharedCore.recurringDefinitionSignature(item);
-            })[0];
-            return Object.assign({}, item, {
-              last_run_ym: SharedCore.maxRecurringYearMonth(item.last_run_ym, match && match.last_run_ym)
+  return withScriptLock_(function () {
+    const completed = [];
+    const failed = [];
+    let preview = null;
+    try {
+      ensureTrustFoundation_();
+      const current = collectBackupData_({ includeAuditLog: false });
+      preview = SharedCore.planRestore(current, backup, mode);
+      if (!preview.valid) {
+        throw new Error('還原預覽發現無效紀錄，已停止寫入');
+      }
+      const incoming = backup.data || {};
+      const collectionSheets = {
+        transactions: SHEETS.TX,
+        merchantRules: SHEETS.RULES,
+        budgets: SHEETS.BUDGETS,
+        recurring: SHEETS.RECURRING,
+        accounts: SHEETS.ACCOUNTS,
+        categories: SHEETS.CATEGORIES,
+        statements: SHEETS.STATEMENTS
+      };
+      const currentByCollection = {
+        transactions: current.transactions,
+        merchantRules: current.merchantRules,
+        budgets: current.budgets,
+        recurring: current.recurring,
+        accounts: current.accounts,
+        categories: current.categories,
+        statements: current.statements
+      };
+      Object.keys(collectionSheets).forEach(function (collection) {
+        try {
+          const incomingList = Array.isArray(incoming[collection]) ? incoming[collection] : [];
+          if (collection === 'recurring' && mode === 'replace') {
+            const mergedRecurring = SharedCore.mergeRecurringDefinitions(currentByCollection.recurring || [], incomingList);
+            replaceSheetObjects_(collectionSheets[collection], mergedRecurring);
+            completed.push(collection + ':' + mergedRecurring.length);
+          } else if (collection === 'recurring') {
+            const mergedIncoming = SharedCore.mergeRecurringDefinitions(currentByCollection.recurring || [], incomingList);
+            const finalRecurring = (currentByCollection.recurring || []).map(function (item) {
+              const match = mergedIncoming.filter(function (candidate) {
+                return String(candidate.id || '') === String(item.id || '') ||
+                  SharedCore.recurringDefinitionSignature(candidate) === SharedCore.recurringDefinitionSignature(item);
+              })[0];
+              return Object.assign({}, item, {
+                last_run_ym: SharedCore.maxRecurringYearMonth(item.last_run_ym, match && match.last_run_ym)
+              });
             });
-          });
-          const currentIds = {};
-          const currentSignatures = {};
-          finalRecurring.forEach(function (item) {
-            currentIds[String(item.id || '')] = true;
-            currentSignatures[SharedCore.recurringDefinitionSignature(item)] = true;
-          });
-          const recurringAdditions = mergedIncoming.filter(function (item) {
-            return !currentIds[String(item.id || '')] &&
-              !currentSignatures[SharedCore.recurringDefinitionSignature(item)];
-          });
-          replaceSheetObjects_(collectionSheets[collection], finalRecurring.concat(recurringAdditions));
-          completed.push(collection + ':+' + recurringAdditions.length);
-        } else if (mode === 'replace') {
-          replaceSheetObjects_(collectionSheets[collection], incomingList);
-          completed.push(collection + ':' + incomingList.length);
+            const currentIds = {};
+            const currentSignatures = {};
+            finalRecurring.forEach(function (item) {
+              currentIds[String(item.id || '')] = true;
+              currentSignatures[SharedCore.recurringDefinitionSignature(item)] = true;
+            });
+            const recurringAdditions = mergedIncoming.filter(function (item) {
+              return !currentIds[String(item.id || '')] &&
+                !currentSignatures[SharedCore.recurringDefinitionSignature(item)];
+            });
+            replaceSheetObjects_(collectionSheets[collection], finalRecurring.concat(recurringAdditions));
+            completed.push(collection + ':+' + recurringAdditions.length);
+          } else if (mode === 'replace') {
+            replaceSheetObjects_(collectionSheets[collection], incomingList);
+            completed.push(collection + ':' + incomingList.length);
+          } else {
+            const existingKeys = {};
+            (currentByCollection[collection] || []).forEach(function (item) {
+              const key = restoreCollectionKey_(collection, item);
+              if (key) existingKeys[key] = true;
+              if (collection === 'transactions' && item.source_ref) existingKeys['ref:' + item.source_ref] = true;
+              if (collection === 'transactions' && item.client_mutation_id) existingKeys['mutation:' + item.client_mutation_id] = true;
+            });
+            const additions = incomingList.filter(function (item) {
+              const key = restoreCollectionKey_(collection, item);
+              if (key && existingKeys[key]) return false;
+              if (collection === 'transactions' && item.source_ref && existingKeys['ref:' + item.source_ref]) return false;
+              if (collection === 'transactions' && item.client_mutation_id && existingKeys['mutation:' + item.client_mutation_id]) return false;
+              if (key) existingKeys[key] = true;
+              return true;
+            });
+            appendSheetObjects_(collectionSheets[collection], additions);
+            completed.push(collection + ':+' + additions.length);
+          }
+        } catch (err) {
+          failed.push({ collection: collection, error: redactSecrets_(err && err.message ? err.message : err).slice(0, 300) });
+        }
+      });
+      try {
+        const incomingViews = Array.isArray(incoming.savedViews) ? incoming.savedViews : [];
+        if (mode === 'replace') {
+          saveSavedViews_({ savedViews: incomingViews });
         } else {
-          const existingKeys = {};
-          (currentByCollection[collection] || []).forEach(function (item) {
-            const key = restoreCollectionKey_(collection, item);
-            if (key) existingKeys[key] = true;
-            if (collection === 'transactions' && item.source_ref) existingKeys['ref:' + item.source_ref] = true;
-            if (collection === 'transactions' && item.client_mutation_id) existingKeys['mutation:' + item.client_mutation_id] = true;
-          });
-          const additions = incomingList.filter(function (item) {
-            const key = restoreCollectionKey_(collection, item);
-            if (key && existingKeys[key]) return false;
-            if (collection === 'transactions' && item.source_ref && existingKeys['ref:' + item.source_ref]) return false;
-            if (collection === 'transactions' && item.client_mutation_id && existingKeys['mutation:' + item.client_mutation_id]) return false;
-            if (key) existingKeys[key] = true;
-            return true;
-          });
-          appendSheetObjects_(collectionSheets[collection], additions);
-          completed.push(collection + ':+' + additions.length);
+          const existingViews = getSavedViews_();
+          const seen = {};
+          existingViews.forEach(function (view) { seen[String(view.id || view.name)] = true; });
+          const mergedViews = existingViews.concat(incomingViews.filter(function (view) {
+            return !seen[String(view.id || view.name)];
+          }));
+          saveSavedViews_({ savedViews: mergedViews });
         }
+        completed.push('savedViews');
       } catch (err) {
-        failed.push({ collection: collection, error: String(err.message || err).slice(0, 300) });
+        failed.push({ collection: 'savedViews', error: redactSecrets_(err && err.message ? err.message : err).slice(0, 300) });
       }
-    });
-    try {
-      const incomingViews = Array.isArray(incoming.savedViews) ? incoming.savedViews : [];
-      if (mode === 'replace') {
-        saveSavedViews_({ savedViews: incomingViews });
-      } else {
-        const existingViews = getSavedViews_();
-        const seen = {};
-        existingViews.forEach(function (view) { seen[String(view.id || view.name)] = true; });
-        const mergedViews = existingViews.concat(incomingViews.filter(function (view) {
-          return !seen[String(view.id || view.name)];
+      try {
+        completed.push.apply(completed, applyRestoreSettings_(incoming.settings || {}, mode).map(function (key) {
+          return 'settings.' + key;
         }));
-        saveSavedViews_({ savedViews: mergedViews });
+      } catch (err) {
+        failed.push({ collection: 'settings', error: redactSecrets_(err && err.message ? err.message : err).slice(0, 300) });
       }
-      completed.push('savedViews');
-    } catch (err) {
-      failed.push({ collection: 'savedViews', error: String(err.message || err).slice(0, 300) });
-    }
-    try {
-      completed.push.apply(completed, applyRestoreSettings_(incoming.settings || {}, mode).map(function (key) {
-        return 'settings.' + key;
-      }));
-    } catch (err) {
-      failed.push({ collection: 'settings', error: String(err.message || err).slice(0, 300) });
-    }
-    const groupId = makeActionGroupId_();
-    recordAuditEntries_([{
-      actor: 'user',
-      action: mode === 'replace' ? 'restore_replace' : 'restore_merge',
-      entity_type: 'backup',
-      entity_id: String(backup.exportedAt || ''),
-      action_group_id: groupId,
-      diff: {
-        before: { transactionCount: current.transactions.length },
-        after: {
-          mode: mode,
-          completed: completed,
-          failedCount: failed.length,
-          projectedTransactionCount: preview.projectedTransactionCount
-        }
-      },
-      details: { message: failed.length ? '還原部分完成' : '還原完成', count: completed.length }
-    }]);
-    invalidateBootstrapCache_();
-    return {
-      ok: true,
-      partial: failed.length > 0,
-      mode: mode,
-      preview: preview,
-      completed: completed,
-      failed: failed,
-      actionGroupId: groupId
-    };
-  } catch (err) {
-    if (completed.length) {
+      const groupId = makeActionGroupId_();
+      recordAuditEntries_([{
+        actor: 'user',
+        action: mode === 'replace' ? 'restore_replace' : 'restore_merge',
+        entity_type: 'backup',
+        entity_id: String(backup.exportedAt || ''),
+        action_group_id: groupId,
+        diff: {
+          before: { transactionCount: current.transactions.length },
+          after: {
+            mode: mode,
+            completed: completed,
+            failedCount: failed.length,
+            projectedTransactionCount: preview.projectedTransactionCount
+          }
+        },
+        details: { message: failed.length ? '還原部分完成' : '還原完成', count: completed.length }
+      }]);
+      invalidateBootstrapCache_();
       return {
         ok: true,
-        partial: true,
+        partial: failed.length > 0,
         mode: mode,
         preview: preview,
         completed: completed,
-        failed: failed.concat([{ collection: 'restore', error: String(err.message || err).slice(0, 300) }])
+        failed: failed,
+        actionGroupId: groupId
       };
+    } catch (err) {
+      if (completed.length) {
+        invalidateBootstrapCache_();
+        return {
+          ok: true,
+          partial: true,
+          mode: mode,
+          preview: preview,
+          completed: completed,
+          failed: failed.concat([{ collection: 'restore', error: redactSecrets_(err && err.message ? err.message : err).slice(0, 300) }])
+        };
+      }
+      throw err;
     }
-    throw err;
-  } finally {
-    lock.releaseLock();
-  }
+  }, 30000);
 }
 
 function previewImport_(payload) {
@@ -7854,9 +8224,7 @@ function previewImport_(payload) {
 
 function applyImport_(payload) {
   const opts = payload || {};
-  const lock = LockService.getScriptLock();
-  lock.waitLock(30000);
-  try {
+  return withScriptLock_(function () {
     ensureTrustFoundation_();
     let records = Array.isArray(opts.records) ? opts.records : [];
     let headers = Array.isArray(opts.headers) ? opts.headers : [];
@@ -7872,6 +8240,7 @@ function applyImport_(payload) {
       trustStatus: opts.trustStatus === true
     });
     const groupId = makeActionGroupId_();
+    const toAppend = [];
     const created = [];
     const auditPairs = [];
     plan.rows.filter(function (row) { return row.action === 'create'; }).forEach(function (row) {
@@ -7890,11 +8259,14 @@ function applyImport_(payload) {
           tx.category = check.allocations[0].category;
         }
       }
-      appendObject_(SHEETS.TX, tx);
+      toAppend.push(tx);
       const normalized = normalizeTransactionForOutput_(tx);
       created.push(normalized);
       auditPairs.push({ before: {}, after: normalized });
     });
+    if (toAppend.length) {
+      appendSheetObjects_(SHEETS.TX, toAppend);
+    }
     const audit = auditTransactionPairs_(auditPairs, {
       actor: 'user',
       action: 'import_transactions',
@@ -7920,9 +8292,7 @@ function applyImport_(payload) {
       undo: audit.undo,
       actionGroupId: groupId
     };
-  } finally {
-    lock.releaseLock();
-  }
+  }, 30000);
 }
 
 function findTransactionRow_(id) {
@@ -7951,8 +8321,9 @@ function findTransactionRow_(id) {
 
 function writeTransactionRow_(found, tx) {
   const rowVals = found.headers.map(function (header) {
-    return tx[header] !== undefined ? tx[header] : '';
+    return sanitizeSheetValue_(header, tx[header] !== undefined ? tx[header] : '');
   });
+  applyTextFormatsForColumns_(found.sheet, found.rowIndex + 1, 1, found.headers);
   found.sheet.getRange(found.rowIndex + 1, 1, 1, found.headers.length).setValues([rowVals]);
   found.data[found.rowIndex] = rowVals;
 }
@@ -7962,9 +8333,7 @@ function mergeTransactions_(payload) {
   const primaryId = String(opts.primaryId || '').trim();
   const secondaryId = String(opts.secondaryId || '').trim();
   if (!primaryId || !secondaryId || primaryId === secondaryId) throw new Error('請選擇兩筆不同帳目合併');
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
+  return withScriptLock_(function () {
     ensureTrustFoundation_();
     const primaryFound = findTransactionRow_(primaryId);
     const secondaryFound = findTransactionRow_(secondaryId);
@@ -8008,9 +8377,7 @@ function mergeTransactions_(payload) {
       undo: audit.undo,
       actionGroupId: audit.actionGroupId
     };
-  } finally {
-    lock.releaseLock();
-  }
+  }, 15000);
 }
 
 function unmergeTransaction_(payload) {
@@ -8032,9 +8399,7 @@ function linkRefund_(payload) {
   const refundId = String(opts.refundId || '').trim();
   const originalId = String(opts.originalId || '').trim();
   if (!refundId) throw new Error('缺少退款帳目');
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
+  return withScriptLock_(function () {
     ensureTrustFoundation_();
     const refundFound = findTransactionRow_(refundId);
     if (!refundFound) throw new Error('找不到退款帳目');
@@ -8074,9 +8439,7 @@ function linkRefund_(payload) {
       undo: audit.undo,
       actionGroupId: audit.actionGroupId
     };
-  } finally {
-    lock.releaseLock();
-  }
+  }, 15000);
 }
 
 function checkAndNotifyStatementReminders_() {
@@ -8118,9 +8481,7 @@ function checkAndNotifyStatementReminders_() {
 
 
 function settleSplit_(payload) {
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
+  return withScriptLock_(function () {
     const opts = payload || {};
     const incomingTxId = String(opts.incomingTxId || '').trim();
     const rawAllocations = Array.isArray(opts.allocations) ? opts.allocations : [];
@@ -8181,6 +8542,7 @@ function settleSplit_(payload) {
 
     let incomingObj = null;
     let incomingRowIdx = -1;
+    let existingIncLinks = [];
     let totalAllocated = 0;
     for (let i = 0; i < allocations.length; i++) {
       totalAllocated = Math.round((totalAllocated + allocations[i].amount) * 100) / 100;
@@ -8195,14 +8557,21 @@ function settleSplit_(payload) {
       if (SharedCore.isDeletedTransaction(incomingObj)) {
         throw new Error('收款入帳已在回收桶，請先還原再結算');
       }
-      const maxIncoming = Number(incomingObj.amount_hkd) || 0;
+      existingIncLinks = SharedCore.parseLinkedAllocations(incomingObj.linked_tx_id);
+      let alreadyAllocated = 0;
+      for (let i = 0; i < existingIncLinks.length; i++) {
+        alreadyAllocated = Math.round((alreadyAllocated + (Number(existingIncLinks[i].amount) || 0)) * 100) / 100;
+      }
+      const maxIncoming = Math.max(0, Math.round(((Number(incomingObj.amount_hkd) || 0) - alreadyAllocated) * 100) / 100);
       if (totalAllocated > maxIncoming + 0.01) {
-        throw new Error('分配金額合計不可超過該筆收款金額 HK$' + maxIncoming.toFixed(2));
+        throw new Error('分配金額合計不可超過該筆收款剩餘可用金額 HK$' + maxIncoming.toFixed(2));
       }
     }
 
     const updatedTransactions = [];
     const auditPairs = [];
+    const appliedIncomingAllocations = [];
+    const modifiedSet = {};
     for (let i = 0; i < allocations.length; i++) {
       const alloc = allocations[i];
       const tIdx = rowIdxById[alloc.txId] !== undefined ? rowIdxById[alloc.txId] : -1;
@@ -8217,16 +8586,21 @@ function settleSplit_(payload) {
       const gross = Number(target.amount_hkd) || 0;
       const prevRec = Math.max(0, Number(target.recovered_hkd) || 0);
       const nextRec = Math.min(gross, Math.round((prevRec + alloc.amount) * 100) / 100);
+      const appliedAmount = Math.max(0, Math.round((nextRec - prevRec) * 100) / 100);
       target.recovered_hkd = nextRec;
       target.my_share_hkd = Math.round((gross - nextRec) * 100) / 100;
-      if (incomingTxId) {
+      if (incomingTxId && appliedAmount > 0) {
         const existingTargetLinks = SharedCore.parseLinkedAllocations(target.linked_tx_id);
         target.linked_tx_id = SharedCore.formatLinkedAllocations(
-          existingTargetLinks.concat([{ txId: incomingTxId, amount: alloc.amount }])
+          existingTargetLinks.concat([{ txId: incomingTxId, amount: appliedAmount }])
         );
+        appliedIncomingAllocations.push({ txId: alloc.txId, amount: appliedAmount });
       }
       touchTransactionMetadata_(targetBefore, target);
-      data[tIdx] = headers.map(function (h) { return target[h] !== undefined ? target[h] : ''; });
+      data[tIdx] = headers.map(function (h) {
+        return sanitizeSheetValue_(h, target[h] !== undefined ? target[h] : '');
+      });
+      modifiedSet[tIdx] = true;
       const normalizedTarget = normalizeTransactionForOutput_(target);
       updatedTransactions.push(normalizedTarget);
       auditPairs.push({ before: targetBefore, after: normalizedTarget });
@@ -8234,22 +8608,31 @@ function settleSplit_(payload) {
 
     if (incomingObj && incomingRowIdx !== -1) {
       const incomingBefore = Object.assign({}, incomingObj);
-      const existingIncLinks = SharedCore.parseLinkedAllocations(incomingObj.linked_tx_id);
       incomingObj.type = 'transfer';
       incomingObj.category = '內部轉帳';
       incomingObj.status = 'verified';
-      incomingObj.linked_tx_id = SharedCore.formatLinkedAllocations(existingIncLinks.concat(allocations));
+      incomingObj.linked_tx_id = SharedCore.formatLinkedAllocations(existingIncLinks.concat(appliedIncomingAllocations));
       incomingObj.note = appendNote_(incomingObj.note, '已結算 AA 拆帳');
       touchTransactionMetadata_(incomingBefore, incomingObj);
-      data[incomingRowIdx] = headers.map(function (h) { return incomingObj[h] !== undefined ? incomingObj[h] : ''; });
+      data[incomingRowIdx] = headers.map(function (h) {
+        return sanitizeSheetValue_(h, incomingObj[h] !== undefined ? incomingObj[h] : '');
+      });
+      modifiedSet[incomingRowIdx] = true;
       incomingObj = normalizeTransactionForOutput_(incomingObj);
       updatedTransactions.push(incomingObj);
       auditPairs.push({ before: incomingBefore, after: incomingObj });
     }
 
-    if (dateCol !== -1) {
-      sheet.getRange(2, dateCol + 1, data.length - 1, 1).setNumberFormat('@');
+    for (let r = 1; r < data.length; r++) {
+      if (modifiedSet[r]) continue;
+      data[r] = headers.map(function (header, idx) {
+        const val = TEXT_ONLY_DATE_HEADERS_[header]
+          ? normalizeSheetCell_(header, data[r][idx], ssTz)
+          : data[r][idx];
+        return sanitizeSheetValue_(header, val);
+      });
     }
+    applyTextFormatsForColumns_(sheet, 2, data.length - 1, headers);
     sheet.getRange(2, 1, data.length - 1, headers.length).setValues(data.slice(1));
     invalidateBootstrapCache_();
 
@@ -8265,90 +8648,106 @@ function settleSplit_(payload) {
       undo: auditResult.undo,
       actionGroupId: auditResult.actionGroupId
     };
-  } finally {
-    lock.releaseLock();
-  }
+  }, 15000);
 }
 
 function upsertRule_(rule) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RULES);
-  const rows = readObjects_(SHEETS.RULES);
   const pat = String((rule && rule.pattern) || '').trim();
   if (!pat) throw new Error('規則關鍵字不可為空');
+  return withScriptLock_(function () {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const ruleHeaders = ['id', 'pattern', 'match_type', 'category', 'type', 'normalized_name', 'hit_count', 'updated_at'];
+    const sheet = ensureSheet_(ss, SHEETS.RULES, ruleHeaders, '#475569');
+    const entries = readObjectsWithRow_(SHEETS.RULES);
+    const patLower = pat.toLowerCase();
+    const ruleType = (rule && rule.type) || 'expense';
+    const finalCat = ruleType === 'transfer'
+      ? '內部轉帳'
+      : (ruleType === 'income' ? '收入' : (ruleType === 'investment' ? '投資儲蓄' : ((rule && rule.category) || '其他')));
+    const matchType = (rule && (rule.match_type === 'exact' || rule.match_type === 'regex')) ? rule.match_type : 'contains';
+    const normName = String((rule && rule.normalized_name) || pat).trim() || pat;
+    const now = new Date().toISOString();
 
-  const patLower = pat.toLowerCase();
-  const ruleType = (rule && rule.type) || 'expense';
-  const finalCat = ruleType === 'transfer'
-    ? '內部轉帳'
-    : (ruleType === 'income' ? '收入' : (ruleType === 'investment' ? '投資儲蓄' : ((rule && rule.category) || '其他')));
-  const matchType = (rule && (rule.match_type === 'exact' || rule.match_type === 'regex')) ? rule.match_type : 'contains';
-  const normName = String((rule && rule.normalized_name) || pat).trim() || pat;
-  const now = new Date().toISOString();
-
-  let hitIdx = -1;
-  let matchedById = false;
-  if (rule && rule.id) {
-    for (let i = 0; i < rows.length; i++) {
-      if (String(rows[i].id || '') === String(rule.id)) {
-        hitIdx = i;
-        matchedById = true;
-        break;
+    let hitEntry = null;
+    let matchedById = false;
+    if (rule && rule.id) {
+      for (let i = 0; i < entries.length; i++) {
+        if (String(entries[i].obj.id || '') === String(rule.id)) {
+          hitEntry = entries[i];
+          matchedById = true;
+          break;
+        }
       }
     }
-  }
-  if (hitIdx === -1) {
-    for (let i = 0; i < rows.length; i++) {
-      if (String(rows[i].pattern || '').trim().toLowerCase() === patLower) {
-        hitIdx = i;
-        break;
+    if (!hitEntry) {
+      for (let i = 0; i < entries.length; i++) {
+        if (String(entries[i].obj.pattern || '').trim().toLowerCase() === patLower) {
+          hitEntry = entries[i];
+          break;
+        }
       }
     }
-  }
 
-  if (hitIdx !== -1) {
-    const prevHits = Number(rows[hitIdx].hit_count) || 0;
-    const nextHits = matchedById ? prevHits : prevHits + 1;
-    sheet.getRange(hitIdx + 2, 2, 1, 7).setValues([[pat, matchType, finalCat, ruleType, normName, nextHits, now]]);
+    if (hitEntry) {
+      const prevHits = Number(hitEntry.obj.hit_count) || 0;
+      const nextHits = matchedById ? prevHits : prevHits + 1;
+      sheet.getRange(hitEntry.rowNumber, 2, 1, 7).setValues([[
+        sanitizeSheetValue_('pattern', pat),
+        sanitizeSheetValue_('match_type', matchType),
+        sanitizeSheetValue_('category', finalCat),
+        sanitizeSheetValue_('type', ruleType),
+        sanitizeSheetValue_('normalized_name', normName),
+        nextHits,
+        sanitizeSheetValue_('updated_at', now)
+      ]]);
+      invalidateBootstrapCache_();
+      return readObjects_(SHEETS.RULES);
+    }
+
+    appendObject_(SHEETS.RULES, {
+      id: 'rule_' + Utilities.getUuid().slice(0, 6),
+      pattern: pat,
+      match_type: matchType,
+      category: finalCat,
+      type: ruleType,
+      normalized_name: normName,
+      hit_count: (rule && rule.hit_count !== undefined) ? (Number(rule.hit_count) || 1) : 1,
+      updated_at: now
+    });
     invalidateBootstrapCache_();
     return readObjects_(SHEETS.RULES);
-  }
-
-  appendObject_(SHEETS.RULES, {
-    id: 'rule_' + Utilities.getUuid().slice(0, 6),
-    pattern: pat,
-    match_type: matchType,
-    category: finalCat,
-    type: ruleType,
-    normalized_name: normName,
-    hit_count: (rule && rule.hit_count !== undefined) ? (Number(rule.hit_count) || 1) : 1,
-    updated_at: now
-  });
-  invalidateBootstrapCache_();
-  return readObjects_(SHEETS.RULES);
+  }, 15000);
 }
 
 function deleteRule_(id, pattern) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RULES);
-  const data = sheet.getDataRange().getValues();
-  let deleted = false;
-  for (let r = data.length - 1; r >= 1; r--) {
-    if ((id && data[r][0] === id) || (pattern && data[r][1] === pattern)) {
-      sheet.deleteRow(r + 1);
-      deleted = true;
+  return withScriptLock_(function () {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RULES);
+    if (!sheet || sheet.getLastRow() <= 1) return;
+    const data = sheet.getDataRange().getValues();
+    let deleted = false;
+    for (let r = data.length - 1; r >= 1; r--) {
+      if ((id && data[r][0] === id) || (pattern && data[r][1] === pattern)) {
+        sheet.deleteRow(r + 1);
+        deleted = true;
+      }
     }
-  }
-  if (deleted) invalidateBootstrapCache_();
+    if (deleted) invalidateBootstrapCache_();
+  }, 15000);
 }
 
 function incrementRuleHit_(id) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RULES);
-  const data = sheet.getDataRange().getValues();
-  for (let r = 1; r < data.length; r++) {
-    if (data[r][0] === id) {
-      sheet.getRange(r + 1, 7).setValue((Number(data[r][6]) || 0) + 1);
-      break;
+  if (!id) return;
+  return withScriptLock_(function () {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.RULES);
+    if (!sheet || sheet.getLastRow() <= 1) return;
+    const data = sheet.getDataRange().getValues();
+    for (let r = 1; r < data.length; r++) {
+      if (data[r][0] === id) {
+        sheet.getRange(r + 1, 7).setValue((Number(data[r][6]) || 0) + 1);
+        break;
+      }
     }
-  }
+  }, 15000);
 }
 
 function getSetting_(key) {
@@ -8360,15 +8759,22 @@ function getSetting_(key) {
 }
 
 function setSetting_(key, value) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SETTINGS);
-  const rows = readObjects_(SHEETS.SETTINGS);
-  for (let i = 0; i < rows.length; i++) {
-    if (rows[i].key === key) {
-      sheet.getRange(i + 2, 2).setValue(value);
-      return;
+  const k = String(key || '');
+  if (!k) return;
+  return withScriptLock_(function () {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ensureSheet_(ss, SHEETS.SETTINGS, ['key', 'value'], '#1E293B');
+    const entries = readObjectsWithRow_(SHEETS.SETTINGS);
+    const safeVal = sanitizeSheetValue_('value', value);
+    for (let i = 0; i < entries.length; i++) {
+      if (String(entries[i].obj.key || '') === k) {
+        sheet.getRange(entries[i].rowNumber, 2).setValue(safeVal);
+        return;
+      }
     }
-  }
-  sheet.appendRow([key, value]);
+    const nextRow = Math.max(2, sheet.getLastRow() + 1);
+    sheet.getRange(nextRow, 1, 1, 2).setValues([[sanitizeSheetValue_('key', k), safeVal]]);
+  }, 15000);
 }
 
 /* ==================== Telegram Push Notifications ==================== */
@@ -8576,7 +8982,7 @@ function sendTelegramMessage_(botToken, chatId, htmlText) {
       event_type: 'failed',
       status: 'failed',
       duration_ms: Date.now() - startedAt,
-      error_code: err.message || 'telegram_failed',
+      error_code: redactSecrets_(err && err.message ? err.message : err) || 'telegram_failed',
       details: { stage: 'telegram_failed', kind: kind }
     });
     throw err;

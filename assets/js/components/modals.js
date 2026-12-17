@@ -140,17 +140,24 @@ export function bindCurrencyPicker(prefix, initialCode, onChange) {
 let isConfirmBusy = false;
 let lastFocusedElement = null;
 let modalKeyHandler = null;
-function trapModalFocus(backdrop, panel, closeFn) {
+function trapModalFocus(backdrop, panel, closeFn, { focusPanel = true } = {}) {
   if (!lastFocusedElement) lastFocusedElement = document.activeElement;
   backdrop.setAttribute('role', 'dialog');
   backdrop.setAttribute('aria-modal', 'true');
   const focusables = () => Array.from(panel.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter((el) => el.offsetParent !== null);
-  setTimeout(() => { const items = focusables(); const target = panel.querySelector('[autofocus]') || items.find((el) => el.id !== 'modal-close') || items[0]; if (target) target.focus(); }, 30);
+  if (focusPanel) {
+    setTimeout(() => { const items = focusables(); const target = panel.querySelector('[autofocus]') || items.find((el) => el.id !== 'modal-close') || items[0]; if (target) target.focus(); }, 30);
+  }
   if (modalKeyHandler) document.removeEventListener('keydown', modalKeyHandler, true);
   modalKeyHandler = (event) => {
     const activeBackdrop = document.getElementById('confirm-backdrop')?.classList.contains('open') ? document.getElementById('confirm-backdrop') : document.getElementById('modal-backdrop');
     if (!activeBackdrop || !activeBackdrop.classList.contains('open')) return;
-    if (event.key === 'Escape') { event.preventDefault(); closeFn(); return; }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeFn();
+      return;
+    }
     if (event.key !== 'Tab') return;
     const activePanel = activeBackdrop.querySelector('.modal-panel, .confirm-panel') || activeBackdrop.firstElementChild;
     const items = Array.from(activePanel.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter((el) => el.offsetParent !== null);
@@ -198,7 +205,13 @@ export function closeModal() {
 export function closeConfirmModal() {
   if (isConfirmBusy) return;
   document.getElementById('confirm-backdrop').classList.remove('open');
-  if (!document.getElementById('modal-backdrop')?.classList.contains('open')) releaseModalFocus();
+  const modalBackdrop = document.getElementById('modal-backdrop');
+  const modalPanel = document.getElementById('modal-panel');
+  if (modalBackdrop && modalBackdrop.classList.contains('open') && modalPanel) {
+    trapModalFocus(modalBackdrop, modalPanel, closeModal, { focusPanel: false });
+  } else {
+    releaseModalFocus();
+  }
 }
 
 function readMathValue(id, fallback = 0) {
@@ -819,7 +832,7 @@ export function openEditModal(tx) {
 
     ${
       isIncomeSettleCandidate
-        ? `<button id="btn-settle-from-edit" class="btn btn-sm" style="width:100%;margin-bottom:14px;border-color:rgba(16,185,129,0.45);color:#34D399;background:rgba(16,185,129,0.1);" type="button">🤝 將此入帳結算為 AA 找數 (1對多)</button>`
+        ? `<button id="btn-settle-from-edit" class="btn btn-sm" style="width:100%;margin-bottom:14px;border-color:rgba(16,185,129,0.45);color:var(--text-emerald);background:rgba(16,185,129,0.1);" type="button">🤝 將此入帳結算為 AA 找數 (1對多)</button>`
         : ''
     }
 
@@ -887,10 +900,10 @@ export function openEditModal(tx) {
       content: `
     <div class="aa-box" style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap;">
-        <span style="font-size:12.5px;font-weight:700;color:#C7D2FE;">AA 夾錢 / 待收拆帳</span>
+        <span style="font-size:12.5px;font-weight:700;color:var(--text-indigo);">AA 夾錢 / 待收拆帳</span>
         <div style="display:flex;gap:10px;align-items:center;">
-          <span id="aa-pending-preview" class="num" style="font-size:12px;font-weight:700;color:#FBBF24;">${initialExpected > recovered ? `待收：${formatHKD(Math.max(0, initialExpected - recovered))}` : ''}</span>
-          <span id="aa-net-preview" class="num" style="font-size:13px;font-weight:700;color:#34D399;">個人實付：${formatHKD(calculateNetShare(initialHkd, recovered))}</span>
+          <span id="aa-pending-preview" class="num" style="font-size:12px;font-weight:700;color:var(--text-amber);">${initialExpected > recovered ? `待收：${formatHKD(Math.max(0, initialExpected - recovered))}` : ''}</span>
+          <span id="aa-net-preview" class="num" style="font-size:13px;font-weight:700;color:var(--text-emerald);">個人實付：${formatHKD(calculateNetShare(initialHkd, recovered))}</span>
         </div>
       </div>
       <div class="chip-row" style="margin-bottom:8px;">
@@ -952,7 +965,7 @@ export function openEditModal(tx) {
     </section>
 
     ${tx.type === 'expense' && refundInfo ? `<div class="refund-summary-box num">原交易總額 ${formatHKD(refundInfo.grossHkd)} · 已退款 ${formatHKD(refundInfo.refundedHkd)} · 淨額 ${formatHKD(refundInfo.netHkd)} · 尚可退款 ${formatHKD(refundInfo.remainingHkd)}</div>` : ''}
-    ${tx.type === 'refund' ? `<div class="form-field full refund-link-field"><label class="field-label" for="edit-refund-original">連結原消費交易</label><select id="edit-refund-original" class="input"><option value="">未連結</option>${refundCandidates.map((item) => `<option value="${escapeHtml(item.id)}" ${tx.refund_of_tx_id === item.id ? 'selected' : ''}>${escapeHtml(item.date || '')} ${escapeHtml(item.merchant || '消費')} ${formatHKD(item.amount_hkd || 0, { decimals: 0 })}</option>`).join('')}</select><small>儲存時會驗證退款唔超過原交易尚可退款金額。</small></div>` : ''}
+    <div id="edit-refund-link-wrap" class="form-field full refund-link-field" style="${selectedType === 'refund' ? '' : 'display:none;'}"><label class="field-label" for="edit-refund-original">連結原消費交易</label><select id="edit-refund-original" class="input"><option value="">未連結</option>${refundCandidates.map((item) => `<option value="${escapeHtml(item.id)}" ${tx.refund_of_tx_id === item.id ? 'selected' : ''}>${escapeHtml(item.date || '')} ${escapeHtml(item.merchant || '消費')} ${formatHKD(item.amount_hkd || 0, { decimals: 0 })}</option>`).join('')}</select><small>儲存時會驗證退款唔超過原交易尚可退款金額。</small></div>
 
     <div class="attachment-reserved" aria-disabled="true">
       <strong>收據附件：未啟用</strong>
@@ -998,7 +1011,7 @@ export function openEditModal(tx) {
 
   const origInput = document.getElementById('edit-amount-orig');
   const hkdInput = document.getElementById('edit-amount-hkd');
-  attachMathInput(origInput, { prefix: selectedCurrency === 'HKD' ? 'HK$' : selectedCurrency });
+  attachMathInput(origInput, { prefix: () => (selectedCurrency === 'HKD' ? 'HK$' : selectedCurrency) });
   attachMathInput(hkdInput, { prefix: 'HK$', allowToolbar: false });
   attachMathInput(document.getElementById('edit-split-expected'), { prefix: 'HK$', allowToolbar: false });
   attachMathInput(document.getElementById('edit-recovered'), { prefix: 'HK$', allowToolbar: false });
@@ -1007,14 +1020,14 @@ export function openEditModal(tx) {
   const fxHintEl = document.getElementById('edit-fx-hint');
 
   const getCurrentHkdGross = () => {
-    if (selectedCurrency === 'HKD') return Number(origInput.value) || 0;
-    return Number(hkdInput.value) || 0;
+    if (selectedCurrency === 'HKD') return readMathValue(origInput, 0);
+    return readMathValue(hkdInput, 0);
   };
 
   const updatePreview = () => {
     const g = getCurrentHkdGross();
-    const r = Number(document.getElementById('edit-recovered').value) || 0;
-    const exp = Number(document.getElementById('edit-split-expected').value) || 0;
+    const r = readMathValue('edit-recovered', 0);
+    const exp = readMathValue('edit-split-expected', 0);
     const pend = computePendingSplitHkd({ split_expected_hkd: exp, recovered_hkd: r });
     document.getElementById('aa-net-preview').textContent = `個人實付：${formatHKD(calculateNetShare(g, r))}`;
     document.getElementById('aa-pending-preview').textContent = pend > 0 ? `待收：${formatHKD(pend)}` : '';
@@ -1026,7 +1039,7 @@ export function openEditModal(tx) {
       ? '帳單總額 (HKD)'
       : `原幣金額 (${selectedCurrency} ${meta.symbol})`;
 
-    const origVal = Number(origInput.value) || 0;
+    const origVal = readMathValue(origInput, 0);
     if (selectedCurrency === 'HKD') {
       hkdWrap.style.display = 'none';
       fxHintEl.style.display = 'none';
@@ -1038,7 +1051,7 @@ export function openEditModal(tx) {
       if (recalcHkd) {
         hkdInput.value = amount_hkd;
       }
-      const shownHkd = Number(hkdInput.value) || amount_hkd;
+      const shownHkd = readMathValue(hkdInput, 0) || amount_hkd;
       fxHintEl.innerHTML = `<span>即時參考匯率：1 ${escapeHtml(selectedCurrency)} ≈ HK$${fx_rate}</span><strong class="num">${formatCurrencyAmount(origVal, selectedCurrency)} → ${formatHKD(shownHkd)}</strong>`;
     }
     updatePreview();
@@ -1046,7 +1059,7 @@ export function openEditModal(tx) {
 
   bindCurrencyPicker('edit', selectedCurrency, (nextCode) => {
     selectedCurrency = nextCode;
-    syncFxHint(true);
+    origInput.dispatchEvent(new Event('input', { bubbles: true }));
   });
 
   origInput.addEventListener('input', () => syncFxHint(true));
@@ -1056,19 +1069,34 @@ export function openEditModal(tx) {
   syncFxHint(false);
 
   const allocationRowsEl = document.getElementById('allocation-rows');
-  const renderAllocations = () => {
+  const updateAllocationSummary = () => {
     const gross = getCurrentHkdGross();
+    const total = allocations.reduce((sum, item) => sum + (Number(item.amount_hkd) || 0), 0);
+    const remaining = Math.round((gross - total) * 100) / 100;
+    const remEl = document.getElementById('allocation-remaining');
+    if (remEl) {
+      remEl.textContent = allocations.length ? `已分配 ${formatHKD(total)} · 尚差 ${formatHKD(remaining, { signed: true })}` : '';
+    }
+  };
+  const renderAllocations = () => {
     allocationRowsEl.innerHTML = allocations.length ? allocations.map((item, idx) => `
       <div class="allocation-row">
         <select class="input" data-allocation-cat="${idx}" aria-label="分配分類 ${idx + 1}">${activeCats.map((c) => `<option value="${escapeHtml(c.id)}" ${item.category === c.id ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}</select>
         <input class="input num" data-allocation-amt="${idx}" type="number" min="0" step="0.01" value="${item.amount_hkd}" aria-label="分配金額 ${idx + 1}" />
         <button class="btn btn-sm btn-danger" data-allocation-remove="${idx}" type="button" aria-label="移除分配 ${idx + 1}">移除</button>
       </div>`).join('') : '<div class="allocation-empty">目前使用單一分類；加入第二個分類後會按分配入統計。</div>';
-    const total = allocations.reduce((sum, item) => sum + (Number(item.amount_hkd) || 0), 0);
-    const remaining = Math.round((gross - total) * 100) / 100;
-    document.getElementById('allocation-remaining').textContent = allocations.length ? `已分配 ${formatHKD(total)} · 尚差 ${formatHKD(remaining, { signed: true })}` : '';
-    allocationRowsEl.querySelectorAll('[data-allocation-cat]').forEach((el) => el.addEventListener('change', () => { allocations[Number(el.dataset.allocationCat)].category = el.value; }));
-    allocationRowsEl.querySelectorAll('[data-allocation-amt]').forEach((el) => el.addEventListener('input', () => { allocations[Number(el.dataset.allocationAmt)].amount_hkd = Number(el.value) || 0; renderAllocations(); const input = allocationRowsEl.querySelector(`[data-allocation-amt="${el.dataset.allocationAmt}"]`); if (input) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); } }));
+    updateAllocationSummary();
+    allocationRowsEl.querySelectorAll('[data-allocation-cat]').forEach((el) => el.addEventListener('change', () => {
+      const i = Number(el.dataset.allocationCat);
+      if (allocations[i]) allocations[i].category = el.value;
+    }));
+    allocationRowsEl.querySelectorAll('[data-allocation-amt]').forEach((el) => el.addEventListener('input', () => {
+      const i = Number(el.dataset.allocationAmt);
+      if (!allocations[i]) return;
+      const val = Number(el.value);
+      allocations[i].amount_hkd = Number.isFinite(val) && val >= 0 ? val : 0;
+      updateAllocationSummary();
+    }));
     allocationRowsEl.querySelectorAll('[data-allocation-remove]').forEach((el) => el.addEventListener('click', () => { allocations.splice(Number(el.dataset.allocationRemove), 1); renderAllocations(); }));
   };
   document.getElementById('btn-add-allocation').addEventListener('click', () => {
@@ -1078,8 +1106,8 @@ export function openEditModal(tx) {
     renderAllocations();
   });
   document.getElementById('btn-clear-allocations').addEventListener('click', () => { allocations = []; renderAllocations(); });
-  origInput.addEventListener('input', renderAllocations);
-  hkdInput.addEventListener('input', renderAllocations);
+  origInput.addEventListener('input', updateAllocationSummary);
+  hkdInput.addEventListener('input', updateAllocationSummary);
   renderAllocations();
   if (pendingOctopus) {
     setTimeout(() => origInput.focus(), 50);
@@ -1100,6 +1128,8 @@ export function openEditModal(tx) {
       }
       const learnWrap = document.getElementById('edit-learn-wrap');
       if (learnWrap) learnWrap.style.display = selectedType === 'income' ? 'none' : 'flex';
+      const refundWrap = document.getElementById('edit-refund-link-wrap');
+      if (refundWrap) refundWrap.style.display = selectedType === 'refund' ? 'flex' : 'none';
     });
   });
 
@@ -1149,15 +1179,36 @@ export function openEditModal(tx) {
     });
   });
 
-  document.getElementById('btn-save-tx').addEventListener('click', async () => {
+  const saveTxBtn = document.getElementById('btn-save-tx');
+  saveTxBtn.addEventListener('click', async () => {
+    if (saveTxBtn.disabled) return;
+    const origBtnText = saveTxBtn.textContent;
+    saveTxBtn.disabled = true;
+    saveTxBtn.textContent = '儲存中...';
     try {
-      const nextOrig = Number(origInput.value) || 0;
-      if (pendingOctopus && selectedType === 'expense' && !(nextOrig > 0)) {
+      const nextOrig = readMathValue(origInput, NaN);
+      const keepPendingOctopusDraft =
+        pendingOctopus &&
+        tx.status === 'needs_review' &&
+        Number(nextOrig) === 0 &&
+        String(origInput.value || '').trim() === '0';
+      if (pendingOctopus && selectedType === 'expense' && (!Number.isFinite(nextOrig) || (nextOrig <= 0 && !keepPendingOctopusDraft))) {
         showToast('請輸入大於 0 的實際金額', 'error');
         origInput.focus();
         return;
       }
-      const nextHkd = selectedCurrency === 'HKD' ? nextOrig : (Number(hkdInput.value) || convertToHkd(nextOrig, selectedCurrency, state.fxRates).amount_hkd);
+      if (!pendingOctopus && (!Number.isFinite(nextOrig) || nextOrig <= 0)) {
+        showToast('請輸入大於 0 的有效金額', 'error');
+        origInput.focus();
+        return;
+      }
+      const nextHkd = selectedCurrency === 'HKD'
+        ? nextOrig
+        : (readMathValue(hkdInput, 0) || convertToHkd(nextOrig, selectedCurrency, state.fxRates).amount_hkd);
+      if (!keepPendingOctopusDraft && (!Number.isFinite(nextHkd) || nextHkd <= 0)) {
+        showToast('請輸入大於 0 的折合港幣金額', 'error');
+        return;
+      }
       const nextDate = document.getElementById('edit-date').value || dateVal;
       const rawNote = document.getElementById('edit-note').value.trim();
       const cleanedNote =
@@ -1179,6 +1230,7 @@ export function openEditModal(tx) {
         category: selectedType === 'transfer' ? '內部轉帳' : selectedType === 'income' ? '收入' : selectedType === 'investment' ? '投資儲蓄' : selectedCat,
         note: cleanedNote
       };
+      if (keepPendingOctopusDraft) updates.status = 'needs_review';
       if (allocations.length) {
         const check = normalizeCategoryAllocations(allocations, nextHkd, selectedCat);
         if (!check.valid) { showToast(`分類分配尚差 ${formatHKD(check.remaining, { signed: true })}，請調整至等於總額`, 'error'); return; }
@@ -1210,6 +1262,11 @@ export function openEditModal(tx) {
       showUndoToast(learnRule ? '已儲存帳目並學習商戶規則' : '已更新帳目', res.undo);
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      if (document.body.contains(saveTxBtn)) {
+        saveTxBtn.disabled = false;
+        saveTxBtn.textContent = origBtnText;
+      }
     }
   });
 
@@ -1353,7 +1410,7 @@ export function openQuickAddModal() {
   document.getElementById('modal-close').addEventListener('click', closeModal);
 
   const updateFxHint = () => {
-    const amt = Number(document.getElementById('add-amount').value) || 0;
+    const amt = readMathValue('add-amount', 0);
     const meta = CURRENCIES[selectedCurrency] || { code: selectedCurrency, symbol: selectedCurrency };
     document.getElementById('add-amount-label').textContent =
       selectedCurrency === 'HKD' ? '金額 (HKD)' : `金額 (${selectedCurrency} ${meta.symbol})`;
@@ -1373,7 +1430,7 @@ export function openQuickAddModal() {
 
   const currencyCtrl = bindCurrencyPicker('add', selectedCurrency, (nextCode) => {
     selectedCurrency = nextCode;
-    updateFxHint();
+    document.getElementById('add-amount')?.dispatchEvent(new Event('input', { bubbles: true }));
   });
 
   const setAddType = (nextType) => {
@@ -1387,7 +1444,9 @@ export function openQuickAddModal() {
     document.querySelectorAll('[data-add-cat]').forEach((b) => b.classList.toggle('active', b.dataset.addCat === catId));
   };
 
-  attachMathInput(document.getElementById('add-amount'), { prefix: 'HK$' });
+  attachMathInput(document.getElementById('add-amount'), {
+    prefix: () => (selectedCurrency === 'HKD' ? 'HK$' : selectedCurrency)
+  });
   attachMathInput(document.getElementById('add-split-expected'), { prefix: 'HK$', allowToolbar: false });
   attachMathInput(document.getElementById('add-recovered'), { prefix: 'HK$', allowToolbar: false });
   document.getElementById('add-amount').addEventListener('input', updateFxHint);
@@ -1507,12 +1566,17 @@ export function openQuickAddModal() {
     });
   });
 
-  document.getElementById('btn-submit-add').addEventListener('click', async () => {
+  const submitAddBtn = document.getElementById('btn-submit-add');
+  submitAddBtn.addEventListener('click', async () => {
+    if (submitAddBtn.disabled) return;
     const amountOrig = readMathValue('add-amount', NaN);
-    if (!amountOrig || amountOrig <= 0) {
+    if (!Number.isFinite(amountOrig) || amountOrig <= 0) {
       showToast('請輸入大於 0 的金額', 'error');
       return;
     }
+    const origText = submitAddBtn.textContent;
+    submitAddBtn.disabled = true;
+    submitAddBtn.textContent = '寫入中...';
     const dateVal = document.getElementById('add-date').value || today;
     const nowTime = formatHktTimeWithSeconds(new Date());
     const fallbackMerchant =
@@ -1549,6 +1613,11 @@ export function openQuickAddModal() {
       showToast('已成功記帳！');
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      if (document.body.contains(submitAddBtn)) {
+        submitAddBtn.disabled = false;
+        submitAddBtn.textContent = origText;
+      }
     }
   });
 }
@@ -1609,11 +1678,11 @@ export function openRecurringModal(existingRec = null) {
       </div>
       <div class="form-field">
         <label class="field-label" for="rec-day">每月日期 (1-31)</label>
-        <input id="rec-day" class="input num" type="number" min="1" max="31" value="${existingRec ? existingRec.day_of_month : 1}" />
+        <input id="rec-day" class="input num" type="number" min="1" max="31" value="${escapeHtml(existingRec ? existingRec.day_of_month : 1)}" />
       </div>
       <div class="form-field">
         <label class="field-label" id="rec-amt-label" for="rec-amt">金額 (${escapeHtml(selectedCurrency)})</label>
-        <input id="rec-amt" class="input num" type="text" inputmode="decimal" placeholder="88 或 253/2" value="${existingRec ? existingRec.amount : ''}" />
+        <input id="rec-amt" class="input num" type="text" inputmode="decimal" placeholder="88 或 253/2" value="${escapeHtml(existingRec ? existingRec.amount : '')}" />
       </div>
       <div class="form-field" id="rec-cat-wrap" style="${recType !== 'expense' ? 'display:none;' : ''}">
         <label class="field-label" for="rec-cat">分類</label>
@@ -1676,7 +1745,7 @@ export function openRecurringModal(existingRec = null) {
 
   bindCurrencyPicker('rec', selectedCurrency, (nextCode) => {
     selectedCurrency = nextCode;
-    updateRecFxHint();
+    document.getElementById('rec-amt')?.dispatchEvent(new Event('input', { bubbles: true }));
   });
   attachMathInput(document.getElementById('rec-amt'), {
     prefix: () => (selectedCurrency === 'HKD' ? 'HK$' : selectedCurrency)
@@ -1684,20 +1753,27 @@ export function openRecurringModal(existingRec = null) {
   document.getElementById('rec-amt').addEventListener('input', updateRecFxHint);
   updateRecFxHint();
 
-  document.getElementById('btn-save-rec').addEventListener('click', async () => {
+  const saveRecBtn = document.getElementById('btn-save-rec');
+  saveRecBtn.addEventListener('click', async () => {
+    if (saveRecBtn.disabled) return;
     const name = document.getElementById('rec-name').value.trim();
-    const amount = readMathValue('rec-amt', 0);
-    if (!name || !amount || amount <= 0) {
+    const amount = readMathValue('rec-amt', NaN);
+    const rawDay = Math.trunc(Number(document.getElementById('rec-day').value));
+    if (!name || !Number.isFinite(amount) || amount <= 0) {
       showToast('請填寫項目名稱與大於 0 的金額', 'error');
       return;
     }
+    const dayOfMonth = Math.min(31, Math.max(1, Number.isFinite(rawDay) && rawDay >= 1 ? rawDay : 1));
+    const origText = saveRecBtn.textContent;
+    saveRecBtn.disabled = true;
+    saveRecBtn.textContent = '儲存中...';
 
     const updatedItem = {
       ...(existingRec || {}),
       id: isEdit ? existingRec.id : `rec_${Date.now()}`,
       name,
-      day_of_month: Math.min(31, Math.max(1, Number(document.getElementById('rec-day').value) || 1)),
-      amount,
+      day_of_month: dayOfMonth,
+      amount: Math.round(amount * 100) / 100,
       currency: selectedCurrency,
       category: recType === 'investment' ? '投資儲蓄' : recType === 'income' ? '收入' : document.getElementById('rec-cat').value,
       type: recType,
@@ -1717,6 +1793,11 @@ export function openRecurringModal(existingRec = null) {
       showToast(isEdit ? '已更新固定排程項目' : '已新增固定排程項目');
     } catch (err) {
       showToast(err.message || '儲存失敗', 'error');
+    } finally {
+      if (document.body.contains(saveRecBtn)) {
+        saveRecBtn.disabled = false;
+        saveRecBtn.textContent = origText;
+      }
     }
   });
 }
@@ -1866,23 +1947,6 @@ export function openTriageModal(startTxId = null) {
             <span class="triage-date">${escapeHtml(tx.date || '')} ${escapeHtml(formatHktTime(tx.timestamp || ''))}</span>
           </div>
           <div class="triage-merchant">${escapeHtml(tx.merchant || '未命名商戶')}</div>
-
-    <section class="allocation-editor" aria-label="多分類分配">
-      <div class="allocation-head"><div><strong>多分類分配</strong><small>一筆交易可拆入多個分類；總額必須等於港幣總額，AA／退款會按比例分攤。</small></div><button id="btn-add-allocation" class="btn btn-sm" type="button">+ 加入分類</button></div>
-      <div id="allocation-rows"></div>
-      <div class="allocation-foot"><span id="allocation-remaining" class="num"></span><button id="btn-clear-allocations" class="btn btn-sm" type="button">清除分配（單一分類）</button></div>
-    </section>
-
-    ${tx.type === 'expense' && refundInfo ? `<div class="refund-summary-box num">原交易總額 ${formatHKD(refundInfo.grossHkd)} · 已退款 ${formatHKD(refundInfo.refundedHkd)} · 淨額 ${formatHKD(refundInfo.netHkd)} · 尚可退款 ${formatHKD(refundInfo.remainingHkd)}</div>` : ''}
-    ${tx.type === 'refund' ? `<div class="form-field full refund-link-field"><label class="field-label" for="edit-refund-original">連結原消費交易</label><select id="edit-refund-original" class="input"><option value="">未連結</option>${refundCandidates.map((item) => `<option value="${escapeHtml(item.id)}" ${tx.refund_of_tx_id === item.id ? 'selected' : ''}>${escapeHtml(item.date || '')} ${escapeHtml(item.merchant || '消費')} ${formatHKD(item.amount_hkd || 0, { decimals: 0 })}</option>`).join('')}</select><small>儲存時會驗證退款唔超過原交易尚可退款金額。</small></div>` : ''}
-
-    <div class="attachment-reserved" aria-disabled="true">
-      <strong>收據附件：未啟用</strong>
-      <span>為保障私隱，Google Drive 收據原圖保留尚未啟用；需要你先確認 Drive 資料夾、權限同保留期。OCR 後唔會將原圖 base64 存入 Sheets。</span>
-      <button class="btn btn-sm" type="button" disabled>上載附件（待確認）</button>
-    </div>
-
-    ${classificationHtml(tx)}
           ${tx.note ? `<div class="triage-note">${escapeHtml(tx.note)}</div>` : ''}
 
           <div class="form-field" style="margin-top:12px;">
@@ -1927,13 +1991,27 @@ export function openTriageModal(startTxId = null) {
       setTimeout(() => amtInput?.focus(), 40);
     }
 
+    let isTriageBusy = false;
+    const setTriageBusy = (busy) => {
+      isTriageBusy = busy;
+      ['triage-delete', 'triage-skip', 'triage-aa', 'triage-confirm'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = busy;
+      });
+      document.querySelectorAll('[data-triage-cat]').forEach((el) => {
+        el.disabled = busy;
+      });
+    };
+
     async function commitAndNext(patch, auditAction = 'triage_confirm') {
+      if (isTriageBusy) return;
       const nextAmt = readMathValue('triage-amount', currentAmt);
       if (!Number.isFinite(nextAmt) || nextAmt <= 0) {
         showToast('請輸入有效金額', 'error');
         amtInput?.focus();
         return;
       }
+      setTriageBusy(true);
       const learnRule = Boolean(document.getElementById('triage-learn-rule')?.checked);
       const finalPatch = {
         amount_hkd: nextAmt,
@@ -1946,7 +2024,7 @@ export function openTriageModal(startTxId = null) {
           learnRule,
           auditAction,
           undoLabel: '復原 Triage 操作'
-        });
+        }, state.fxRates);
         const updated = res.transaction || res;
         const i = state.transactions.findIndex((x) => x.id === tx.id);
         if (i !== -1) state.transactions[i] = updated || { ...tx, ...finalPatch };
@@ -1954,6 +2032,7 @@ export function openTriageModal(startTxId = null) {
         idx += 1;
         renderCard();
       } catch (err) {
+        setTriageBusy(false);
         showToast(err.message || '更新失敗', 'error');
       }
     }
@@ -1969,6 +2048,7 @@ export function openTriageModal(startTxId = null) {
     });
 
     document.getElementById('triage-aa').addEventListener('click', () => {
+      if (isTriageBusy) return;
       const nextAmt = readMathValue('triage-amount', currentAmt);
       if (!Number.isFinite(nextAmt) || nextAmt <= 0) {
         showToast('請先輸入有效金額', 'error');
@@ -1984,11 +2064,14 @@ export function openTriageModal(startTxId = null) {
     });
 
     document.getElementById('triage-skip').addEventListener('click', () => {
+      if (isTriageBusy) return;
       idx += 1;
       renderCard();
     });
 
     document.getElementById('triage-delete').addEventListener('click', async () => {
+      if (isTriageBusy) return;
+      setTriageBusy(true);
       try {
         const res = await LedgerApi.deleteTransaction(tx.id);
         state.transactions = state.transactions.filter((x) => x.id !== tx.id);
@@ -1997,6 +2080,7 @@ export function openTriageModal(startTxId = null) {
         idx += 1;
         renderCard();
       } catch (err) {
+        setTriageBusy(false);
         showToast(err.message || '刪除失敗', 'error');
       }
     });

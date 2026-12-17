@@ -143,7 +143,7 @@ export function renderOverview(root) {
       <div class="budget-item">
         <div class="budget-top">
           <span class="budget-cat"><span style="color:${cat.color};display:inline-flex;">${renderCategoryIcon(cat.id, 15)}</span>${escapeHtml(cat.label)}</span>
-          <span class="num" style="font-weight:600;color:${cls === 'over' ? '#FDA4AF' : 'var(--text-primary)'};">${limit > 0 ? `${realPct}%` : '無上限'}</span>
+          <span class="num" style="font-weight:600;color:${cls === 'over' ? 'var(--text-rose)' : 'var(--text-primary)'};">${limit > 0 ? `${realPct}%` : '無上限'}</span>
         </div>
         <div class="progress-track"><div class="progress-fill ${cls}" style="width:${limit > 0 ? pct : 0}%"></div></div>
         <div class="budget-foot num"><span>已用 ${formatHKD(spent, { decimals: 0 })}</span><span>${limit > 0 ? `上限 ${formatHKD(limit, { decimals: 0 })}` : '點擊調整'}</span></div>

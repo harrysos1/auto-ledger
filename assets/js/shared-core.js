@@ -1986,7 +1986,7 @@ export function planCsvImport(records, mapping, existingTransactions, options) {
       category: type === 'income' ? '收入' : type === 'transfer' ? '內部轉帳' : type === 'investment' ? '投資儲蓄' : (get('category') || '其他'),
       amount_orig: roundMoney_(amountOrig || amountHkd),
       currency: currency,
-      fx_rate: currency === 'HKD' || !amountOrig ? 1 : roundMoney_(amountHkd / amountOrig),
+      fx_rate: currency === 'HKD' || !amountOrig ? 1 : Math.round((amountHkd / amountOrig) * 100000) / 100000,
       amount_hkd: amountHkd,
       recovered_hkd: recovered,
       my_share_hkd: roundMoney_(amountHkd - recovered),
@@ -2685,6 +2685,9 @@ export function computeCashFlowForecast(input) {
   var expenseMtd = 0;
   var investmentMtd = 0;
   var variableMtd = 0;
+  var futureLoggedSameMonthIncome = 0;
+  var futureLoggedSameMonthExpense = 0;
+  var futureLoggedSameMonthInvestment = 0;
   var pendingAa = 0;
   var oldestPendingAa = null;
   transactions.forEach(function (tx) {
@@ -2694,13 +2697,20 @@ export function computeCashFlowForecast(input) {
       pendingAa += pending;
       if (!oldestPendingAa || date < String(oldestPendingAa.date || '')) oldestPendingAa = tx;
     }
-    if (date.indexOf(yearMonth) !== 0 || date > referenceDate) return;
+    if (date.indexOf(yearMonth) !== 0) return;
+    if (date > referenceDate) {
+      if (tx.type === 'income') futureLoggedSameMonthIncome += Math.abs(Number(tx.amount_hkd) || 0);
+      else if (tx.type === 'investment') futureLoggedSameMonthInvestment += Math.abs(personalNetHkd(tx));
+      else if (tx.type === 'expense' || tx.type === 'refund') futureLoggedSameMonthExpense += spendContributionHkd(tx);
+      return;
+    }
     if (tx.type === 'income') incomeReceived += Math.abs(Number(tx.amount_hkd) || 0);
     else if (tx.type === 'investment') investmentMtd += Math.abs(personalNetHkd(tx));
     else if (tx.type === 'expense' || tx.type === 'refund') {
       var contribution = spendContributionHkd(tx);
       expenseMtd += contribution;
-      var isRecurringTx = tx.source === 'recurring' || String(tx.source_ref || '').indexOf('recurring:') === 0;
+      var srcRef = String(tx.source_ref || '');
+      var isRecurringTx = tx.source === 'recurring' || srcRef.indexOf('recurring_') === 0 || srcRef.indexOf('recurring:') === 0;
       if (!isRecurringTx && Math.abs(contribution) < 5000) variableMtd += contribution;
     }
   });
@@ -2708,6 +2718,9 @@ export function computeCashFlowForecast(input) {
   expenseMtd = roundMoney_(Math.max(0, expenseMtd));
   investmentMtd = roundMoney_(investmentMtd);
   variableMtd = roundMoney_(Math.max(0, variableMtd));
+  futureLoggedSameMonthIncome = roundMoney_(futureLoggedSameMonthIncome);
+  futureLoggedSameMonthExpense = roundMoney_(Math.max(0, futureLoggedSameMonthExpense));
+  futureLoggedSameMonthInvestment = roundMoney_(futureLoggedSameMonthInvestment);
   pendingAa = roundMoney_(pendingAa);
 
   var expectedRemainingIncome = 0;
@@ -2780,9 +2793,17 @@ export function computeCashFlowForecast(input) {
   });
 
   var budgetPace = computeBudgetPace(transactions, budgets, referenceDate);
-  var totalBudget = roundMoney_(budgetPace.reduce(function (sum, item) { return sum + item.limit; }, 0));
-  var budgetSpent = roundMoney_(budgetPace.reduce(function (sum, item) { return sum + item.spent; }, 0));
-  var budgetHeadroom = roundMoney_(totalBudget - budgetSpent - remainingRecurringExpense);
+  var budgetedItems = budgetPace.filter(function (item) { return item.limit > 0; });
+  var budgetedCategoryMap = {};
+  budgetedItems.forEach(function (item) { budgetedCategoryMap[item.category] = true; });
+  var remainingBudgetedRecurringExpense = 0;
+  Object.keys(recurringCategoryRemaining).forEach(function (cat) {
+    if (budgetedCategoryMap[cat]) remainingBudgetedRecurringExpense += recurringCategoryRemaining[cat];
+  });
+  remainingBudgetedRecurringExpense = roundMoney_(remainingBudgetedRecurringExpense);
+  var totalBudget = roundMoney_(budgetedItems.reduce(function (sum, item) { return sum + item.limit; }, 0));
+  var budgetSpent = roundMoney_(budgetedItems.reduce(function (sum, item) { return sum + item.spent; }, 0));
+  var budgetHeadroom = roundMoney_(totalBudget - budgetSpent - remainingBudgetedRecurringExpense);
   var budgetRemainingForVariable = Math.max(0, budgetHeadroom);
 
   var variableEstimates = [];
@@ -2803,7 +2824,8 @@ export function computeCashFlowForecast(input) {
       var day = Number(date.slice(8, 10));
       if (day < histStartDay) return;
       if (tx.type !== 'expense' && tx.type !== 'refund') return;
-      if (tx.source === 'recurring' || String(tx.source_ref || '').indexOf('recurring:') === 0) return;
+      var histSrcRef = String(tx.source_ref || '');
+      if (tx.source === 'recurring' || histSrcRef.indexOf('recurring_') === 0 || histSrcRef.indexOf('recurring:') === 0) return;
       var contribution = spendContributionHkd(tx);
       if (Math.abs(contribution) >= 5000) return;
       histTotal += contribution;
@@ -2820,11 +2842,11 @@ export function computeCashFlowForecast(input) {
   if (variableLow > variableForecast) variableLow = variableForecast;
   if (variableHigh < variableForecast) variableHigh = variableForecast;
 
-  var projectedExpense = roundMoney_(expenseMtd + remainingRecurringExpense + variableForecast);
-  var projectedExpenseLow = roundMoney_(expenseMtd + remainingRecurringExpense + variableLow);
-  var projectedExpenseHigh = roundMoney_(expenseMtd + remainingRecurringExpense + variableHigh);
-  var projectedIncome = roundMoney_(incomeReceived + expectedRemainingIncome);
-  var projectedInvestment = roundMoney_(investmentMtd + remainingRecurringInvestment);
+  var projectedExpense = roundMoney_(Math.max(0, expenseMtd + futureLoggedSameMonthExpense + remainingRecurringExpense + variableForecast));
+  var projectedExpenseLow = roundMoney_(Math.max(0, expenseMtd + futureLoggedSameMonthExpense + remainingRecurringExpense + variableLow));
+  var projectedExpenseHigh = roundMoney_(Math.max(0, expenseMtd + futureLoggedSameMonthExpense + remainingRecurringExpense + variableHigh));
+  var projectedIncome = roundMoney_(incomeReceived + futureLoggedSameMonthIncome + expectedRemainingIncome);
+  var projectedInvestment = roundMoney_(investmentMtd + futureLoggedSameMonthInvestment + remainingRecurringInvestment);
   var taxCfg = normalizeTaxReserveConfig(opts.taxReserve);
   var estimatedTax = 0;
   if (projectedIncome > 0 && taxCfg.mode === 'rate') estimatedTax = roundMoney_(projectedIncome * taxCfg.value / 100);
@@ -2835,7 +2857,7 @@ export function computeCashFlowForecast(input) {
 
   var targetSavingsRate = Math.max(0, Math.min(80, Number(opts.targetSavingsRate) || 20));
   var incomeBasedSafe = roundMoney_(
-    projectedIncome - estimatedTax - expenseMtd - remainingRecurringExpense -
+    projectedIncome - estimatedTax - expenseMtd - futureLoggedSameMonthExpense - remainingRecurringExpense -
     projectedInvestment - (projectedIncome * targetSavingsRate / 100)
   );
   var safeBasis = totalBudget > 0 ? 'budget' : 'income_target';
@@ -3071,6 +3093,13 @@ export function computeStatementSummary(statement, transactions, accounts, refer
   var account = accountList.filter(function (acc) {
     return String(acc.id || acc.name) === String(stmt.account_id);
   })[0] || null;
+  var activePool = accountList.filter(function (acc) {
+    return acc && acc.active !== false && String(acc.active).toLowerCase() !== 'false';
+  });
+  var matchPool = activePool.slice();
+  if (account && !matchPool.some(function (acc) { return String(acc.id || acc.name) === String(account.id || account.name); })) {
+    matchPool.push(account);
+  }
   var grossExpense = 0;
   var refunds = 0;
   var adjustments = 0;
@@ -3081,8 +3110,8 @@ export function computeStatementSummary(statement, transactions, accounts, refer
     if (!tx || isDeletedTransaction(tx)) return;
     var date = String(tx.date || '').slice(0, 10);
     if (!date || date < String(stmt.cycle_start_date || '') || date > String(stmt.cycle_end_date || '')) return;
-    var matched = account ? matchAccountForTx(tx, [account]) : null;
-    if (!matched) return;
+    var matched = account ? matchAccountForTx(tx, matchPool) : null;
+    if (!matched || String(matched.id || matched.name) !== String(account.id || account.name)) return;
     var isAdjustment = String(tx.note || '').indexOf('[對帳調整]') !== -1 || tx.source === 'statement_adjustment';
     if (tx.type === 'expense') {
       if (isAdjustment) adjustments += Math.abs(Number(tx.amount_hkd) || 0);
@@ -3091,7 +3120,8 @@ export function computeStatementSummary(statement, transactions, accounts, refer
       txCount += 1;
       matchedTransactions.push(tx);
     } else if (tx.type === 'refund') {
-      refunds += Math.abs(Number(tx.amount_hkd) || 0);
+      if (isAdjustment) adjustments -= Math.abs(Number(tx.amount_hkd) || 0);
+      else refunds += Math.abs(Number(tx.amount_hkd) || 0);
       personalNet -= Math.abs(personalNetHkd(tx));
       txCount += 1;
       matchedTransactions.push(tx);
@@ -3179,7 +3209,16 @@ export function computeMonthCloseChecklist(input) {
     var occurrence = recurringOccurrenceInMonth_(item, yearMonth);
     return occurrence <= referenceDate && !recurringAlreadyLogged_(item, occurrence, transactions);
   });
-  var budgetPace = computeBudgetPace(transactions, opts.budgets || [], referenceDate);
+  var budgetRefDate = referenceDate;
+  if (yearMonth !== referenceDate.slice(0, 7)) {
+    var ymParts = yearMonth.split('-');
+    var ymY = Number(ymParts[0]);
+    var ymM = Number(ymParts[1]);
+    if (ymY && ymM >= 1 && ymM <= 12) {
+      budgetRefDate = clampDayYmd_(ymY, ymM, daysInMonthUtc_(ymY, ymM));
+    }
+  }
+  var budgetPace = computeBudgetPace(transactions, opts.budgets || [], budgetRefDate);
   var overBudget = budgetPace.filter(function (item) { return item.budgetPct >= 100; });
   var lastBackupAt = String(opts.lastBackupAt || '');
   var backupAgeDays = lastBackupAt ? Math.floor((Date.now() - new Date(lastBackupAt).getTime()) / 86400000) : null;
