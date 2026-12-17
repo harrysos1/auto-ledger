@@ -110,6 +110,22 @@
             <span id="mode-dot" class="mode-dot demo"></span>
             <span id="mode-text">Demo 預覽</span>
           </button>
+          <script>
+            (function () {
+              try {
+                var raw = localStorage.getItem('auto_ledger_config_v1') || '';
+                var isLive = /"mode"\s*:\s*"live"/.test(raw) && /"gasUrl"\s*:\s*"[^"]+"/.test(raw);
+                if (!isLive) return;
+                document.documentElement.dataset.initialMode = 'live';
+                var dot = document.getElementById('mode-dot');
+                var text = document.getElementById('mode-text');
+                var pill = document.getElementById('btn-mode-pill');
+                if (dot) dot.className = 'mode-dot live';
+                if (text) text.textContent = 'Live · 載入中';
+                if (pill) pill.title = 'Live Google Sheets · 正在載入帳目';
+              } catch (e) {}
+            })();
+          </script>
           <button id="btn-quick-add-top" class="btn btn-primary btn-sm" type="button">
             + 快速記帳
           </button>
@@ -118,6 +134,18 @@
 
       <!-- Dynamic View Container -->
       <section id="view-root"></section>
+      <script>
+        (function () {
+          if (document.documentElement.dataset.initialMode !== 'live') return;
+          var root = document.getElementById('view-root');
+          if (!root) return;
+          root.innerHTML = '<div class="startup-loading" role="status" aria-live="polite" aria-label="載入你嘅帳目">' +
+            '<div class="startup-loading-title">載入你嘅帳目…</div>' +
+            '<div class="startup-skeleton startup-skeleton-hero"></div>' +
+            '<div class="startup-skeleton-grid"><div class="startup-skeleton"></div><div class="startup-skeleton"></div></div>' +
+            '<div class="startup-skeleton startup-skeleton-list"></div></div>';
+        })();
+      </script>
     </main>
   </div>
 

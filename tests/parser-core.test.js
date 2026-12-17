@@ -81,7 +81,7 @@ import {
   setRuntimeCategories
 } from '../assets/js/config.js';
 import { computeResizeDimensions } from '../assets/js/ocr.js';
-import { LedgerApi, resetDemoState } from '../assets/js/api.js';
+import { LedgerApi, getCachedLiveBootstrap, normalizeCachedLiveBootstrapData, resetDemoState } from '../assets/js/api.js';
 import { buildCsvContent } from '../assets/js/exporter.js';
 import { buildDemoLedger } from '../assets/js/demo-data.js';
 
@@ -2032,6 +2032,51 @@ test('planOctopusAccessTapCleanup selects only exact 2026-12-17 HK$3.50 access r
   assertEqual(planOctopusAccessTapCleanup([
     { ...incident, deleted_at:'2026-12-17T19:30:00+08:00', deleted_by:'system' }
   ]).count,0);
+});
+
+test('cached Live bootstrap normalizes defaults, zeroes cleanup counts and rejects corrupt/non-Live cache', () => {
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const mem = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+      removeItem: (k) => mem.delete(k)
+    }
+  });
+  try {
+    const normalized = normalizeCachedLiveBootstrapData({
+      transactions: [{ id:'tx_cached', date:'2026-12-17', timestamp:'2026-12-17T12:00:00.000Z', merchant:'Cached Shop', amount_hkd:12 }],
+      recurringDuplicateCleanup: { count: 9 },
+      octopusAccessTapCleanup: { count: 9 }
+    });
+    assertEqual(normalized.mode, 'live');
+    assertEqual(normalized.cachedStartup, true);
+    assertEqual(normalized.offlineFallback, false);
+    assertEqual(normalized.transactions[0].merchant, 'Cached Shop');
+    assertTrue(normalized.accounts.length > 0);
+    assertTrue(normalized.categories.length > 0);
+    assertEqual(normalized.recurringDuplicateCleanup.count, 0);
+    assertEqual(normalized.octopusAccessTapCleanup.count, 0);
+    assertEqual(normalizeCachedLiveBootstrapData(null), null);
+    assertEqual(normalizeCachedLiveBootstrapData([]), null);
+    assertEqual(normalizeCachedLiveBootstrapData({ transactions: 'bad' }), null);
+
+    mem.set('auto_ledger_live_cache_v1', JSON.stringify({ transactions: [] }));
+    mem.set('auto_ledger_config_v1', JSON.stringify({ mode:'demo', gasUrl:'https://example.invalid' }));
+    assertEqual(getCachedLiveBootstrap(), null);
+
+    mem.set('auto_ledger_config_v1', JSON.stringify({ mode:'live', gasUrl:'https://example.invalid' }));
+    mem.set('auto_ledger_live_cache_v1', '{corrupt');
+    assertEqual(getCachedLiveBootstrap(), null);
+
+    mem.set('auto_ledger_live_cache_v1', JSON.stringify({ transactions: [] }));
+    assertEqual(getCachedLiveBootstrap().mode, 'live');
+  } finally {
+    if (prevDescriptor) Object.defineProperty(globalThis, 'localStorage', prevDescriptor);
+    else delete globalThis.localStorage;
+  }
 });
 
 import { evaluateSimpleMath } from '../assets/js/shared-core.js';

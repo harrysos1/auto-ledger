@@ -2,6 +2,7 @@ import { setRuntimeCategories } from './config.js';
 import { normalizeTaxReserveConfig } from './shared-core.js';
 import {
   LedgerApi,
+  getCachedLiveBootstrap,
   getDefaultFxRates,
   getDefaultNotificationSettings,
   getStoredConfig,
@@ -33,50 +34,100 @@ function renderCurrentView() {
   else if (state.view === 'settings') renderSettings(root);
 }
 
-async function loadInitialData() {
+function applyBootstrapData(data, { showCleanupToasts = false } = {}) {
+  state.mode = data.mode || 'demo';
+  state.transactions = data.transactions || [];
+  state.rules = data.rules || [];
+  state.budgets = data.budgets || [];
+  state.recurring = data.recurring || [];
+  state.accounts = data.accounts || [];
+  state.categories = data.categories || [];
+  state.defaultTripTag = data.defaultTripTag || '';
+  state.taxReserve = normalizeTaxReserveConfig(data.taxReserve);
+  setRuntimeCategories(state.categories);
+  state.fxRates = data.fxRates || getDefaultFxRates();
+  state.notifications = data.notifications || getDefaultNotificationSettings();
+  state.capabilities = data.capabilities || { hasGemini: false };
+  state.automationHealth = data.automationHealth || null;
+  state.trashCount = Number(data.trashCount) || 0;
+  state.lastSync = data.lastSync || '';
+  state.loadedSince = data.loadedSince || '';
+  state.hasOlderTransactions = Boolean(data.hasOlderTransactions);
+  state.statements = data.statements || [];
+  state.lastBackupAt = data.lastBackupAt || '';
+  state.savedViews = data.savedViews || [];
+  state.monthCloseChecks = data.monthCloseChecks || {};
+  state.outbox = data.outbox || [];
+  state.hasLoadedData = true;
+  updateTopbarChrome();
+  renderCurrentView();
+
+  if (!showCleanupToasts) return;
+  const cleanupCount = Number(data.recurringDuplicateCleanup && data.recurringDuplicateCleanup.count) || 0;
+  if (cleanupCount > 0) {
+    showToast(`已軟刪除 ${cleanupCount} 筆今日重複固定支出，可喺回收桶還原`);
+  }
+  const octopusCleanupCount = Number(data.octopusJourneyEntryCleanup && data.octopusJourneyEntryCleanup.count) || 0;
+  if (octopusCleanupCount > 0) {
+    showToast(`已軟刪除 ${octopusCleanupCount} 筆入閘誤入嘅八達通餘額紀錄，可喺回收桶還原`);
+  }
+  const octopusCorrectionCount = Number(data.octopusExitBalanceCorrection && data.octopusExitBalanceCorrection.count) || 0;
+  if (octopusCorrectionCount > 0) {
+    showToast('已更正出閘八達通車費為 HK$5.90');
+  }
+  const octopusAccessCleanupCount = Number(data.octopusAccessTapCleanup && data.octopusAccessTapCleanup.count) || 0;
+  if (octopusAccessCleanupCount > 0) {
+    showToast(`已軟刪除 ${octopusAccessCleanupCount} 筆入屋苑拍卡誤入紀錄，可喺回收桶還原`);
+  }
+}
+
+function renderLiveLoadingSkeleton() {
+  const root = document.getElementById('view-root');
+  if (!root) return;
+  root.innerHTML = `
+    <div class="startup-loading" role="status" aria-live="polite" aria-label="載入你嘅帳目">
+      <div class="startup-loading-title">載入你嘅帳目…</div>
+      <div class="startup-skeleton startup-skeleton-hero"></div>
+      <div class="startup-skeleton-grid">
+        <div class="startup-skeleton"></div>
+        <div class="startup-skeleton"></div>
+      </div>
+      <div class="startup-skeleton startup-skeleton-list"></div>
+    </div>`;
+}
+
+async function loadInitialData(options = {}) {
+  const cacheFirst = Boolean(options && options.cacheFirst);
+  const cfg = getStoredConfig();
+  const isLiveConfig = cfg.mode === 'live' && Boolean(cfg.gasUrl);
+  let renderedCachedStartup = false;
+
+  const nextMode = isLiveConfig ? 'live' : 'demo';
+  if (state.mode !== nextMode) state.hasLoadedData = false;
+  state.mode = nextMode;
+  state.isBootstrapping = true;
+  state.isRefreshing = true;
+
+  if (cacheFirst && isLiveConfig) {
+    const cachedData = getCachedLiveBootstrap();
+    if (cachedData) {
+      // PIN gate has already completed before initial load is called, so cached
+      // financial data is only rendered after unlock.
+      applyBootstrapData(cachedData, { showCleanupToasts: false });
+      renderedCachedStartup = true;
+    } else if (!state.hasLoadedData) {
+      renderLiveLoadingSkeleton();
+    }
+  } else if (isLiveConfig && !state.hasLoadedData) {
+    renderLiveLoadingSkeleton();
+  }
+  updateTopbarChrome();
+
   try {
     const data = await LedgerApi.bootstrap();
-    state.mode = data.mode || 'demo';
-    state.transactions = data.transactions || [];
-    state.rules = data.rules || [];
-    state.budgets = data.budgets || [];
-    state.recurring = data.recurring || [];
-    state.accounts = data.accounts || [];
-    state.categories = data.categories || [];
-    state.defaultTripTag = data.defaultTripTag || '';
-    state.taxReserve = normalizeTaxReserveConfig(data.taxReserve);
-    setRuntimeCategories(state.categories);
-    state.fxRates = data.fxRates || getDefaultFxRates();
-    state.notifications = data.notifications || getDefaultNotificationSettings();
-    state.capabilities = data.capabilities || { hasGemini: false };
-    state.automationHealth = data.automationHealth || null;
-    state.trashCount = Number(data.trashCount) || 0;
-    state.lastSync = data.lastSync || '';
-    state.loadedSince = data.loadedSince || '';
-    state.hasOlderTransactions = Boolean(data.hasOlderTransactions);
-    state.statements = data.statements || [];
-    state.lastBackupAt = data.lastBackupAt || '';
-    state.savedViews = data.savedViews || [];
-    state.monthCloseChecks = data.monthCloseChecks || {};
-    state.outbox = data.outbox || [];
-    updateTopbarChrome();
-    renderCurrentView();
-    const cleanupCount = Number(data.recurringDuplicateCleanup && data.recurringDuplicateCleanup.count) || 0;
-    if (cleanupCount > 0) {
-      showToast(`已軟刪除 ${cleanupCount} 筆今日重複固定支出，可喺回收桶還原`);
-    }
-    const octopusCleanupCount = Number(data.octopusJourneyEntryCleanup && data.octopusJourneyEntryCleanup.count) || 0;
-    if (octopusCleanupCount > 0) {
-      showToast(`已軟刪除 ${octopusCleanupCount} 筆入閘誤入嘅八達通餘額紀錄，可喺回收桶還原`);
-    }
-    const octopusCorrectionCount = Number(data.octopusExitBalanceCorrection && data.octopusExitBalanceCorrection.count) || 0;
-    if (octopusCorrectionCount > 0) {
-      showToast('已更正出閘八達通車費為 HK$5.90');
-    }
-    const octopusAccessCleanupCount = Number(data.octopusAccessTapCleanup && data.octopusAccessTapCleanup.count) || 0;
-    if (octopusAccessCleanupCount > 0) {
-      showToast(`已軟刪除 ${octopusAccessCleanupCount} 筆入屋苑拍卡誤入紀錄，可喺回收桶還原`);
-    }
+    state.isBootstrapping = false;
+    state.isRefreshing = false;
+    applyBootstrapData(data, { showCleanupToasts: true });
     if (state.outbox.length && navigator.onLine) {
       LedgerApi.flushOutbox().then(async (res) => {
         state.outbox = res.outbox || [];
@@ -85,10 +136,22 @@ async function loadInitialData() {
       }).catch(() => {});
     }
     if (data.offlineFallback) {
-      showToast(`離線中，顯示本機快取資料 (${data.error})`, 'error');
+      showToast(
+        renderedCachedStartup
+          ? '暫時連唔到 Google Sheets，顯示上次同步嘅帳目'
+          : `離線中，顯示本機快取資料 (${data.error})`,
+        'error'
+      );
     }
   } catch (err) {
-    showToast(`載入失敗：${err.message}`, 'error');
+    state.isBootstrapping = false;
+    state.isRefreshing = false;
+    updateTopbarChrome();
+    if (renderedCachedStartup) {
+      showToast('暫時連唔到 Google Sheets，顯示上次同步嘅帳目', 'error');
+    } else {
+      showToast(`載入失敗：${err.message}`, 'error');
+    }
   }
 }
 
@@ -321,7 +384,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
-  await loadInitialData();
+  await loadInitialData({ cacheFirst: true });
 
   if (hashSetup.imported && !hashSetup.hasToken) {
     setView('settings');

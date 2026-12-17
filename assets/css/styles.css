@@ -1192,6 +1192,40 @@ button, input, select, textarea {
   text-align: center;
 }
 
+.startup-loading {
+  display: grid;
+  gap: 14px;
+  padding: 4px 0 24px;
+}
+.startup-loading-title {
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 600;
+}
+.startup-skeleton {
+  min-height: 104px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 18px;
+  background: linear-gradient(100deg, var(--bg-surface) 40%, var(--border-subtle) 50%, var(--bg-surface) 60%);
+  background-size: 200% 100%;
+  animation: startupSkeletonPulse 1.4s ease-in-out infinite;
+}
+.startup-skeleton-hero { min-height: 168px; }
+.startup-skeleton-list { min-height: 220px; }
+.startup-skeleton-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+@keyframes startupSkeletonPulse {
+  0% { background-position: 100% 0; opacity: .72; }
+  50% { opacity: 1; }
+  100% { background-position: -100% 0; opacity: .72; }
+}
+@media (max-width: 640px) {
+  .startup-skeleton-grid { grid-template-columns: 1fr; }
+}
+
 .empty-state {
   text-align: center;
   padding: 42px 16px;

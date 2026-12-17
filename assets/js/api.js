@@ -481,6 +481,70 @@ function saveOutbox(items) {
   return items || [];
 }
 
+function cloneDefaultList(list) {
+  return typeof structuredClone === 'function' ? structuredClone(list) : JSON.parse(JSON.stringify(list));
+}
+
+function normalizeLiveBootstrapState(raw, { savedViews } = {}) {
+  const data = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return {
+    transactions: (Array.isArray(data.transactions) ? data.transactions : []).map(normalizeTransactionDateTime),
+    rules: Array.isArray(data.rules) ? data.rules : [],
+    budgets: Array.isArray(data.budgets) ? data.budgets : [],
+    recurring: (Array.isArray(data.recurring) ? data.recurring : []).map(normalizeRecurringItem),
+    accounts: Array.isArray(data.accounts) && data.accounts.length ? data.accounts : cloneDefaultList(DEFAULT_ACCOUNTS),
+    categories: Array.isArray(data.categories) && data.categories.length ? data.categories : cloneDefaultList(DEFAULT_CATEGORIES),
+    defaultTripTag: String(data.defaultTripTag || ''),
+    taxReserve: normalizeTaxReserveConfig(data.taxReserve),
+    fxRates: { ...getDefaultFxRates(), ...(data.fxRates && typeof data.fxRates === 'object' ? data.fxRates : {}) },
+    notifications: { ...getDefaultNotificationSettings(), ...(data.notifications && typeof data.notifications === 'object' ? data.notifications : {}) },
+    capabilities: data.capabilities && typeof data.capabilities === 'object' ? data.capabilities : { hasGemini: false },
+    loadedSince: data.loadedSince || '',
+    hasOlderTransactions: Boolean(data.hasOlderTransactions),
+    totalTransactionCount: data.totalTransactionCount ?? (Array.isArray(data.transactions) ? data.transactions.length : 0),
+    trashCount: Number(data.trashCount) || 0,
+    automationHealth: data.automationHealth || null,
+    statements: Array.isArray(data.statements) ? data.statements : [],
+    lastBackupAt: data.lastBackupAt || '',
+    savedViews: Array.isArray(savedViews) ? savedViews : (Array.isArray(data.savedViews) ? data.savedViews : loadSavedViewsLocal()),
+    monthCloseChecks: data.monthCloseChecks && typeof data.monthCloseChecks === 'object' ? data.monthCloseChecks : {},
+    outbox: loadOutbox(),
+    lastSync: data.lastSync || ''
+  };
+}
+
+export function normalizeCachedLiveBootstrapData(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.transactions)) {
+    return null;
+  }
+  try {
+    return {
+      ...normalizeLiveBootstrapState(parsed),
+      recurringDuplicateCleanup: { count: 0, deletedCount: 0, deletions: [], kept: [] },
+      octopusJourneyEntryCleanup: { count: 0, deletedCount: 0, deletions: [] },
+      octopusExitBalanceCorrection: { count: 0, correctedCount: 0, corrections: [] },
+      octopusAccessTapCleanup: { count: 0, deletedCount: 0, deletions: [] },
+      mode: 'live',
+      cachedStartup: true,
+      offlineFallback: false
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+export function getCachedLiveBootstrap() {
+  try {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live' || !cfg.gasUrl) return null;
+    const cached = localStorage.getItem(STORAGE_KEYS.LIVE_CACHE);
+    if (!cached) return null;
+    return normalizeCachedLiveBootstrapData(JSON.parse(cached));
+  } catch (_) {
+    return null;
+  }
+}
+
 function queueOutbox(item) {
   const items = loadOutbox().filter((entry) => entry.client_mutation_id !== item.client_mutation_id);
   items.push({
@@ -589,30 +653,10 @@ export const LedgerApi = {
     }
     try {
       const data = await callGasApi('bootstrap', since ? { since } : {});
-      const state = {
-        transactions: (data.transactions || []).map(normalizeTransactionDateTime),
-        rules: data.rules || [],
-        budgets: data.budgets || [],
-        recurring: (data.recurring || []).map(normalizeRecurringItem),
-        accounts: Array.isArray(data.accounts) && data.accounts.length ? data.accounts : structuredClone(DEFAULT_ACCOUNTS),
-        categories: Array.isArray(data.categories) && data.categories.length ? data.categories : structuredClone(DEFAULT_CATEGORIES),
-        defaultTripTag: String(data.defaultTripTag || ''),
-        taxReserve: normalizeTaxReserveConfig(data.taxReserve),
-        fxRates: { ...getDefaultFxRates(), ...(data.fxRates || {}) },
-        notifications: { ...getDefaultNotificationSettings(), ...(data.notifications || {}) },
-        capabilities: data.capabilities || { hasGemini: false },
-        loadedSince: data.loadedSince || since || '',
-        hasOlderTransactions: Boolean(data.hasOlderTransactions),
-        totalTransactionCount: data.totalTransactionCount ?? (data.transactions || []).length,
-        trashCount: Number(data.trashCount) || 0,
-        automationHealth: data.automationHealth || null,
-        statements: data.statements || [],
-        lastBackupAt: data.lastBackupAt || '',
-        savedViews: Array.isArray(data.savedViews) && data.savedViews.length ? saveSavedViewsLocal(data.savedViews) : loadSavedViewsLocal(),
-        monthCloseChecks: data.monthCloseChecks || {},
-        outbox: loadOutbox(),
-        lastSync: data.lastSync || ''
-      };
+      const state = normalizeLiveBootstrapState(
+        { ...data, loadedSince: data.loadedSince || since || '' },
+        { savedViews: Array.isArray(data.savedViews) && data.savedViews.length ? saveSavedViewsLocal(data.savedViews) : loadSavedViewsLocal() }
+      );
       localStorage.setItem(STORAGE_KEYS.LIVE_CACHE, JSON.stringify(state));
       return {
         ...state,
@@ -623,37 +667,14 @@ export const LedgerApi = {
         mode: 'live'
       };
     } catch (err) {
-      // Fallback to cached live data if momentarily offline
-      const cached = localStorage.getItem(STORAGE_KEYS.LIVE_CACHE);
-      if (cached) {
-        const parsed = JSON.parse(cached);
+      // Fallback to cached live data if momentarily offline. Initial startup may
+      // already have rendered this same cache; app.js suppresses a duplicate
+      // confusing toast in that case while keeping the cached data on screen.
+      const cachedData = getCachedLiveBootstrap();
+      if (cachedData) {
         return {
-          ...parsed,
-          transactions: (parsed.transactions || []).map(normalizeTransactionDateTime),
-          recurring: (parsed.recurring || []).map(normalizeRecurringItem),
-          accounts: Array.isArray(parsed.accounts) && parsed.accounts.length ? parsed.accounts : structuredClone(DEFAULT_ACCOUNTS),
-          categories: Array.isArray(parsed.categories) && parsed.categories.length ? parsed.categories : structuredClone(DEFAULT_CATEGORIES),
-          defaultTripTag: String(parsed.defaultTripTag || ''),
-          taxReserve: normalizeTaxReserveConfig(parsed.taxReserve),
-          fxRates: { ...getDefaultFxRates(), ...(parsed.fxRates || {}) },
-          notifications: { ...getDefaultNotificationSettings(), ...(parsed.notifications || {}) },
-          capabilities: parsed.capabilities || { hasGemini: false },
-          loadedSince: parsed.loadedSince || '',
-          hasOlderTransactions: Boolean(parsed.hasOlderTransactions),
-          totalTransactionCount: parsed.totalTransactionCount ?? (parsed.transactions || []).length,
-          trashCount: Number(parsed.trashCount) || 0,
-          automationHealth: parsed.automationHealth || null,
-          statements: parsed.statements || [],
-          lastBackupAt: parsed.lastBackupAt || '',
-          savedViews: parsed.savedViews || loadSavedViewsLocal(),
-          monthCloseChecks: parsed.monthCloseChecks || {},
-          recurringDuplicateCleanup: { count: 0, deletedCount: 0, deletions: [], kept: [] },
-          octopusJourneyEntryCleanup: { count: 0, deletedCount: 0, deletions: [] },
-          octopusExitBalanceCorrection: { count: 0, correctedCount: 0, corrections: [] },
-          octopusAccessTapCleanup: { count: 0, deletedCount: 0, deletions: [] },
-          outbox: loadOutbox(),
-          lastSync: parsed.lastSync || '',
-          mode: 'live',
+          ...cachedData,
+          cachedStartup: false,
           offlineFallback: true,
           error: err.message
         };

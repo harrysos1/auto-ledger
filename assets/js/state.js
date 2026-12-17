@@ -1,5 +1,5 @@
 import { formatHktDate, getCurrentHktYearMonth } from './config.js';
-import { getDefaultFxRates, getDefaultNotificationSettings } from './api.js';
+import { getDefaultFxRates, getDefaultNotificationSettings, getStoredConfig } from './api.js';
 
 export function isPendingOctopusAmount(tx) {
   return Boolean(tx && tx.source === 'octopus' && Number(tx.amount_hkd) === 0 && tx.status === 'needs_review');
@@ -23,10 +23,22 @@ export function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function initialStoredMode() {
+  try {
+    const cfg = getStoredConfig();
+    return cfg.mode === 'live' && cfg.gasUrl ? 'live' : 'demo';
+  } catch (_) {
+    return 'demo';
+  }
+}
+
 export const state = {
   view: 'overview',
   yearMonth: currentYearMonth(),
-  mode: 'demo',
+  mode: initialStoredMode(),
+  isBootstrapping: initialStoredMode() === 'live',
+  isRefreshing: false,
+  hasLoadedData: false,
   transactions: [],
   rules: [],
   budgets: [],
@@ -161,14 +173,19 @@ export function updateTopbarChrome() {
   if (dot) {
     dot.className = `mode-dot ${hasHealthAlert ? (healthStatus === 'error' ? 'error' : 'warning') : (state.mode === 'live' ? 'live' : 'demo')}`;
   }
+  const isLiveLoading = state.mode === 'live' && (state.isBootstrapping || state.isRefreshing);
   if (txt) {
-    txt.textContent = state.mode === 'live' ? 'Live' : 'Demo 預覽';
+    txt.textContent = state.mode === 'live'
+      ? (isLiveLoading ? (state.hasLoadedData ? 'Live · 更新中' : 'Live · 載入中') : 'Live')
+      : 'Demo 預覽';
   }
   if (pill) {
     pill.classList.toggle('has-alert', Boolean(hasHealthAlert));
     pill.title = hasHealthAlert
       ? '自動入帳需要注意，前往設定查看'
-      : (state.mode === 'live' ? 'Live Google Sheets · 前往連線設定' : 'Demo 預覽 · 前往連線設定');
+      : (state.mode === 'live'
+        ? (isLiveLoading ? 'Live Google Sheets · 正在更新帳目' : 'Live Google Sheets · 前往連線設定')
+        : 'Demo 預覽 · 前往連線設定');
   }
 
   const reviewCount = state.transactions.filter(
@@ -228,8 +245,8 @@ export function setView(viewName) {
   renderCurrentView();
 }
 
-export function loadInitialData() {
-  return appHandlers.loadInitialData();
+export function loadInitialData(options = {}) {
+  return appHandlers.loadInitialData(options);
 }
 
 export function ensureHistoryLoaded(targetDate) {
