@@ -8,7 +8,10 @@ import {
   parseWalletNotification,
   parseStructuredShortcutPayload,
   isOctopusJourneyInProgressText,
+  isOctopusAccessTapText,
+  isOctopusNonTransactionStateText,
   planOctopusJourneyEntryCleanup,
+  planOctopusAccessTapCleanup,
   planOctopusExitBalanceCorrection,
   stripBalanceSuffix,
   calculateNetShare,
@@ -1958,6 +1961,76 @@ test('planOctopusExitBalanceCorrection selects only exact HK$86.50 railway incid
   assertEqual(plan.corrections[0].updates.category,'交通');
   assertEqual(planOctopusExitBalanceCorrection([
     { ...incident, amount_orig:5.9, amount_hkd:5.9, merchant:'港鐵 MTR', category:'交通' }
+  ]).count,0);
+});
+
+
+test('Octopus access-control wallet notifications are skipped regardless of amount', () => {
+  assertEqual(parseWalletNotification('Octopus', '已讀取卡', 'HK$3.50'), null);
+  assertEqual(parseWalletNotification('Octopus', '已讀取卡', '你的新餘額為 HK$3.50。'), null);
+  assertEqual(parseWalletNotification('八達通', '屋苑門禁：已讀取卡', 'HK$80.00'), null);
+  assertEqual(parseWalletNotification('Octopus', 'Access granted', 'HK$3.50'), null);
+  assertEqual(parseWalletNotification('Octopus', 'Card read', 'Balance HK$80.00'), null);
+  assertTrue(isOctopusAccessTapText('拍卡成功'));
+  assertTrue(isOctopusAccessTapText('門禁記錄'));
+  assertTrue(isOctopusAccessTapText('Tap successful'));
+  assertTrue(isOctopusNonTransactionStateText('旅程中'));
+  assertTrue(isOctopusNonTransactionStateText('已讀取卡'));
+});
+
+test('structured Octopus access tap is skipped, real merchants and normal charges still parse', () => {
+  assertEqual(parseStructuredShortcutPayload({
+    merchant: '已讀取卡', amount: 3.5, card: 'Apple Wallet 八達通'
+  }), null);
+  assertEqual(parseStructuredShortcutPayload({
+    merchant: 'Octopus', amount: 0, card: 'Apple Wallet 八達通', note: 'Access granted'
+  }), null);
+  assertEqual(isOctopusAccessTapText('Cardio Cafe'), false);
+  assertEqual(isOctopusAccessTapText('Accessorize'), false);
+  assertEqual(isOctopusAccessTapText('門禁用品店'), false);
+
+  const cafe = parseWalletNotification('Octopus', 'Cardio Cafe HK$48.00', '你的新餘額為 HK$32.00。');
+  assertEqual(cafe.amount_orig, 48);
+  assertEqual(cafe.merchant, 'Cardio Cafe');
+
+  const fare = parseWalletNotification('Octopus', '鐵路：HK$5.90', '你的新餘額為 HK$86.50。');
+  assertEqual(fare.amount_orig, 5.9);
+  assertEqual(fare.merchant, '港鐵 MTR');
+  assertEqual(fare.category_hint, '交通');
+
+  const purchase = parseWalletNotification('Octopus', '7-Eleven HK$34.50', '你的新餘額為 HK$120.00。');
+  assertEqual(purchase.amount_orig, 34.5);
+  assertEqual(purchase.merchant, '7-Eleven');
+
+  const topUp = parseWalletNotification('Octopus', '自動增值 HK$250.00', '你的新餘額為 HK$336.50。');
+  assertEqual(topUp.amount_orig, 250);
+  assertEqual(topUp.type, 'transfer');
+  assertEqual(parseWalletNotification('Octopus', '旅程中', '你的新餘額為 HK$92.40。'), null);
+});
+
+test('planOctopusAccessTapCleanup selects only exact 2026-12-17 HK$3.50 access row', () => {
+  const incident = {
+    id:'tx_access', date:'2026-12-17', type:'expense', source:'octopus',
+    merchant:'已讀取卡', merchant_raw:'Octopus\n已讀取卡\nHK$3.50',
+    amount_orig:3.5, currency:'HKD', amount_hkd:3.5,
+    payment_method:'Apple Wallet 八達通'
+  };
+  const rows = [
+    incident,
+    { ...incident, id:'tx_purchase', merchant:'7-Eleven', merchant_raw:'7-Eleven' },
+    { ...incident, id:'tx_fare', merchant:'港鐵 MTR', merchant_raw:'鐵路：HK$5.90', amount_orig:5.9, amount_hkd:5.9 },
+    { ...incident, id:'tx_diff_amount', amount_orig:80, amount_hkd:80 },
+    { ...incident, id:'tx_diff_date', date:'2026-12-16' },
+    { ...incident, id:'tx_manual_octopus', source:'manual' },
+    { ...incident, id:'tx_manual_cash', source:'manual', payment_method:'Cash' },
+    { ...incident, id:'tx_deleted', deleted_at:'2026-12-17T19:00:00+08:00', deleted_by:'user' },
+    { ...incident, id:'tx_transfer', type:'transfer' }
+  ];
+  const plan = planOctopusAccessTapCleanup(rows);
+  assertEqual(plan.count,1);
+  assertEqual(plan.deleteIds[0],'tx_access');
+  assertEqual(planOctopusAccessTapCleanup([
+    { ...incident, deleted_at:'2026-12-17T19:30:00+08:00', deleted_by:'system' }
   ]).count,0);
 });
 

@@ -61,7 +61,10 @@ import {
   planRecurringDailyRun,
   planDuplicateRecurringCleanup,
   isOctopusJourneyInProgressText,
+  isOctopusAccessTapText,
+  isOctopusNonTransactionStateText,
   planOctopusJourneyEntryCleanup,
+  planOctopusAccessTapCleanup,
   planOctopusExitBalanceCorrection
 } from './shared-core.js';
 
@@ -127,7 +130,10 @@ export {
   planRecurringDailyRun,
   planDuplicateRecurringCleanup,
   isOctopusJourneyInProgressText,
+  isOctopusAccessTapText,
+  isOctopusNonTransactionStateText,
   planOctopusJourneyEntryCleanup,
+  planOctopusAccessTapCleanup,
   planOctopusExitBalanceCorrection
 };
 
@@ -587,7 +593,7 @@ export function parseWalletNotification(title = '', subtitle = '', body = '') {
       ? /octopus|八達通/i.test(combined)
       : /paid\s+with\s+octopus|八達通付款|八達通自動增值/i.test(combined));
 
-  if (isOctopus && isOctopusJourneyInProgressText(combined)) return null;
+  if (isOctopus && isOctopusNonTransactionStateText(combined)) return null;
   if (/low\s+balance|balance\s+is\s+low|餘額不足|低餘額/i.test(combined)) return null;
   if (/declined|failed|unsuccessful|cancelled|rejected|未能付款|交易失敗|付款失敗|已被拒絕/i.test(combined)) return null;
   if (/ready\s+for\s+apple\s+pay|added\s+to\s+wallet|card\s+added|verification\s+code|驗證碼|已加入銀包|可以使用/i.test(combined)) return null;
@@ -700,7 +706,7 @@ export function parseStructuredShortcutPayload(payload = {}) {
     payload.source === 'octopus';
   const rawMerch = String(payload.merchant || payload.merchant_raw || '').trim();
   const transferType = detectTransferType(rawMerch, cardName);
-  if (isOctopus && isOctopusJourneyInProgressText([
+  if (isOctopus && isOctopusNonTransactionStateText([
     payload.merchant,
     payload.merchant_raw,
     payload.note,

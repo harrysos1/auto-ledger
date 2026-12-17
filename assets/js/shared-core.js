@@ -90,7 +90,7 @@ export function isGenericDedupMerchant(merchant) {
   return /hsbc|payme|未知/i.test(s);
 }
 
-function normalizeOctopusJourneySegment_(segment) {
+function normalizeOctopusStateSegment_(segment) {
   var s = String(segment || '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -106,7 +106,7 @@ function normalizeOctopusJourneySegment_(segment) {
   // "Journey in progress HK$92.40". The remaining text must still be the
   // whole journey-state label, so real merchant names are not blocked merely
   // for containing journey/trip words.
-  s = s.replace(/\s*(?:(?:your\s+)?(?:(?:remaining|new|current|available)(?:\s+(?:balance|value))?|balance|剩餘餘額|餘額|餘值)(?:\s+is)?\s*[:：]?\s*)?(?:HK\$|HKD|\$)?\s*[\d,]+(?:\.\d{1,2})?\s*$/i, '');
+  s = s.replace(/\s*(?:(?:(?:your\s+)?(?:(?:remaining|new|current|available)(?:\s+(?:balance|value))?|balance|value)(?:\s+is)?)|(?:(?:你的|您的|你嘅|您嘅)\s*)?(?:(?:新|剩餘|目前|現時|可用)\s*)?(?:餘額|餘值)\s*(?:為|是|係)?)\s*[:：]?\s*(?:HK\$|HKD|\$)?\s*[\d,]+(?:\.\d{1,2})?\s*$/i, '');
   s = s.replace(/\s*(?:餘額|餘值|balance)\s*$/i, '');
   return s.replace(/\s+/g, ' ').trim();
 }
@@ -120,9 +120,9 @@ function normalizeOctopusJourneySegment_(segment) {
 export function isOctopusJourneyInProgressText(text) {
   var raw = Array.isArray(text) ? text.join('\n') : String(text || '');
   if (!raw.trim()) return false;
-  var segments = raw.split(/[\r\n。.;；,，|•·]+/);
+  var segments = raw.split(/[\r\n。.;；,，:：|•·]+/);
   for (var i = 0; i < segments.length; i++) {
-    var segment = normalizeOctopusJourneySegment_(segments[i]);
+    var segment = normalizeOctopusStateSegment_(segments[i]);
     if (!segment) continue;
     if (/^(?:旅程中|旅程進行中|行程中|已入閘|入閘中|入閘)$/.test(segment)) return true;
     if (/^(?:journey|trip)\s+in\s+progress$/i.test(segment)) return true;
@@ -130,6 +130,30 @@ export function isOctopusJourneyInProgressText(text) {
     if (/^(?:entered\s+(?:station|gate)|entry\s+tap|tap\s+in)(?:\s+at\s+.+)?$/i.test(segment)) return true;
   }
   return false;
+}
+
+/**
+ * True only when a whole label/segment is an Octopus access-control or
+ * card-read state, e.g. tapping into a housing estate. Segment matching is
+ * deliberate: "已讀取卡" / "access granted" are blocked, while real merchants
+ * such as "Cardio Cafe", "Accessorize" or "門禁用品店" are not.
+ */
+export function isOctopusAccessTapText(text) {
+  var raw = Array.isArray(text) ? text.join('\n') : String(text || '');
+  if (!raw.trim()) return false;
+  var segments = raw.split(/[\r\n。.;；,，:：|•·]+/);
+  for (var i = 0; i < segments.length; i++) {
+    var segment = normalizeOctopusStateSegment_(segments[i]);
+    if (!segment) continue;
+    if (/^(?:已讀取卡|讀取卡片|卡已讀取|已拍卡|拍卡成功|成功拍卡|已成功拍卡|讀卡成功|成功讀卡|讀卡完成|門禁|門禁記錄|門禁拍卡|出入記錄|入屋苑|拍卡入屋苑|屋苑門禁|屋苑拍卡)$/.test(segment)) return true;
+    if (/^(?:card\s+read|card\s+read\s+successfully|card\s+tapped|tap\s+successful|successfully\s+tapped|access\s+granted|access\s+approved|access\s+control|entry\s+granted|door\s+access|gate\s+access)$/i.test(segment)) return true;
+  }
+  return false;
+}
+
+/** Journey-entry and access-control states are notifications, not charges. */
+export function isOctopusNonTransactionStateText(text) {
+  return isOctopusJourneyInProgressText(text) || isOctopusAccessTapText(text);
 }
 
 /**
@@ -171,6 +195,58 @@ export function planOctopusJourneyEntryCleanup(transactions, options) {
       payment_method: payment,
       source: source,
       reason: 'octopus_journey_entry_20261216'
+    });
+  });
+
+  deletions.sort(function (a, b) { return String(a.id).localeCompare(String(b.id)); });
+  return {
+    date: incidentDate,
+    amount_hkd: targetAmount,
+    count: deletions.length,
+    deleteIds: deletions.map(function (item) { return item.id; }),
+    deletions: deletions
+  };
+}
+
+/**
+ * Plan the approved one-time cleanup for the 2026-12-17 housing-estate
+ * access tap. Scope is deliberately exact: active expense, incident date,
+ * access/card-read merchant/raw, Octopus source/payment, HK$3.50.
+ */
+export function planOctopusAccessTapCleanup(transactions, options) {
+  var opts = options || {};
+  var incidentDate = String(opts.date || opts.incidentDate || '2026-12-17').slice(0, 10);
+  var targetAmount = Number(opts.amountHkd === undefined ? 3.5 : opts.amountHkd);
+  var tolerance = opts.tolerance === undefined ? 0.01 : Math.abs(Number(opts.tolerance) || 0);
+  var deletions = [];
+
+  (Array.isArray(transactions) ? transactions : []).forEach(function (tx) {
+    if (!tx || !tx.id || isDeletedTransaction(tx)) return;
+    if (String(tx.type || 'expense') !== 'expense') return;
+    if (String(tx.date || '').slice(0, 10) !== incidentDate) return;
+    if (!isOctopusAccessTapText(tx.merchant) &&
+        !isOctopusAccessTapText(tx.merchant_raw)) return;
+
+    var source = String(tx.source || '').trim().toLowerCase();
+    var payment = String(tx.payment_method || '');
+    var isOctopus = source === 'octopus' || /octopus|八達通/i.test(payment);
+    if (!isOctopus || source === 'manual') return;
+
+    var amountHkd = Math.abs(Number(tx.amount_hkd) || 0);
+    if (!amountHkd && String(tx.currency || 'HKD').toUpperCase() === 'HKD') {
+      amountHkd = Math.abs(Number(tx.amount_orig) || 0);
+    }
+    if (Math.abs(amountHkd - targetAmount) > tolerance) return;
+
+    deletions.push({
+      id: String(tx.id),
+      merchant: String(tx.merchant || ''),
+      merchant_raw: String(tx.merchant_raw || ''),
+      date: incidentDate,
+      amount_hkd: Math.round(amountHkd * 100) / 100,
+      payment_method: payment,
+      source: source,
+      reason: 'octopus_access_tap_20261217'
     });
   });
 

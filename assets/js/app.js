@@ -73,6 +73,10 @@ async function loadInitialData() {
     if (octopusCorrectionCount > 0) {
       showToast('已更正出閘八達通車費為 HK$5.90');
     }
+    const octopusAccessCleanupCount = Number(data.octopusAccessTapCleanup && data.octopusAccessTapCleanup.count) || 0;
+    if (octopusAccessCleanupCount > 0) {
+      showToast(`已軟刪除 ${octopusAccessCleanupCount} 筆入屋苑拍卡誤入紀錄，可喺回收桶還原`);
+    }
     if (state.outbox.length && navigator.onLine) {
       LedgerApi.flushOutbox().then(async (res) => {
         state.outbox = res.outbox || [];

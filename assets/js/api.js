@@ -577,6 +577,7 @@ export const LedgerApi = {
         recurringDuplicateCleanup: { count: 0, deletedCount: 0, deletions: [], kept: [] },
         octopusJourneyEntryCleanup: { count: 0, deletedCount: 0, deletions: [] },
         octopusExitBalanceCorrection: { count: 0, correctedCount: 0, corrections: [] },
+        octopusAccessTapCleanup: { count: 0, deletedCount: 0, deletions: [] },
         outbox: loadOutbox(),
         loadedSince: since || 'all',
         hasOlderTransactions: false,
@@ -618,6 +619,7 @@ export const LedgerApi = {
         recurringDuplicateCleanup: data.recurringDuplicateCleanup || { count: 0, deletedCount: 0, deletions: [], kept: [] },
         octopusJourneyEntryCleanup: data.octopusJourneyEntryCleanup || { count: 0, deletedCount: 0, deletions: [] },
         octopusExitBalanceCorrection: data.octopusExitBalanceCorrection || { count: 0, correctedCount: 0, corrections: [] },
+        octopusAccessTapCleanup: data.octopusAccessTapCleanup || { count: 0, deletedCount: 0, deletions: [] },
         mode: 'live'
       };
     } catch (err) {
@@ -648,6 +650,7 @@ export const LedgerApi = {
           recurringDuplicateCleanup: { count: 0, deletedCount: 0, deletions: [], kept: [] },
           octopusJourneyEntryCleanup: { count: 0, deletedCount: 0, deletions: [] },
           octopusExitBalanceCorrection: { count: 0, correctedCount: 0, corrections: [] },
+          octopusAccessTapCleanup: { count: 0, deletedCount: 0, deletions: [] },
           outbox: loadOutbox(),
           lastSync: parsed.lastSync || '',
           mode: 'live',
