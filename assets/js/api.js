@@ -315,6 +315,7 @@ function loadDemoState() {
         auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : freshForMigration.auditLog,
         lastGmailSync: parsed.lastGmailSync || freshForMigration.lastGmailSync,
         statements: Array.isArray(parsed.statements) ? parsed.statements : freshForMigration.statements,
+        netWorthSnapshots: Array.isArray(parsed.netWorthSnapshots) ? parsed.netWorthSnapshots : freshForMigration.netWorthSnapshots,
         savedViews: Array.isArray(parsed.savedViews) ? parsed.savedViews : freshForMigration.savedViews,
         lastBackupAt: parsed.lastBackupAt || freshForMigration.lastBackupAt || '',
         monthCloseChecks: parsed.monthCloseChecks && typeof parsed.monthCloseChecks === 'object' ? parsed.monthCloseChecks : {},
@@ -452,6 +453,7 @@ function demoBackupData(demo) {
     accounts: demo.accounts || [],
     categories: demo.categories || [],
     statements: demo.statements || [],
+    netWorthSnapshots: demo.netWorthSnapshots || [],
     savedViews: loadSavedViewsLocal(),
     settings: {
       defaultTripTag: demo.defaultTripTag || '',
@@ -468,6 +470,11 @@ function demoRestoreKey(collection, item) {
   if (collection === 'budgets') return item.category ? `category:${item.category}` : '';
   if (collection === 'categories') return item.id || item.label ? `category:${item.id || item.label}` : '';
   if (collection === 'merchantRules') return item.id ? `id:${item.id}` : item.pattern ? `pattern:${String(item.pattern).toLowerCase()}` : '';
+  if (collection === 'netWorthSnapshots') {
+    if (item.id) return `id:${item.id}`;
+    if (item.ym && item.account_name) return `nw:${item.ym}:${String(item.account_name).trim().toLowerCase()}:${item.kind || 'cash'}`;
+    return '';
+  }
   if (item.id) return `id:${item.id}`;
   if (item.name) return `name:${String(item.name).toLowerCase()}`;
   return '';
@@ -565,6 +572,7 @@ function normalizeLiveBootstrapState(raw, { savedViews } = {}) {
     trashCount: Number(data.trashCount) || 0,
     automationHealth: data.automationHealth || null,
     statements: Array.isArray(data.statements) ? data.statements : [],
+    netWorthSnapshots: Array.isArray(data.netWorthSnapshots) ? data.netWorthSnapshots : [],
     lastBackupAt: data.lastBackupAt || '',
     savedViews: Array.isArray(savedViews) ? savedViews : (Array.isArray(data.savedViews) ? data.savedViews : loadSavedViewsLocal()),
     monthCloseChecks: data.monthCloseChecks && typeof data.monthCloseChecks === 'object' ? data.monthCloseChecks : {},
@@ -1693,6 +1701,7 @@ export const LedgerApi = {
         accounts: demo.accounts || [],
         categories: demo.categories || [],
         statements: demo.statements || [],
+        netWorthSnapshots: demo.netWorthSnapshots || [],
         savedViews,
         auditLog: demo.auditLog || [],
         settings: {
@@ -1749,7 +1758,8 @@ export const LedgerApi = {
         ['recurring', 'recurring'],
         ['accounts', 'accounts'],
         ['categories', 'categories'],
-        ['statements', 'statements']
+        ['statements', 'statements'],
+        ['netWorthSnapshots', 'netWorthSnapshots']
       ];
       for (const [backupKey, stateKey] of collections) {
         try {
@@ -2147,6 +2157,50 @@ export const LedgerApi = {
       return { ok: true, monthCloseChecks: demo.monthCloseChecks };
     }
     return await callGasApi('saveMonthCloseCheck', { yearMonth, itemId, done });
+  },
+
+  async saveNetWorthSnapshot(payload = {}) {
+    const cfg = getStoredConfig();
+    const targetYm = String(payload.ym || formatHktDate(new Date()).slice(0, 7)).slice(0, 7);
+    const targetDate = String(payload.date || formatHktDate(new Date())).slice(0, 10);
+    const normalizeEntry = (entry, idx) => {
+      const rawKind = String(entry?.kind || 'cash').trim().toLowerCase();
+      const kind = ['cash', 'investment', 'debt'].includes(rawKind) ? rawKind : 'cash';
+      return {
+        id: String(entry?.id || `nw_${targetYm}_${idx + 1}_${Date.now().toString(36)}`).trim(),
+        ym: targetYm,
+        date: targetDate,
+        account_name: String(entry?.account_name || '').trim().slice(0, 80),
+        kind,
+        balance_hkd: Math.max(0, Math.round((Number(entry?.balance_hkd) || 0) * 100) / 100),
+        note: String(entry?.note || '').trim().slice(0, 200),
+        updated_at: demoNowIso()
+      };
+    };
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const existing = Array.isArray(demo.netWorthSnapshots) ? demo.netWorthSnapshots : [];
+      if (Array.isArray(payload.entries)) {
+        const kept = existing.filter((item) => item.ym !== targetYm);
+        const nextEntries = payload.entries
+          .filter((entry) => entry && String(entry.account_name || '').trim())
+          .map((entry, idx) => normalizeEntry(entry, idx));
+        demo.netWorthSnapshots = [...kept, ...nextEntries];
+      } else {
+        const single = normalizeEntry(payload, 0);
+        if (!single.account_name) throw new Error('請填寫帳戶或資產名稱');
+        const idx = existing.findIndex((item) => item.id === single.id);
+        if (idx !== -1) existing[idx] = single;
+        else existing.push(single);
+        demo.netWorthSnapshots = existing;
+      }
+      saveDemoState(demo);
+      return { ok: true, netWorthSnapshots: demo.netWorthSnapshots };
+    }
+    const res = await callGasApi('saveNetWorthSnapshot', payload);
+    const nextList = Array.isArray(res.netWorthSnapshots) ? res.netWorthSnapshots : [];
+    patchLiveCache((cache) => { cache.netWorthSnapshots = nextList; });
+    return { ok: true, netWorthSnapshots: nextList };
   },
 
   getOutbox() {

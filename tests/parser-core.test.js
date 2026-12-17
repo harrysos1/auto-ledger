@@ -69,7 +69,11 @@ import {
   planRecurringDailyRun,
   recurringOccurrenceDate,
   recurringOccurrenceRef,
-  planDuplicateRecurringCleanup
+  planDuplicateRecurringCleanup,
+  detectRecurringCandidates,
+  detectSubscriptionPriceChanges,
+  findUnconfiguredCardPaymentMethods,
+  computeNetWorthSeries
 } from '../assets/js/parser-core.js';
 import {
   DEFAULT_CATEGORIES,
@@ -2318,6 +2322,119 @@ await asyncTest('LedgerApi.flushOutbox returns synced matching flushed in Demo a
     else delete globalThis.fetch;
     if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
     else delete globalThis.navigator;
+  }
+});
+
+test('Phase 2: detectRecurringCandidates finds repeating monthly charges and skips daily or already-configured items', () => {
+  const txs = [
+    { id: 'c1', type: 'expense', source: 'email', date: '2026-10-04', merchant: 'OpenAI ChatGPT Plus', category: '訂閱服務', amount_orig: 20, currency: 'USD', amount_hkd: 155.6, payment_method: 'HSBC 信用卡' },
+    { id: 'c2', type: 'expense', source: 'email', date: '2026-11-05', merchant: 'OpenAI ChatGPT Plus', category: '訂閱服務', amount_orig: 20, currency: 'USD', amount_hkd: 155.6, payment_method: 'HSBC 信用卡' },
+    { id: 'c3', type: 'expense', source: 'email', date: '2026-12-03', merchant: 'OpenAI ChatGPT Plus', category: '訂閱服務', amount_orig: 20, currency: 'USD', amount_hkd: 155.6, payment_method: 'HSBC 信用卡' },
+    // Already covered by recurring
+    { id: 'n1', type: 'expense', source: 'email', date: '2026-11-12', merchant: 'Netflix', category: '訂閱服務', amount_orig: 88, currency: 'HKD', amount_hkd: 88, payment_method: 'HSBC 信用卡' },
+    { id: 'n2', type: 'expense', source: 'email', date: '2026-12-12', merchant: 'Netflix', category: '訂閱服務', amount_orig: 88, currency: 'HKD', amount_hkd: 88, payment_method: 'HSBC 信用卡' },
+    // Frequent daily merchant (>2/month)
+    { id: 'd1', type: 'expense', source: 'octopus', date: '2026-11-01', merchant: '港鐵 MTR', category: '交通', amount_orig: 14, currency: 'HKD', amount_hkd: 14 },
+    { id: 'd2', type: 'expense', source: 'octopus', date: '2026-11-02', merchant: '港鐵 MTR', category: '交通', amount_orig: 14, currency: 'HKD', amount_hkd: 14 },
+    { id: 'd3', type: 'expense', source: 'octopus', date: '2026-11-03', merchant: '港鐵 MTR', category: '交通', amount_orig: 14, currency: 'HKD', amount_hkd: 14 },
+    { id: 'd4', type: 'expense', source: 'octopus', date: '2026-12-01', merchant: '港鐵 MTR', category: '交通', amount_orig: 14, currency: 'HKD', amount_hkd: 14 },
+    { id: 'd5', type: 'expense', source: 'octopus', date: '2026-12-02', merchant: '港鐵 MTR', category: '交通', amount_orig: 14, currency: 'HKD', amount_hkd: 14 },
+    { id: 'd6', type: 'expense', source: 'octopus', date: '2026-12-03', merchant: '港鐵 MTR', category: '交通', amount_orig: 14, currency: 'HKD', amount_hkd: 14 }
+  ];
+  const recurring = [{ id: 'rec_netflix', name: 'Netflix 標準方案', day_of_month: 12, amount: 88, currency: 'HKD', type: 'expense' }];
+  const found = detectRecurringCandidates(txs, recurring);
+  assertEqual(found.length, 1);
+  assertEqual(found[0].merchant, 'OpenAI ChatGPT Plus');
+  assertEqual(found[0].monthsCount, 3);
+  assertEqual(found[0].day_of_month, 4);
+});
+
+test('Phase 2: detectSubscriptionPriceChanges flags >= 5% and >= HK$5 increases and ignores small noise', () => {
+  const txs = [
+    { id: 's1', type: 'expense', source: 'email', date: '2026-11-06', merchant: 'Spotify Premium', category: '訂閱服務', amount_orig: 68, currency: 'HKD', amount_hkd: 68 },
+    { id: 's2', type: 'expense', source: 'email', date: '2026-12-06', merchant: 'Spotify Premium', category: '訂閱服務', amount_orig: 78, currency: 'HKD', amount_hkd: 78 },
+    // Small HK$2 noise should be ignored
+    { id: 'i1', type: 'expense', source: 'email', date: '2026-11-15', merchant: 'iCloud+', category: '訂閱服務', amount_orig: 23, currency: 'HKD', amount_hkd: 23 },
+    { id: 'i2', type: 'expense', source: 'email', date: '2026-12-15', merchant: 'iCloud+', category: '訂閱服務', amount_orig: 25, currency: 'HKD', amount_hkd: 25 }
+  ];
+  const alerts = detectSubscriptionPriceChanges(txs, []);
+  assertEqual(alerts.length, 1);
+  assertEqual(alerts[0].merchant, 'Spotify Premium');
+  assertEqual(alerts[0].deltaHkd, 10);
+});
+
+test('Phase 2: findUnconfiguredCardPaymentMethods detects unmatched cards even with email source', () => {
+  const accounts = [
+    { id: 'acc_hsbc', name: 'HSBC 信用卡', aliases: 'HSBC 信用卡,HSBC Red', active: true },
+    { id: 'acc_cash', name: '現金', type: 'cash', aliases: '現金,Cash', active: true }
+  ];
+  const txs = [
+    { id: 'p1', type: 'expense', source: 'email', payment_method: 'Apple Pay (Citi Cash Back)', amount_hkd: 250, date: '2026-12-05' },
+    { id: 'p2', type: 'expense', source: 'apple_pay', payment_method: 'Apple Pay (Citi Cash Back)', amount_hkd: 180, date: '2026-12-10' },
+    { id: 'p3', type: 'expense', source: 'email', payment_method: 'HSBC 信用卡', amount_hkd: 500, date: '2026-12-11' },
+    { id: 'p4', type: 'expense', source: 'manual', payment_method: '現金', amount_hkd: 40, date: '2026-12-12' },
+    { id: 'p5', type: 'expense', source: 'octopus', payment_method: 'Apple Wallet 八達通', amount_hkd: 20, date: '2026-12-12' }
+  ];
+  const unconfigured = findUnconfiguredCardPaymentMethods(txs, accounts);
+  assertEqual(unconfigured.length, 1);
+  assertEqual(unconfigured[0].paymentMethod, 'Apple Pay (Citi Cash Back)');
+  assertEqual(unconfigured[0].suggestedName, 'Citi Cash Back');
+  assertTrue(unconfigured[0].suggestedAliases.includes('Apple Pay (Citi Cash Back)'));
+});
+
+test('Phase 2: computeNetWorthSeries and Backup v2 handle NetWorthSnapshots and backward compatibility', () => {
+  const series = computeNetWorthSeries([
+    { id: '1', ym: '2026-11', date: '2026-11-28', account_name: 'Cash', kind: 'cash', balance_hkd: 100000 },
+    { id: '2', ym: '2026-11', date: '2026-11-28', account_name: 'Card', kind: 'debt', balance_hkd: 5000 },
+    { id: '3', ym: '2026-12', date: '2026-12-17', account_name: 'Cash', kind: 'cash', balance_hkd: 110000 },
+    { id: '4', ym: '2026-12', date: '2026-12-17', account_name: 'ETF', kind: 'investment', balance_hkd: 50000 },
+    { id: '5', ym: '2026-12', date: '2026-12-17', account_name: 'Card', kind: 'debt', balance_hkd: 4000 }
+  ]);
+  assertEqual(series.months.length, 2);
+  assertEqual(series.latest.netWorth, 156000);
+  assertEqual(series.momDeltaHkd, 61000);
+
+  // Older v2 backup without netWorthSnapshots must remain valid
+  const legacyV2 = buildBackupPayload({ transactions: [], accounts: [], categories: [] }, { exportedAt: '2026-12-01T00:00:00+08:00' });
+  delete legacyV2.data.netWorthSnapshots;
+  legacyV2.checksum = '';
+  const v = validateBackupPayload(legacyV2);
+  assertTrue(v.valid);
+  assertEqual(v.counts.netWorthSnapshots, 0);
+});
+
+await asyncTest('Phase 2: Demo LedgerApi.saveNetWorthSnapshot replaces target month and preserves other months', async () => {
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const mem = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+      removeItem: (k) => mem.delete(k)
+    }
+  });
+  try {
+    resetDemoState();
+    const initial = await LedgerApi.bootstrap();
+    assertTrue(Array.isArray(initial.netWorthSnapshots) && initial.netWorthSnapshots.length >= 4);
+    const res = await LedgerApi.saveNetWorthSnapshot({
+      ym: '2026-12',
+      date: '2026-12-17',
+      entries: [
+        { account_name: 'HSBC 儲蓄', kind: 'cash', balance_hkd: 200000 },
+        { account_name: '信用卡', kind: 'debt', balance_hkd: 10000 }
+      ]
+    });
+    assertTrue(res.ok);
+    const decRows = res.netWorthSnapshots.filter((x) => x.ym === '2026-12');
+    assertEqual(decRows.length, 2);
+    const series = computeNetWorthSeries(res.netWorthSnapshots);
+    const decMonth = series.months.find((m) => m.ym === '2026-12');
+    assertEqual(decMonth.netWorth, 190000);
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else delete globalThis.localStorage;
   }
 });
 

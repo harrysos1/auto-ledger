@@ -1,5 +1,5 @@
 import { getActiveCategories, getAllCategories, renderIconByKey, setRuntimeCategories } from '../config.js';
-import { computeRangeStats, detectCsvMapping, isDeletedTransaction, normalizeTagsString, normalizeTaxReserveConfig, parseCsvText } from '../parser-core.js';
+import { computeRangeStats, detectCsvMapping, findUnconfiguredCardPaymentMethods, isDeletedTransaction, normalizeTagsString, normalizeTaxReserveConfig, parseCsvText } from '../parser-core.js';
 import {
   LedgerApi,
   getDefaultNotificationSettings,
@@ -419,6 +419,29 @@ export function renderSettings(root) {
           </div>
           <button id="btn-add-account" class="btn btn-sm btn-primary" type="button">+ 新增帳戶</button>
         </div>
+        ${(() => {
+          const unconfigured = findUnconfiguredCardPaymentMethods(state.transactions, accounts);
+          if (!unconfigured.length) return '';
+          return `
+            <div class="card-onboarding-box" style="margin-bottom:10px;">
+              <div class="card-onboarding-head">
+                <strong>偵測到未設定月結日嘅信用卡</strong>
+                <span>一鍵設定截數日以啟用月結單對帳</span>
+              </div>
+              <div class="copilot-list">
+                ${unconfigured.map((card, i) => `
+                  <div class="copilot-row">
+                    <div class="copilot-main">
+                      <strong class="copilot-private">${escapeHtml(card.paymentMethod)}</strong>
+                      <small class="num">${card.count} 筆交易</small>
+                    </div>
+                    <button class="btn btn-sm btn-primary" type="button" data-settings-setup-card="${i}">設定月結日啟用對帳</button>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          `;
+        })()}
         <div style="max-height:360px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;">
           ${
             accounts.length
@@ -1040,6 +1063,20 @@ export function renderSettings(root) {
 
   // M3: Accounts CRUD
   document.getElementById('btn-add-account').addEventListener('click', () => openAccountModal(null));
+  const settingsUnconfiguredCards = findUnconfiguredCardPaymentMethods(state.transactions, accounts);
+  root.querySelectorAll('[data-settings-setup-card]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const card = settingsUnconfiguredCards[Number(btn.dataset.settingsSetupCard)];
+      if (!card) return;
+      openAccountModal(null, {
+        name: card.suggestedName,
+        type: 'credit_card',
+        aliases: card.suggestedAliases,
+        statement_day: 15,
+        due_day: 5
+      });
+    });
+  });
 
   document.querySelectorAll('[data-edit-account]').forEach((btn) => {
     btn.addEventListener('click', () => {

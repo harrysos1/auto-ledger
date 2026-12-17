@@ -153,6 +153,12 @@ export function buildDemoLedger(referenceDate = new Date()) {
   pushTx(ym0, 3, '10:10', { source: 'octopus', merchant: '八達通增值', merchant_raw: 'OCTOPUS ADD VALUE', type: 'transfer', category: '內部轉帳', amount_orig: 500, payment_method: 'Apple Pay (HSBC Red)', note: '自動識別為內部轉帳，不計入消費' });
   pushTx(ym0, 3, '18:20', { source: 'octopus', merchant: '7-Eleven', merchant_raw: '7-ELEVEN #0412', category: '日用品', amount_orig: 34.5, payment_method: 'Apple Wallet 八達通' });
   pushTx(ym0, 4, '11:30', { source: 'email', merchant: 'OpenAI ChatGPT Plus', merchant_raw: 'OPENAI *CHATGPT SUBSCR', category: '訂閱服務', amount_orig: 20, currency: 'USD', fx_rate: 7.78, amount_hkd: 155.6, payment_method: 'HSBC 信用卡', note: '已合併銀行 Email 帳單' });
+  pushTx(ym1, 4, '11:30', { source: 'email', merchant: 'OpenAI ChatGPT Plus', merchant_raw: 'OPENAI *CHATGPT SUBSCR', category: '訂閱服務', amount_orig: 20, currency: 'USD', fx_rate: 7.78, amount_hkd: 155.6, payment_method: 'HSBC 信用卡' });
+  pushTx(ym2, 4, '11:30', { source: 'email', merchant: 'OpenAI ChatGPT Plus', merchant_raw: 'OPENAI *CHATGPT SUBSCR', category: '訂閱服務', amount_orig: 20, currency: 'USD', fx_rate: 7.78, amount_hkd: 155.6, payment_method: 'HSBC 信用卡' });
+  pushTx(ym0, Math.min(curDay, 6), '09:30', { source: 'email', merchant: 'Spotify Premium', merchant_raw: 'SPOTIFY HK', category: '訂閱服務', amount_orig: 78, payment_method: 'HSBC 信用卡', note: '本月訂閱加價' });
+  pushTx(ym1, 6, '09:30', { source: 'email', merchant: 'Spotify Premium', merchant_raw: 'SPOTIFY HK', category: '訂閱服務', amount_orig: 68, payment_method: 'HSBC 信用卡' });
+  pushTx(ym0, Math.min(curDay, 5), '14:15', { source: 'apple_pay', merchant: 'Log-On', merchant_raw: 'LOG-ON FESTIVAL WALK', category: '購物', amount_orig: 218, payment_method: 'Citi Cash Back Visa' });
+  pushTx(ym1, 12, '18:20', { source: 'apple_pay', merchant: 'Outback Steakhouse', merchant_raw: 'OUTBACK STEAKHOUSE', category: '餐飲', amount_orig: 420, payment_method: 'Citi Cash Back Visa' });
   pushTx(ym0, Math.min(curDay, 4), '20:10', { source: 'apple_pay', merchant: '一蘭拉麵', merchant_raw: 'ICHIRAN RAMEN HK', category: '餐飲', amount_orig: 320, split_with: 'Abbie', split_expected_hkd: 160, recovered_hkd: 0, payment_method: 'Apple Pay (HSBC Red)', note: '2人晚餐（待 Abbie AA）' });
   pushTx(ym0, 5, '08:00', { source: 'recurring', merchant: '網上行光纖寬頻', category: '居住水電', amount_orig: 198, payment_method: 'HSBC 信用卡', status: 'verified' });
   pushTx(ym0, 5, '08:00', { source: 'recurring', type: 'investment', merchant: '月供投資 ETF', category: '投資儲蓄', amount_orig: 3000, payment_method: 'HSBC FPS', status: 'verified', note: '每月固定投資撥備（不計入消費支出）' });
@@ -285,6 +291,26 @@ export function buildDemoLedger(referenceDate = new Date()) {
     }
   ];
 
+  const nwMonths = [
+    { ym: ym5, cash: 132000, deposit: 95000, invest: 245000, debt: 8400 },
+    { ym: ym4, cash: 138500, deposit: 95000, invest: 256000, debt: 9200 },
+    { ym: ym3, cash: 141200, deposit: 100000, invest: 264500, debt: 7800 },
+    { ym: ym2, cash: 149000, deposit: 100000, invest: 279000, debt: 8900 },
+    { ym: ym1, cash: 154600, deposit: 105000, invest: 291200, debt: 7600 },
+    { ym: ym0, cash: 162400, deposit: 105000, invest: 304800, debt: 6950 }
+  ];
+  const netWorthSnapshots = [];
+  nwMonths.forEach((m) => {
+    const snapDate = clampDay(m.ym, Math.min(curDay, 28));
+    const ts = `${snapDate}T21:00:00+08:00`;
+    netWorthSnapshots.push(
+      { id: `nw_${m.ym}_cash`, ym: m.ym, date: snapDate, account_name: 'HSBC 儲蓄戶口', kind: 'cash', balance_hkd: m.cash, note: '', updated_at: ts },
+      { id: `nw_${m.ym}_dep`, ym: m.ym, date: snapDate, account_name: '定期存款 / 貨幣基金', kind: 'cash', balance_hkd: m.deposit, note: '', updated_at: ts },
+      { id: `nw_${m.ym}_inv`, ym: m.ym, date: snapDate, account_name: '港美股 & ETF 組合', kind: 'investment', balance_hkd: m.invest, note: '', updated_at: ts },
+      { id: `nw_${m.ym}_debt`, ym: m.ym, date: snapDate, account_name: '信用卡未找數餘額', kind: 'debt', balance_hkd: m.debt, note: '', updated_at: ts }
+    );
+  });
+
   return {
     transactions: tx.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)),
     automationEvents,
@@ -296,6 +322,7 @@ export function buildDemoLedger(referenceDate = new Date()) {
     accounts: structuredClone(DEFAULT_ACCOUNTS),
     categories: structuredClone(DEFAULT_CATEGORIES),
     statements: [],
+    netWorthSnapshots,
     savedViews: [
       { id: 'demo_view_review', name: '待核對', filters: { scope: 'all', onlyReview: true, showTransfers: true } },
       { id: 'demo_view_large', name: '大額消費', filters: { scope: 'all', type: 'expense', minAmountHkd: 1000, showTransfers: false } }

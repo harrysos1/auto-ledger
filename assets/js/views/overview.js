@@ -1,9 +1,9 @@
 import { formatHKD, formatHktDate, getActiveCategories, getCategoryMeta, renderCategoryIcon } from '../config.js';
-import { computeBudgetPace, computeCashFlowForecast, computeMonthlyStats, computeSplitSummary, generateLocalInsights } from '../parser-core.js';
+import { computeBudgetPace, computeCashFlowForecast, computeMonthlyStats, computeSplitSummary, detectRecurringCandidates, detectSubscriptionPriceChanges, generateLocalInsights } from '../parser-core.js';
 import { LedgerApi } from '../api.js';
 import { renderCategoryDonut, renderDailyTrendChart } from '../charts.js';
 import { escapeHtml, renderCurrentView, setView, shiftMonth, showToast, state } from '../state.js';
-import { openAutomationHealthModal, openTriageModal } from '../components/modals.js';
+import { openAutomationHealthModal, openRecurringModal, openTriageModal } from '../components/modals.js';
 import { bindCollapsibles, collapsibleBodyId, collapsibleSection, collapsibleToggleHtml, isCollapsibleOpen } from '../collapsible.js';
 
 function renderSavingsRing(savingsRate) {
@@ -63,6 +63,8 @@ export function renderOverview(root) {
     state.liveInsights && state.liveInsights.yearMonth === state.yearMonth
       ? state.liveInsights.items
       : generateLocalInsights(stats, prevStats, state.transactions, state.budgets);
+  const copilotCandidates = detectRecurringCandidates(state.transactions, state.recurring, { limit: 3 });
+  const copilotPriceChanges = detectSubscriptionPriceChanges(state.transactions, state.recurring, { limit: 3 });
 
   const health = state.automationHealth;
   const gmailHealth = health && Array.isArray(health.sources)
@@ -314,7 +316,33 @@ export function renderOverview(root) {
         className: 'insight-card compact-secondary-card',
         headerActions: `<button id="btn-refresh-insight" class="btn btn-sm" type="button">${state.mode === 'live' ? 'Gemini 分析' : '更新分析'}</button>`,
         summary: insights.length ? escapeHtml(insights[0]) : '暫無消費洞察',
-        content: `<ul class="insight-list">${insights.map((line) => `<li class="insight-item"><span class="insight-bullet"></span><span>${escapeHtml(line)}</span></li>`).join('')}</ul>`
+        content: `
+          <ul class="insight-list">${insights.map((line) => `<li class="insight-item"><span class="insight-bullet"></span><span>${escapeHtml(line)}</span></li>`).join('')}</ul>
+          ${(copilotCandidates.length || copilotPriceChanges.length) ? `
+            <div class="copilot-list overview-copilot-list">
+              ${copilotPriceChanges.map((item, i) => `
+                <div class="copilot-row is-alert">
+                  <div class="copilot-main">
+                    <span class="tag review">訂閱加價 +${item.deltaPct}%</span>
+                    <strong class="copilot-private">${escapeHtml(item.merchant)}</strong>
+                    <small class="num">${formatHKD(item.previousAmountHkd)} → ${formatHKD(item.latestAmountHkd)}</small>
+                  </div>
+                  <button class="btn btn-sm" type="button" data-ov-copilot-price="${i}">${item.recurringId ? '更新金額' : '加入固定排程'}</button>
+                </div>
+              `).join('')}
+              ${copilotCandidates.map((cand, i) => `
+                <div class="copilot-row">
+                  <div class="copilot-main">
+                    <span class="tag fx">重複開支 · ${cand.monthsCount} 月</span>
+                    <strong class="copilot-private">${escapeHtml(cand.merchant)}</strong>
+                    <small class="num">每月約 ${cand.day_of_month} 號 · ${formatHKD(cand.amount_hkd)}</small>
+                  </div>
+                  <button class="btn btn-sm btn-primary" type="button" data-ov-copilot-cand="${i}">加入固定排程</button>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
+        `
       })}
     </div>
   `;
@@ -387,6 +415,43 @@ export function renderOverview(root) {
     state.settingsGroup = 'finance';
     state.settingsFocusId = 'settings.budgets';
     setView('settings');
+  });
+
+  root.querySelectorAll('[data-ov-copilot-cand]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cand = copilotCandidates[Number(btn.dataset.ovCopilotCand)];
+      if (!cand) return;
+      openRecurringModal(null, {
+        name: cand.merchant,
+        amount: cand.amount,
+        currency: cand.currency,
+        category: cand.category,
+        type: 'expense',
+        payment_method: cand.payment_method,
+        day_of_month: cand.day_of_month
+      });
+    });
+  });
+
+  root.querySelectorAll('[data-ov-copilot-price]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const item = copilotPriceChanges[Number(btn.dataset.ovCopilotPrice)];
+      if (!item) return;
+      const existingRec = item.recurringId ? state.recurring.find((r) => r.id === item.recurringId) : null;
+      if (existingRec) {
+        openRecurringModal({ ...existingRec, amount: item.latestAmountOrig, currency: item.currency });
+      } else {
+        openRecurringModal(null, {
+          name: item.merchant,
+          amount: item.latestAmountOrig,
+          currency: item.currency,
+          category: item.category,
+          type: 'expense',
+          payment_method: item.payment_method,
+          day_of_month: item.day_of_month
+        });
+      }
+    });
   });
 
   document.getElementById('btn-refresh-insight')?.addEventListener('click', async () => {

@@ -22,7 +22,8 @@ const SHEETS = {
   CATEGORIES: 'Categories',
   AUTOMATION_EVENTS: 'AutomationEvents',
   AUDIT_LOG: 'AuditLog',
-  STATEMENTS: 'Statements'
+  STATEMENTS: 'Statements',
+  NET_WORTH_SNAPSHOTS: 'NetWorthSnapshots'
 };
 
 const CATEGORIES = [
@@ -67,6 +68,10 @@ const ACCOUNT_HEADERS = [
 
 const CATEGORY_HEADERS = [
   'id', 'label', 'color', 'icon_key', 'sort_order', 'active'
+];
+
+const NET_WORTH_SNAPSHOT_HEADERS = [
+  'id', 'ym', 'date', 'account_name', 'kind', 'balance_hkd', 'note', 'updated_at'
 ];
 
 const DEFAULT_ACCOUNTS_ = [
@@ -1675,6 +1680,7 @@ function buildBackupPayload(data, options) {
     accounts: cloneJsonSafe_(src.accounts || []) || [],
     categories: cloneJsonSafe_(src.categories || []) || [],
     statements: cloneJsonSafe_(src.statements || []) || [],
+    netWorthSnapshots: cloneJsonSafe_(src.netWorthSnapshots || []) || [],
     savedViews: cloneJsonSafe_(src.savedViews || []) || [],
     auditLog: includeAuditLog ? (cloneJsonSafe_(src.auditLog || []) || []) : [],
     settings: {
@@ -1729,6 +1735,9 @@ function validateBackupPayload(payload) {
   requiredArrays.forEach(function (key) {
     if (!Array.isArray(data[key])) errors.push('data.' + key + ' 必須是陣列');
   });
+  if (data.netWorthSnapshots !== undefined && !Array.isArray(data.netWorthSnapshots)) {
+    errors.push('data.netWorthSnapshots 必須是陣列');
+  }
   if (!data.settings || typeof data.settings !== 'object' || Array.isArray(data.settings)) {
     errors.push('data.settings 必須是物件');
   }
@@ -1746,6 +1755,7 @@ function validateBackupPayload(payload) {
   requiredArrays.forEach(function (key) {
     counts[key] = Array.isArray(data[key]) ? data[key].length : 0;
   });
+  counts.netWorthSnapshots = Array.isArray(data.netWorthSnapshots) ? data.netWorthSnapshots.length : 0;
   counts.auditLog = Array.isArray(data.auditLog) ? data.auditLog.length : 0;
   return {
     valid: errors.length === 0,
@@ -1767,6 +1777,13 @@ function restoreIdentityKey_(collection, item) {
   if (collection === 'budgets') return item.category ? 'category:' + item.category : '';
   if (collection === 'categories') return item.id || item.label ? 'category:' + (item.id || item.label) : '';
   if (collection === 'merchantRules') return item.id ? 'id:' + item.id : (item.pattern ? 'pattern:' + String(item.pattern).toLowerCase() : '');
+  if (collection === 'netWorthSnapshots') {
+    if (item.id) return 'id:' + item.id;
+    if (item.ym && item.account_name) {
+      return 'nw:' + String(item.ym) + ':' + String(item.account_name).trim().toLowerCase() + ':' + String(item.kind || 'cash');
+    }
+    return '';
+  }
   if (item.id) return 'id:' + item.id;
   if (item.name) return 'name:' + String(item.name).toLowerCase();
   return '';
@@ -1784,7 +1801,7 @@ function planRestore(currentData, backupPayload, mode) {
   var restoreMode = mode === 'replace' ? 'replace' : 'merge';
   var current = currentData || {};
   var incoming = (backupPayload && backupPayload.data) || {};
-  var collections = ['transactions', 'merchantRules', 'budgets', 'recurring', 'accounts', 'categories', 'statements', 'savedViews'];
+  var collections = ['transactions', 'merchantRules', 'budgets', 'recurring', 'accounts', 'categories', 'statements', 'netWorthSnapshots', 'savedViews'];
   var currentByCollection = {
     transactions: current.transactions || [],
     merchantRules: current.merchantRules || current.rules || [],
@@ -1793,6 +1810,7 @@ function planRestore(currentData, backupPayload, mode) {
     accounts: current.accounts || [],
     categories: current.categories || [],
     statements: current.statements || [],
+    netWorthSnapshots: current.netWorthSnapshots || [],
     savedViews: current.savedViews || []
   };
   var summary = {};
@@ -3358,6 +3376,403 @@ function computeMonthCloseChecklist(input) {
   };
 }
 
+/* ==================== Phase 2: Financial Copilot & Net Worth ==================== */
+
+function ymToIndex_(ym) {
+  var m = /^(\d{4})-(\d{2})$/.exec(String(ym || ''));
+  if (!m) return -1;
+  return Number(m[1]) * 12 + (Number(m[2]) - 1);
+}
+
+function circularDayDiff_(d1, d2) {
+  var diff = Math.abs(d1 - d2);
+  return Math.min(diff, 31 - diff);
+}
+
+function medianNumber_(nums) {
+  if (!nums || !nums.length) return 0;
+  var sorted = nums.slice().sort(function (a, b) { return a - b; });
+  var mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function normalizeCopilotMerchantKey_(merchant) {
+  var toks = merchantTokens(merchant);
+  if (toks.length) return toks.join(' ');
+  return String(merchant || '').trim().toLowerCase();
+}
+
+function isTxCoveredByRecurring_(merchant, tx, ym, recurringList) {
+  var recs = Array.isArray(recurringList) ? recurringList : [];
+  for (var i = 0; i < recs.length; i++) {
+    var rec = recs[i];
+    if (!rec) continue;
+    if (tx && findRecurringOccurrenceTransaction(rec, ym, [tx])) return true;
+    if (recurringNamesLikelySame_(rec.name, merchant)) return true;
+    if (merchantsLikelySame(rec.name, merchant)) return true;
+  }
+  return false;
+}
+
+function detectRecurringCandidates(transactions, recurringList, options) {
+  var opts = options || {};
+  var active = activeTransactions(transactions || []);
+  var recList = Array.isArray(recurringList) ? recurringList : [];
+  var groups = {};
+
+  active.forEach(function (tx) {
+    if (!tx || String(tx.type || 'expense') !== 'expense') return;
+    if (String(tx.source || '') === 'recurring') return;
+    var merchant = String(tx.merchant || '').trim();
+    if (!merchant || isGenericPlaceholderMerchant(merchant)) return;
+    var amtHkd = Math.abs(Number(tx.amount_hkd) || 0);
+    if (amtHkd <= 0) return;
+    var dateStr = String(tx.date || '').slice(0, 10);
+    if (!parseYmdParts_(dateStr)) return;
+    var key = normalizeCopilotMerchantKey_(merchant);
+    if (!key) return;
+    if (!groups[key]) groups[key] = { key: key, items: [] };
+    groups[key].items.push(tx);
+  });
+
+  var candidates = [];
+  Object.keys(groups).forEach(function (key) {
+    var list = groups[key].items.slice().sort(function (a, b) {
+      return String(b.date || '').localeCompare(String(a.date || ''));
+    });
+    var byYm = {};
+    list.forEach(function (tx) {
+      var ym = String(tx.date || '').slice(0, 7);
+      if (!byYm[ym]) byYm[ym] = [];
+      byYm[ym].push(tx);
+    });
+    var allYms = Object.keys(byYm).sort().reverse();
+    if (allYms.length < 2) return;
+
+    var monthlyCounts = allYms.map(function (ym) { return byYm[ym].length; });
+    if (medianNumber_(monthlyCounts) > 2) return;
+
+    var qualifyingYms = allYms.filter(function (ym) { return byYm[ym].length <= 2; }).slice(0, 6);
+    if (qualifyingYms.length < 2) return;
+    if (ymToIndex_(qualifyingYms[0]) - ymToIndex_(qualifyingYms[1]) > 2) return;
+
+    var reps = qualifyingYms.map(function (ym) { return byYm[ym][0]; });
+    var days = reps.map(function (tx) { return Number(String(tx.date || '').slice(8, 10)) || 1; });
+    var medianDay = Math.round(medianNumber_(days));
+    var maxDayDev = 0;
+    days.forEach(function (d) {
+      var dev = circularDayDiff_(d, medianDay);
+      if (dev > maxDayDev) maxDayDev = dev;
+    });
+    if (maxDayDev > 4) return;
+
+    var latestTx = reps[0];
+    var latestHkd = Math.abs(Number(latestTx.amount_hkd) || 0);
+    var amountConsistent = true;
+    for (var i = 1; i < reps.length; i++) {
+      var prevHkd = Math.abs(Number(reps[i].amount_hkd) || 0);
+      var diff = Math.abs(latestHkd - prevHkd);
+      var tol = Math.max(15, Math.min(latestHkd, prevHkd) * 0.10);
+      if (diff > tol) {
+        amountConsistent = false;
+        break;
+      }
+    }
+    if (!amountConsistent) return;
+
+    var displayMerchant = String(latestTx.merchant || '').trim();
+    if (isTxCoveredByRecurring_(displayMerchant, latestTx, qualifyingYms[0], recList)) return;
+
+    var currency = String(latestTx.currency || 'HKD').toUpperCase();
+    var origAmt = Math.abs(Number(latestTx.amount_orig) || 0);
+    var confidence = Math.min(0.98, Math.round((0.68 + qualifyingYms.length * 0.06 - maxDayDev * 0.03) * 100) / 100);
+    candidates.push({
+      merchant: displayMerchant,
+      category: String(latestTx.category || '訂閱服務'),
+      payment_method: String(latestTx.payment_method || 'HSBC 信用卡'),
+      currency: currency,
+      amount: origAmt > 0 ? roundMoney_(origAmt) : roundMoney_(latestHkd),
+      amount_hkd: roundMoney_(latestHkd),
+      day_of_month: Math.min(31, Math.max(1, medianDay)),
+      monthsCount: qualifyingYms.length,
+      months: qualifyingYms.slice().reverse(),
+      latestDate: String(latestTx.date || '').slice(0, 10),
+      confidence: confidence
+    });
+  });
+
+  candidates.sort(function (a, b) {
+    if (b.monthsCount !== a.monthsCount) return b.monthsCount - a.monthsCount;
+    return b.amount_hkd - a.amount_hkd;
+  });
+  var limit = Number(opts.limit) || 0;
+  return limit > 0 ? candidates.slice(0, limit) : candidates;
+}
+
+function detectSubscriptionPriceChanges(transactions, recurringList, options) {
+  var opts = options || {};
+  var active = activeTransactions(transactions || []);
+  var recList = Array.isArray(recurringList) ? recurringList : [];
+  var alertsByKey = {};
+
+  function pushAlert(alert) {
+    var key = normalizeCopilotMerchantKey_(alert.merchant);
+    if (!key) return;
+    if (!alertsByKey[key] || alert.deltaHkd > alertsByKey[key].deltaHkd) {
+      alertsByKey[key] = alert;
+    }
+  }
+
+  // 1. Check active recurring expense items against actual transactions
+  recList.forEach(function (rec) {
+    if (!rec || String(rec.type || 'expense') !== 'expense') return;
+    if (rec.active === false || String(rec.active).toLowerCase() === 'false') return;
+    var idPrefix = rec.id ? 'recurring_' + String(rec.id) + '_' : '';
+    var matched = active.filter(function (tx) {
+      if (!tx || String(tx.type || 'expense') !== 'expense') return false;
+      if (idPrefix && String(tx.source_ref || '').indexOf(idPrefix) === 0) return true;
+      return recurringNamesLikelySame_(rec.name, tx.merchant) || merchantsLikelySame(rec.name, tx.merchant);
+    }).sort(function (a, b) {
+      return String(b.date || '').localeCompare(String(a.date || ''));
+    });
+    if (!matched.length) return;
+
+    var byYm = {};
+    matched.forEach(function (tx) {
+      var ym = String(tx.date || '').slice(0, 7);
+      if (ym && !byYm[ym]) byYm[ym] = tx;
+    });
+    var yms = Object.keys(byYm).sort().reverse();
+    var latestTx = byYm[yms[0]];
+    var latestHkd = Math.abs(Number(latestTx.amount_hkd) || 0);
+    var prevHkd = 0;
+    var prevDate = '';
+    if (yms.length >= 2) {
+      var prevTx = byYm[yms[1]];
+      prevHkd = Math.abs(Number(prevTx.amount_hkd) || 0);
+      prevDate = String(prevTx.date || '').slice(0, 10);
+    } else {
+      prevHkd = recurringAmountHkd_(rec, null);
+    }
+    if (prevHkd <= 0) return;
+    var deltaHkd = roundMoney_(latestHkd - prevHkd);
+    var deltaPct = Math.round((deltaHkd / prevHkd) * 1000) / 10;
+    if (deltaHkd >= 5 && deltaHkd / prevHkd >= 0.05) {
+      pushAlert({
+        merchant: String(rec.name || latestTx.merchant || ''),
+        recurringId: String(rec.id || ''),
+        category: String(rec.category || latestTx.category || '訂閱服務'),
+        payment_method: String(latestTx.payment_method || rec.payment_method || 'HSBC 信用卡'),
+        previousAmountHkd: roundMoney_(prevHkd),
+        latestAmountHkd: roundMoney_(latestHkd),
+        deltaHkd: deltaHkd,
+        deltaPct: deltaPct,
+        previousDate: prevDate,
+        latestDate: String(latestTx.date || '').slice(0, 10),
+        day_of_month: Number(rec.day_of_month) || Number(String(latestTx.date || '').slice(8, 10)) || 1,
+        currency: String(latestTx.currency || rec.currency || 'HKD').toUpperCase(),
+        latestAmountOrig: roundMoney_(Math.abs(Number(latestTx.amount_orig) || latestHkd))
+      });
+    }
+  });
+
+  // 2. Check repeating non-recurring subscription/utility merchants
+  var groups = {};
+  active.forEach(function (tx) {
+    if (!tx || String(tx.type || 'expense') !== 'expense') return;
+    if (String(tx.source || '') === 'recurring') return;
+    var merchant = String(tx.merchant || '').trim();
+    if (!merchant || isGenericPlaceholderMerchant(merchant)) return;
+    var key = normalizeCopilotMerchantKey_(merchant);
+    if (!key) return;
+    if (!groups[key]) groups[key] = [];
+    groups[key].push(tx);
+  });
+
+  var subCategories = { '訂閱服務': true, '居住水電': true, '醫療健康': true };
+  Object.keys(groups).forEach(function (key) {
+    if (alertsByKey[key]) return;
+    var list = groups[key].slice().sort(function (a, b) {
+      return String(b.date || '').localeCompare(String(a.date || ''));
+    });
+    var byYm = {};
+    list.forEach(function (tx) {
+      var ym = String(tx.date || '').slice(0, 7);
+      if (!byYm[ym]) byYm[ym] = [];
+      byYm[ym].push(tx);
+    });
+    var yms = Object.keys(byYm).sort().reverse();
+    if (yms.length < 2) return;
+    var counts = yms.map(function (ym) { return byYm[ym].length; });
+    if (medianNumber_(counts) > 2) return;
+    if (ymToIndex_(yms[0]) - ymToIndex_(yms[1]) > 2) return;
+
+    var latestTx = byYm[yms[0]][0];
+    var prevTx = byYm[yms[1]][0];
+    var d1 = Number(String(latestTx.date || '').slice(8, 10)) || 1;
+    var d2 = Number(String(prevTx.date || '').slice(8, 10)) || 1;
+    if (circularDayDiff_(d1, d2) > 5) return;
+
+    var latestHkd = Math.abs(Number(latestTx.amount_hkd) || 0);
+    var prevHkd = Math.abs(Number(prevTx.amount_hkd) || 0);
+    if (prevHkd <= 0) return;
+    var deltaHkd = roundMoney_(latestHkd - prevHkd);
+    var ratio = deltaHkd / prevHkd;
+    if (deltaHkd < 5 || ratio < 0.05) return;
+    var cat = String(latestTx.category || '');
+    if (!subCategories[cat] && ratio > 1.0) return;
+
+    pushAlert({
+      merchant: String(latestTx.merchant || '').trim(),
+      recurringId: '',
+      category: cat || '訂閱服務',
+      payment_method: String(latestTx.payment_method || 'HSBC 信用卡'),
+      previousAmountHkd: roundMoney_(prevHkd),
+      latestAmountHkd: roundMoney_(latestHkd),
+      deltaHkd: deltaHkd,
+      deltaPct: Math.round(ratio * 1000) / 10,
+      previousDate: String(prevTx.date || '').slice(0, 10),
+      latestDate: String(latestTx.date || '').slice(0, 10),
+      day_of_month: d1,
+      currency: String(latestTx.currency || 'HKD').toUpperCase(),
+      latestAmountOrig: roundMoney_(Math.abs(Number(latestTx.amount_orig) || latestHkd))
+    });
+  });
+
+  var out = Object.keys(alertsByKey).map(function (k) { return alertsByKey[k]; });
+  out.sort(function (a, b) { return b.deltaHkd - a.deltaHkd; });
+  var limit = Number(opts.limit) || 0;
+  return limit > 0 ? out.slice(0, limit) : out;
+}
+
+function findUnconfiguredCardPaymentMethods(transactions, accounts, options) {
+  var opts = options || {};
+  var minCount = Math.max(1, Number(opts.minCount) || 2);
+  var active = activeTransactions(transactions || []);
+  var accList = Array.isArray(accounts) ? accounts : [];
+  var excluded = {
+    '現金': true, 'cash': true, '手動補記': true, 'manual': true,
+    '未指定': true, 'unknown': true, '其他': true,
+    '八達通': true, 'octopus': true, 'apple wallet 八達通': true, 'mobile octopus': true,
+    'payme': true, 'alipay': true, '支付寶': true, 'wechat': true, 'wechat pay': true, '微信': true,
+    'fps': true, 'hsbc fps': true, '轉數快': true, '轉數快 fps': true,
+    '銀行自動轉帳': true, '銀行轉帳': true, 'autopay': true, 'apple pay': true
+  };
+  var cardHintRe = /(visa|master|amex|unionpay|jcb|credit|card|信用卡|red|black|platinum|signature|infinite|miles|cash back|live fresh|earnmore|mox|citi|sc |standard chartered|hang seng|恒生|中銀|boc|aeon|dbs|bea|東亞)/i;
+
+  var grouped = {};
+  active.forEach(function (tx) {
+    if (!tx) return;
+    var type = String(tx.type || 'expense');
+    if (type !== 'expense' && type !== 'refund') return;
+    var rawPm = String(tx.payment_method || '').replace(/\s+/g, ' ').trim();
+    if (!rawPm) return;
+    var lower = rawPm.toLowerCase();
+    if (excluded[lower]) return;
+    // CRITICAL: omit tx.source so source fallback ('email' -> 'hsbc 信用卡') does not falsely match!
+    // Also ignore 'cash' account substring matches (e.g. 'Citi Cash Back Visa' matching 'Cash').
+    var matchedAcc = matchAccountForTx({ payment_method: rawPm }, accList);
+    if (matchedAcc && !(matchedAcc.type === 'cash' && cardHintRe.test(rawPm))) return;
+
+    if (!grouped[lower]) {
+      grouped[lower] = {
+        paymentMethod: rawPm,
+        count: 0,
+        totalHkd: 0,
+        lastDate: ''
+      };
+    }
+    var g = grouped[lower];
+    g.count += 1;
+    g.totalHkd = roundMoney_(g.totalHkd + Math.abs(Number(tx.amount_hkd) || 0));
+    var d = String(tx.date || '').slice(0, 10);
+    if (d && d > g.lastDate) g.lastDate = d;
+  });
+
+  var out = [];
+  Object.keys(grouped).forEach(function (lower) {
+    var g = grouped[lower];
+    var looksLikeCard = cardHintRe.test(g.paymentMethod);
+    if (g.count < minCount && !(g.count >= 1 && looksLikeCard)) return;
+    var appleMatch = /^apple\s*pay\s*\(([^)]+)\)$/i.exec(g.paymentMethod);
+    var suggestedName = appleMatch ? appleMatch[1].trim() : g.paymentMethod;
+    var aliases = [g.paymentMethod];
+    if (suggestedName && aliases.indexOf(suggestedName) === -1) aliases.push(suggestedName);
+    out.push({
+      paymentMethod: g.paymentMethod,
+      suggestedName: suggestedName,
+      suggestedAliases: aliases.join(', '),
+      count: g.count,
+      totalHkd: g.totalHkd,
+      lastDate: g.lastDate
+    });
+  });
+
+  out.sort(function (a, b) {
+    if (b.count !== a.count) return b.count - a.count;
+    return b.totalHkd - a.totalHkd;
+  });
+  return out;
+}
+
+function computeNetWorthSeries(snapshots) {
+  var list = Array.isArray(snapshots) ? snapshots : [];
+  var byYm = {};
+  var normalizedRows = [];
+
+  list.forEach(function (item) {
+    if (!item || typeof item !== 'object') return;
+    var ym = String(item.ym || '').slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(ym)) return;
+    var kind = String(item.kind || 'cash').trim().toLowerCase();
+    if (kind !== 'cash' && kind !== 'investment' && kind !== 'debt') kind = 'cash';
+    var bal = Math.max(0, roundMoney_(Number(item.balance_hkd) || 0));
+    var norm = {
+      id: String(item.id || ''),
+      ym: ym,
+      date: String(item.date || '').slice(0, 10),
+      account_name: String(item.account_name || '').trim(),
+      kind: kind,
+      balance_hkd: bal,
+      note: String(item.note || ''),
+      updated_at: String(item.updated_at || '')
+    };
+    normalizedRows.push(norm);
+    if (!byYm[ym]) {
+      byYm[ym] = { ym: ym, cash: 0, investment: 0, debt: 0, totalAssets: 0, totalDebt: 0, netWorth: 0, count: 0 };
+    }
+    byYm[ym][kind] = roundMoney_(byYm[ym][kind] + bal);
+    byYm[ym].count += 1;
+  });
+
+  var months = Object.keys(byYm).sort().map(function (ym) {
+    var m = byYm[ym];
+    m.totalAssets = roundMoney_(m.cash + m.investment);
+    m.totalDebt = roundMoney_(m.debt);
+    m.netWorth = roundMoney_(m.totalAssets - m.totalDebt);
+    return m;
+  });
+
+  var latest = months.length ? months[months.length - 1] : null;
+  var previous = months.length >= 2 ? months[months.length - 2] : null;
+  var momDeltaHkd = latest && previous ? roundMoney_(latest.netWorth - previous.netWorth) : null;
+  var momDeltaPct = latest && previous && previous.netWorth !== 0
+    ? Math.round((momDeltaHkd / Math.abs(previous.netWorth)) * 1000) / 10
+    : null;
+  var latestEntries = latest
+    ? normalizedRows.filter(function (row) { return row.ym === latest.ym; })
+    : [];
+
+  return {
+    months: months,
+    latest: latest,
+    previous: previous,
+    momDeltaHkd: momDeltaHkd,
+    momDeltaPct: momDeltaPct,
+    latestEntries: latestEntries
+  };
+}
+
   return {
     FALLBACK_FX_RATES: FALLBACK_FX_RATES,
     SUPPORTED_CURRENCY_CODES: SUPPORTED_CURRENCY_CODES,
@@ -3426,7 +3841,11 @@ function computeMonthCloseChecklist(input) {
     computeCashFlowForecast: computeCashFlowForecast,
     generateStatementCycles: generateStatementCycles,
     computeStatementSummary: computeStatementSummary,
-    computeMonthCloseChecklist: computeMonthCloseChecklist
+    computeMonthCloseChecklist: computeMonthCloseChecklist,
+    detectRecurringCandidates: detectRecurringCandidates,
+    detectSubscriptionPriceChanges: detectSubscriptionPriceChanges,
+    findUnconfiguredCardPaymentMethods: findUnconfiguredCardPaymentMethods,
+    computeNetWorthSeries: computeNetWorthSeries
   };
 })();
 /* ==== END SHARED CORE ==== */
@@ -3639,6 +4058,7 @@ function tryWithScriptLock_(fn, timeoutMs) {
 
 const TEXT_ONLY_DATE_HEADERS_ = {
   date: true,
+  ym: true,
   last_run_ym: true,
   cycle_start_date: true,
   cycle_end_date: true,
@@ -3670,7 +4090,8 @@ const NUMERIC_HEADERS_ = {
   duration_ms: true,
   statement_total_hkd: true,
   recorded_total_hkd: true,
-  difference_hkd: true
+  difference_hkd: true,
+  balance_hkd: true
 };
 
 function sanitizeSheetValue_(header, val) {
@@ -3711,6 +4132,8 @@ function ensureTrustFoundation_() {
   ensureColumns_(auditSheet, AUDIT_LOG_HEADERS, '#713F12');
   const statementSheet = ensureSheet_(ss, SHEETS.STATEMENTS, STATEMENT_HEADERS, '#7C3AED');
   ensureColumns_(statementSheet, STATEMENT_HEADERS, '#7C3AED');
+  const netWorthSheet = ensureSheet_(ss, SHEETS.NET_WORTH_SNAPSHOTS, NET_WORTH_SNAPSHOT_HEADERS, '#0E7490');
+  ensureColumns_(netWorthSheet, NET_WORTH_SNAPSHOT_HEADERS, '#0E7490');
   const settingsSheet = ensureSheet_(ss, SHEETS.SETTINGS, ['key', 'value'], '#1E293B');
   ensureColumns_(settingsSheet, ['key', 'value'], '#1E293B');
   TRUST_FOUNDATION_READY_ = true;
@@ -4331,6 +4754,7 @@ function buildBootstrapPayload_(payload) {
     taxReserve: getTaxReserveConfig_(settingsMap),
     notifications: getNotificationSettingsSummary_(),
     statements: listStatements_({ preloaded: { transactions: rawAllTx, accounts: accounts } }).statements,
+    netWorthSnapshots: readNetWorthSnapshots_(),
     lastBackupAt: String(settingsMap.last_backup_at || ''),
     savedViews: getSavedViews_(settingsMap),
     monthCloseChecks: getMonthCloseChecks_(settingsMap),
@@ -4453,6 +4877,8 @@ function routeAction_(action, payload, tokenScope) {
       return saveSavedViews_(payload || {});
     case 'saveMonthCloseCheck':
       return saveMonthCloseCheck_(payload || {});
+    case 'saveNetWorthSnapshot':
+      return saveNetWorthSnapshot_(payload || {});
     case 'settleSplit':
       return settleSplit_(payload || {});
     case 'saveRule':
@@ -7704,9 +8130,88 @@ function saveMonthCloseCheck_(payload) {
   }, 20000);
 }
 
+function normalizeNetWorthSnapshot_(row, fallbackYm, fallbackDate, idx) {
+  const src = row || {};
+  const ym = String(src.ym || fallbackYm || '').slice(0, 7);
+  const dateStr = String(src.date || fallbackDate || formatDateHkt_(new Date())).slice(0, 10);
+  const rawKind = String(src.kind || 'cash').trim().toLowerCase();
+  const kind = (rawKind === 'cash' || rawKind === 'investment' || rawKind === 'debt') ? rawKind : 'cash';
+  const bal = Math.max(0, Math.round((Number(src.balance_hkd) || 0) * 100) / 100);
+  return {
+    id: String(src.id || ('nw_' + ym + '_' + (idx + 1) + '_' + Utilities.getUuid().slice(0, 6))).trim(),
+    ym: ym,
+    date: dateStr,
+    account_name: String(src.account_name || '').trim().slice(0, 80),
+    kind: kind,
+    balance_hkd: bal,
+    note: String(src.note || '').trim().slice(0, 200),
+    updated_at: String(src.updated_at || nowHkt_())
+  };
+}
+
+function readNetWorthSnapshots_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss.getSheetByName(SHEETS.NET_WORTH_SNAPSHOTS)) return [];
+  return readObjects_(SHEETS.NET_WORTH_SNAPSHOTS).map(function (row, idx) {
+    return normalizeNetWorthSnapshot_(row, row && row.ym, row && row.date, idx);
+  }).filter(function (row) {
+    return /^\d{4}-\d{2}$/.test(row.ym) && row.account_name;
+  });
+}
+
+function saveNetWorthSnapshot_(payload) {
+  const opts = payload || {};
+  return withScriptLock_(function () {
+    ensureTrustFoundation_();
+    const targetYm = String(opts.ym || Utilities.formatDate(new Date(), 'Asia/Hong_Kong', 'yyyy-MM')).slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(targetYm)) {
+      throw new Error('月份格式無效 (YYYY-MM)');
+    }
+    const targetDate = String(opts.date || formatDateHkt_(new Date())).slice(0, 10);
+    const existing = readNetWorthSnapshots_();
+    const nowIso = nowHkt_();
+    let merged = [];
+
+    if (Array.isArray(opts.entries)) {
+      const kept = existing.filter(function (item) { return item.ym !== targetYm; });
+      const nextEntries = opts.entries
+        .filter(function (entry) { return entry && String(entry.account_name || '').trim(); })
+        .map(function (entry, idx) {
+          return normalizeNetWorthSnapshot_(Object.assign({}, entry, {
+            ym: targetYm,
+            date: targetDate,
+            updated_at: nowIso
+          }), targetYm, targetDate, idx);
+        });
+      merged = kept.concat(nextEntries);
+    } else {
+      const single = normalizeNetWorthSnapshot_(Object.assign({}, opts, {
+        ym: targetYm,
+        date: targetDate,
+        updated_at: nowIso
+      }), targetYm, targetDate, 0);
+      if (!single.account_name) throw new Error('請填寫帳戶或資產名稱');
+      let replaced = false;
+      merged = existing.map(function (item) {
+        if (item.id === single.id) {
+          replaced = true;
+          return single;
+        }
+        return item;
+      });
+      if (!replaced) merged.push(single);
+    }
+
+    replaceSheetObjects_(SHEETS.NET_WORTH_SNAPSHOTS, merged);
+    invalidateBootstrapCache_();
+    return { ok: true, netWorthSnapshots: readNetWorthSnapshots_() };
+  }, 20000);
+}
+
 function sheetHeadersFor_(sheetName) {
   if (sheetName === SHEETS.TX) return TX_REQUIRED_HEADERS;
   if (sheetName === SHEETS.STATEMENTS) return STATEMENT_HEADERS;
+  if (sheetName === SHEETS.NET_WORTH_SNAPSHOTS) return NET_WORTH_SNAPSHOT_HEADERS;
   if (sheetName === SHEETS.ACCOUNTS) return ACCOUNT_HEADERS;
   if (sheetName === SHEETS.CATEGORIES) return CATEGORY_HEADERS;
   if (sheetName === SHEETS.RULES) return ['id', 'pattern', 'match_type', 'category', 'type', 'normalized_name', 'hit_count', 'updated_at'];
@@ -7945,6 +8450,7 @@ function collectBackupData_(options) {
     accounts: getAccountsList_(),
     categories: getCategoriesList_(),
     statements: readStatements_(),
+    netWorthSnapshots: readNetWorthSnapshots_(),
     savedViews: opts.savedViews && Array.isArray(opts.savedViews) ? opts.savedViews : getSavedViews_(),
     auditLog: opts.includeAuditLog ? readRecentObjects_(SHEETS.AUDIT_LOG, 2000) : [],
     settings: {
@@ -7999,6 +8505,11 @@ function restoreCollectionKey_(collection, item) {
   if (collection === 'budgets') return item.category ? 'category:' + item.category : '';
   if (collection === 'categories') return item.id || item.label ? 'category:' + (item.id || item.label) : '';
   if (collection === 'merchantRules') return item.id ? 'id:' + item.id : item.pattern ? 'pattern:' + String(item.pattern).toLowerCase() : '';
+  if (collection === 'netWorthSnapshots') {
+    if (item.id) return 'id:' + item.id;
+    if (item.ym && item.account_name) return 'nw:' + String(item.ym) + ':' + String(item.account_name).trim().toLowerCase() + ':' + String(item.kind || 'cash');
+    return '';
+  }
   if (item.id) return 'id:' + item.id;
   if (item.name) return 'name:' + String(item.name).toLowerCase();
   return '';
@@ -8068,7 +8579,8 @@ function applyRestore_(payload) {
         recurring: SHEETS.RECURRING,
         accounts: SHEETS.ACCOUNTS,
         categories: SHEETS.CATEGORIES,
-        statements: SHEETS.STATEMENTS
+        statements: SHEETS.STATEMENTS,
+        netWorthSnapshots: SHEETS.NET_WORTH_SNAPSHOTS
       };
       const currentByCollection = {
         transactions: current.transactions,
@@ -8077,7 +8589,8 @@ function applyRestore_(payload) {
         recurring: current.recurring,
         accounts: current.accounts,
         categories: current.categories,
-        statements: current.statements
+        statements: current.statements,
+        netWorthSnapshots: current.netWorthSnapshots
       };
       Object.keys(collectionSheets).forEach(function (collection) {
         try {

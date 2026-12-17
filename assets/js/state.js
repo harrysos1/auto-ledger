@@ -1,5 +1,5 @@
 import { formatHktDate, getCurrentHktYearMonth } from './config.js';
-import { getDefaultFxRates, getDefaultNotificationSettings, getStoredConfig } from './api.js';
+import { LedgerApi, getDefaultFxRates, getDefaultNotificationSettings, getStoredConfig } from './api.js';
 
 export function isPendingOctopusAmount(tx) {
   return Boolean(tx && tx.source === 'octopus' && Number(tx.amount_hkd) === 0 && tx.status === 'needs_review');
@@ -53,6 +53,7 @@ export const state = {
   automationHealth: null,
   trashCount: 0,
   statements: [],
+  netWorthSnapshots: [],
   lastBackupAt: '',
   savedViews: [],
   monthCloseChecks: {},
@@ -186,6 +187,25 @@ export function updateTopbarChrome() {
       : (state.mode === 'live'
         ? (isLiveLoading ? 'Live Google Sheets · 正在更新帳目' : 'Live Google Sheets · 前往連線設定')
         : 'Demo 預覽 · 前往連線設定');
+  }
+
+  const outboxItems = LedgerApi.getOutbox();
+  state.outbox = outboxItems;
+  const outboxPill = document.getElementById('btn-outbox-pill');
+  const outboxDot = document.getElementById('outbox-dot');
+  const outboxText = document.getElementById('outbox-text');
+  if (outboxPill) {
+    if (outboxItems.length > 0) {
+      const hasConflict = outboxItems.some((item) => item.status === 'conflict');
+      outboxPill.style.display = 'inline-flex';
+      outboxPill.classList.toggle('has-conflict', hasConflict);
+      outboxPill.title = hasConflict ? '離線同步發生衝突，點擊處理' : `尚有 ${outboxItems.length} 項離線操作待同步，點擊立即重試`;
+      if (outboxDot) outboxDot.className = `mode-dot ${hasConflict ? 'error' : 'warning'}`;
+      if (outboxText) outboxText.textContent = hasConflict ? `同步衝突 (${outboxItems.length})` : `離線待同步 (${outboxItems.length})`;
+    } else {
+      outboxPill.style.display = 'none';
+      outboxPill.classList.remove('has-conflict');
+    }
   }
 
   const reviewCount = state.transactions.filter(

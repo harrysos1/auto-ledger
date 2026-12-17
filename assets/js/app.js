@@ -25,7 +25,7 @@ import { renderOverview } from './views/overview.js';
 import { renderLedger } from './views/ledger.js';
 import { renderAnalytics } from './views/analytics.js';
 import { renderSettings } from './views/settings.js';
-import { closeConfirmModal, closeModal, openQuickAddModal } from './components/modals.js';
+import { closeConfirmModal, closeModal, openOutboxModal, openQuickAddModal } from './components/modals.js';
 
 function renderCurrentView() {
   destroyAllCharts();
@@ -56,6 +56,7 @@ function applyBootstrapData(data, { showCleanupToasts = false } = {}) {
   state.loadedSince = data.loadedSince || '';
   state.hasOlderTransactions = Boolean(data.hasOlderTransactions);
   state.statements = data.statements || [];
+  state.netWorthSnapshots = data.netWorthSnapshots || [];
   state.lastBackupAt = data.lastBackupAt || '';
   state.savedViews = data.savedViews || [];
   state.monthCloseChecks = data.monthCloseChecks || {};
@@ -146,8 +147,9 @@ async function loadInitialData(options = {}) {
       LedgerApi.flushOutbox().then(async (res) => {
         if (mySeq !== loadSeq) return;
         state.outbox = res.outbox || [];
+        updateTopbarChrome();
         if (res.synced) { showToast(`已同步 ${res.synced} 項離線操作`); await loadInitialData(); }
-        else if (state.outbox.some((item) => item.status === 'conflict')) showToast('離線操作有衝突，請到設定處理', 'error');
+        else if (state.outbox.some((item) => item.status === 'conflict')) showToast('離線操作有衝突，請點擊頂欄狀態膠囊處理', 'error');
       }).catch(() => {});
     }
     if (data.offlineFallback) {
@@ -220,7 +222,8 @@ async function handleManualSync() {
     if (state.outbox && state.outbox.length) {
       const outboxRes = await LedgerApi.flushOutbox();
       state.outbox = outboxRes.outbox || [];
-      if (state.outbox.some((item) => item.status === 'conflict')) showToast('離線操作有衝突，請到設定處理', 'error');
+      updateTopbarChrome();
+      if (state.outbox.some((item) => item.status === 'conflict')) showToast('離線操作有衝突，請點擊頂欄狀態膠囊處理', 'error');
     }
     if (state.mode === 'live') {
       showToast('正在同步 Gmail 銀行通知...');
@@ -344,6 +347,32 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   document.getElementById('btn-mode-pill').addEventListener('click', () => setView('settings'));
+  document.getElementById('btn-outbox-pill')?.addEventListener('click', async () => {
+    const items = LedgerApi.getOutbox();
+    state.outbox = items;
+    if (!items.length) {
+      updateTopbarChrome();
+      return;
+    }
+    if (items.some((item) => item.status === 'conflict')) {
+      openOutboxModal();
+      return;
+    }
+    try {
+      const res = await LedgerApi.flushOutbox();
+      state.outbox = res.outbox || [];
+      updateTopbarChrome();
+      if (res.synced > 0) {
+        showToast(`已同步 ${res.synced} 項離線操作`);
+        await loadInitialData();
+      } else if (state.outbox.length > 0) {
+        openOutboxModal();
+      }
+    } catch (err) {
+      showToast(err.message || '同步失敗', 'error');
+      openOutboxModal();
+    }
+  });
   document.getElementById('btn-privacy-toggle')?.addEventListener('click', () => {
     state.privacyMode = !state.privacyMode;
     savePrivacyPreferences();
@@ -375,8 +404,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
       const res = await LedgerApi.flushOutbox();
       state.outbox = res.outbox || [];
+      updateTopbarChrome();
       if (res.synced) { showToast(`已同步 ${res.synced} 項離線操作`); await loadInitialData(); }
-      else if (state.outbox.some((item) => item.status === 'conflict')) showToast('離線操作有衝突，請到設定處理', 'error');
+      else if (state.outbox.some((item) => item.status === 'conflict')) showToast('離線操作有衝突，請點擊頂欄狀態膠囊處理', 'error');
     } catch (_) {}
   });
   document.getElementById('btn-quick-add-top')?.addEventListener('click', openQuickAddModal);

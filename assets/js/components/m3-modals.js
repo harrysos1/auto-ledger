@@ -1,11 +1,14 @@
 import {
   CATEGORY_ICONS,
   formatHKD,
+  formatHktDate,
   getAllCategories,
+  getCurrentHktYearMonth,
   renderIconByKey,
   setRuntimeCategories
 } from '../config.js';
 import {
+  computeNetWorthSeries,
   computePendingSplitHkd,
   computeSplitSummary
 } from '../parser-core.js';
@@ -31,12 +34,13 @@ const CATEGORY_PRESETS = [
   { label: '保險', color: '#6366F1', icon_key: 'shield' }
 ];
 
-export function openAccountModal(existingAccount = null) {
-  const isEdit = Boolean(existingAccount);
-  let pickedColor = (existingAccount && existingAccount.color) || '#6366F1';
-  const accType = (existingAccount && existingAccount.type) || 'credit_card';
-  const initialActive = existingAccount
-    ? (existingAccount.active !== false && String(existingAccount.active).toLowerCase() !== 'false')
+export function openAccountModal(existingAccount = null, prefill = null) {
+  const isEdit = Boolean(existingAccount && existingAccount.id);
+  const seed = existingAccount || prefill || null;
+  let pickedColor = (seed && seed.color) || '#6366F1';
+  const accType = (seed && seed.type) || 'credit_card';
+  const initialActive = seed
+    ? (seed.active !== false && String(seed.active).toLowerCase() !== 'false')
     : true;
 
   openModal(`
@@ -48,7 +52,7 @@ export function openAccountModal(existingAccount = null) {
     <div class="form-grid" style="margin-bottom:14px;">
       <div class="form-field">
         <label class="field-label" for="acc-name">帳戶名稱</label>
-        <input id="acc-name" class="input" placeholder="例如：HSBC Red Card、AEON Visa" value="${escapeHtml(existingAccount ? existingAccount.name : '')}" autofocus />
+        <input id="acc-name" class="input" placeholder="例如：HSBC Red Card、AEON Visa" value="${escapeHtml(seed ? (seed.name || '') : '')}" autofocus />
       </div>
       <div class="form-field">
         <label class="field-label" for="acc-type">帳戶類型</label>
@@ -60,19 +64,19 @@ export function openAccountModal(existingAccount = null) {
       </div>
       <div class="form-field full">
         <label class="field-label" for="acc-aliases">付款方式別名（逗號分隔，自動匹配帳單）</label>
-        <input id="acc-aliases" class="input" placeholder="例如：Apple Pay (HSBC Red), HSBC Red, HSBC 信用卡" value="${escapeHtml(existingAccount ? (existingAccount.aliases || '') : '')}" />
+        <input id="acc-aliases" class="input" placeholder="例如：Apple Pay (HSBC Red), HSBC Red, HSBC 信用卡" value="${escapeHtml(seed ? (seed.aliases || '') : '')}" />
       </div>
       <div class="form-field">
         <label class="field-label" for="acc-stmt-day">月結單截數日 (0 = 按自然月)</label>
-        <input id="acc-stmt-day" class="input num" type="number" min="0" max="31" value="${existingAccount ? (Number(existingAccount.statement_day) || 0) : 15}" />
+        <input id="acc-stmt-day" class="input num" type="number" min="0" max="31" value="${seed && seed.statement_day !== undefined ? (Number(seed.statement_day) || 0) : 15}" />
       </div>
       <div class="form-field">
         <label class="field-label" for="acc-due-day">還款到期日 (選填)</label>
-        <input id="acc-due-day" class="input num" type="number" min="0" max="31" value="${existingAccount ? (Number(existingAccount.due_day) || 0) : 5}" />
+        <input id="acc-due-day" class="input num" type="number" min="0" max="31" value="${seed && seed.due_day !== undefined ? (Number(seed.due_day) || 0) : 5}" />
       </div>
       <div class="form-field full">
         <label class="field-label" for="acc-target">週期簽帳目標上限 (HKD，0 = 不限)</label>
-        <input id="acc-target" class="input num" type="number" min="0" step="100" value="${existingAccount ? (Number(existingAccount.monthly_target_hkd) || 0) : 5000}" />
+        <input id="acc-target" class="input num" type="number" min="0" step="100" value="${seed && seed.monthly_target_hkd !== undefined ? (Number(seed.monthly_target_hkd) || 0) : 5000}" />
       </div>
       <div class="form-field full">
         <label class="field-label">帳戶標籤顏色</label>
@@ -549,6 +553,185 @@ export function openSettleSplitModal(incomingTx = null, prefilterPerson = '') {
       btn.disabled = false;
       btn.textContent = '確認結算並扣減待收';
       showToast(err.message || '結算失敗', 'error');
+    }
+  });
+}
+
+export function openNetWorthModal(targetYm = '') {
+  const defaultYm = /^\d{4}-\d{2}$/.test(targetYm) ? targetYm : (state.yearMonth || getCurrentHktYearMonth());
+  const todayStr = formatHktDate();
+  const series = computeNetWorthSeries(state.netWorthSnapshots || []);
+
+  const seedEntriesForYm = (ym) => {
+    const existing = (state.netWorthSnapshots || []).filter((item) => item.ym === ym);
+    if (existing.length) {
+      return existing.map((item) => ({
+        id: item.id,
+        account_name: item.account_name,
+        kind: item.kind || 'cash',
+        balance_hkd: Number(item.balance_hkd) || 0,
+        note: item.note || ''
+      }));
+    }
+    if (series.latestEntries && series.latestEntries.length) {
+      return series.latestEntries.map((item) => ({
+        id: '',
+        account_name: item.account_name,
+        kind: item.kind || 'cash',
+        balance_hkd: Number(item.balance_hkd) || 0,
+        note: item.note || ''
+      }));
+    }
+    return [
+      { id: '', account_name: '銀行活期 / 儲蓄', kind: 'cash', balance_hkd: 0, note: '' },
+      { id: '', account_name: '投資戶口 / ETF', kind: 'investment', balance_hkd: 0, note: '' },
+      { id: '', account_name: '信用卡 / 貸款結欠', kind: 'debt', balance_hkd: 0, note: '' }
+    ];
+  };
+
+  let rows = seedEntriesForYm(defaultYm);
+
+  openModal({
+    title: '記錄本月資產淨值快照',
+    bodyHtml: `
+      <div class="form-grid" style="margin-bottom:12px;">
+        <div class="form-field">
+          <label class="field-label" for="nw-ym">快照月份</label>
+          <input id="nw-ym" class="input num" type="month" value="${escapeHtml(defaultYm)}" />
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="nw-date">記錄日期</label>
+          <input id="nw-date" class="input num" type="date" value="${escapeHtml(todayStr)}" />
+        </div>
+      </div>
+
+      <div class="net-worth-kpi-strip modal-nw-kpis" style="margin-bottom:12px;">
+        <div><span>總資產</span><strong id="nw-preview-assets" class="num">HK$0</strong></div>
+        <div><span>總負債</span><strong id="nw-preview-debt" class="num" style="color:var(--text-rose);">HK$0</strong></div>
+        <div><span>資產淨值</span><strong id="nw-preview-net" class="num" style="color:var(--text-emerald);">HK$0</strong></div>
+      </div>
+
+      <div id="nw-rows-wrap" class="nw-rows-wrap"></div>
+      <button id="btn-nw-add-row" class="btn btn-sm" type="button" style="margin-top:8px;">+ 新增帳戶項目</button>
+    `,
+    footerHtml: `
+      <div style="display:flex;gap:10px;">
+        <button id="btn-nw-cancel" class="btn" style="flex:1;" type="button">取消</button>
+        <button id="btn-nw-save" class="btn btn-primary" style="flex:1;" type="button">儲存本月快照</button>
+      </div>
+    `
+  });
+
+  const updatePreview = () => {
+    let assets = 0;
+    let debt = 0;
+    rows.forEach((r) => {
+      const val = Math.max(0, Number(r.balance_hkd) || 0);
+      if (r.kind === 'debt') debt += val;
+      else assets += val;
+    });
+    const net = assets - debt;
+    const assetsEl = document.getElementById('nw-preview-assets');
+    const debtEl = document.getElementById('nw-preview-debt');
+    const netEl = document.getElementById('nw-preview-net');
+    if (assetsEl) assetsEl.textContent = formatHKD(assets, { decimals: 0 });
+    if (debtEl) debtEl.textContent = formatHKD(debt, { decimals: 0 });
+    if (netEl) {
+      netEl.textContent = formatHKD(net, { signed: net < 0, decimals: 0 });
+      netEl.style.color = net >= 0 ? 'var(--text-emerald)' : 'var(--text-rose)';
+    }
+  };
+
+  const renderRows = () => {
+    const wrap = document.getElementById('nw-rows-wrap');
+    if (!wrap) return;
+    wrap.innerHTML = rows.map((row, idx) => `
+      <div class="nw-editor-row" data-nw-row="${idx}">
+        <input class="input nw-name-input" type="text" value="${escapeHtml(row.account_name)}" placeholder="帳戶 / 資產名稱" data-nw-name="${idx}" />
+        <select class="input nw-kind-select" data-nw-kind="${idx}" aria-label="類別">
+          <option value="cash" ${row.kind === 'cash' ? 'selected' : ''}>現金</option>
+          <option value="investment" ${row.kind === 'investment' ? 'selected' : ''}>投資</option>
+          <option value="debt" ${row.kind === 'debt' ? 'selected' : ''}>負債</option>
+        </select>
+        <input class="input num nw-bal-input" type="number" step="0.01" min="0" value="${Number(row.balance_hkd) || 0}" data-nw-bal="${idx}" aria-label="結餘 (HKD)" />
+        <button class="icon-btn nw-del-row" type="button" data-nw-del="${idx}" aria-label="刪除項目">✕</button>
+      </div>
+    `).join('');
+
+    wrap.querySelectorAll('[data-nw-name]').forEach((el) => {
+      el.addEventListener('input', () => {
+        const i = Number(el.dataset.nwName);
+        if (rows[i]) rows[i].account_name = el.value;
+      });
+    });
+    wrap.querySelectorAll('[data-nw-kind]').forEach((el) => {
+      el.addEventListener('change', () => {
+        const i = Number(el.dataset.nwKind);
+        if (rows[i]) {
+          rows[i].kind = el.value;
+          updatePreview();
+        }
+      });
+    });
+    wrap.querySelectorAll('[data-nw-bal]').forEach((el) => {
+      el.addEventListener('input', () => {
+        const i = Number(el.dataset.nwBal);
+        if (rows[i]) {
+          rows[i].balance_hkd = Math.max(0, Number(el.value) || 0);
+          updatePreview();
+        }
+      });
+    });
+    wrap.querySelectorAll('[data-nw-del]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const i = Number(el.dataset.nwDel);
+        rows.splice(i, 1);
+        renderRows();
+        updatePreview();
+      });
+    });
+    updatePreview();
+  };
+
+  renderRows();
+
+  document.getElementById('nw-ym')?.addEventListener('change', (e) => {
+    const nextYm = e.target.value;
+    if (/^\d{4}-\d{2}$/.test(nextYm)) {
+      rows = seedEntriesForYm(nextYm);
+      renderRows();
+    }
+  });
+  document.getElementById('btn-nw-add-row')?.addEventListener('click', () => {
+    rows.push({ id: '', account_name: '', kind: 'cash', balance_hkd: 0, note: '' });
+    renderRows();
+  });
+  document.getElementById('btn-nw-cancel')?.addEventListener('click', closeModal);
+
+  const saveBtn = document.getElementById('btn-nw-save');
+  saveBtn?.addEventListener('click', async () => {
+    if (saveBtn.disabled) return;
+    const ym = document.getElementById('nw-ym')?.value || defaultYm;
+    const date = document.getElementById('nw-date')?.value || todayStr;
+    const cleanEntries = rows
+      .map((r) => ({ ...r, account_name: String(r.account_name || '').trim() }))
+      .filter((r) => r.account_name);
+    if (!cleanEntries.length) {
+      showToast('請至少保留一個有名稱的帳戶項目', 'error');
+      return;
+    }
+    saveBtn.disabled = true;
+    saveBtn.textContent = '儲存中...';
+    try {
+      const res = await LedgerApi.saveNetWorthSnapshot({ ym, date, entries: cleanEntries });
+      state.netWorthSnapshots = res.netWorthSnapshots || state.netWorthSnapshots;
+      closeModal();
+      renderCurrentView();
+      showToast(`已儲存 ${ym} 資產淨值快照`);
+    } catch (err) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '儲存本月快照';
+      showToast(err.message || '儲存快照失敗', 'error');
     }
   });
 }

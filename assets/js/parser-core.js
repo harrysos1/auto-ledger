@@ -65,7 +65,11 @@ import {
   isOctopusNonTransactionStateText,
   planOctopusJourneyEntryCleanup,
   planOctopusAccessTapCleanup,
-  planOctopusExitBalanceCorrection
+  planOctopusExitBalanceCorrection,
+  detectRecurringCandidates,
+  detectSubscriptionPriceChanges,
+  findUnconfiguredCardPaymentMethods,
+  computeNetWorthSeries
 } from './shared-core.js';
 
 export {
@@ -134,7 +138,11 @@ export {
   isOctopusNonTransactionStateText,
   planOctopusJourneyEntryCleanup,
   planOctopusAccessTapCleanup,
-  planOctopusExitBalanceCorrection
+  planOctopusExitBalanceCorrection,
+  detectRecurringCandidates,
+  detectSubscriptionPriceChanges,
+  findUnconfiguredCardPaymentMethods,
+  computeNetWorthSeries
 };
 
 /**

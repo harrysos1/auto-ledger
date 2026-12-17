@@ -389,3 +389,105 @@ export function renderPaymentMethodChart(canvas, paymentBreakdown = [], mode = '
 
   chartRegistry.set(canvas.id, chart);
 }
+
+export function renderNetWorthChart(canvas, months = []) {
+  const Chart = getChartLib();
+  if (!Chart || !canvas) return;
+  destroyExisting(canvas);
+
+  const themeColors = getChartThemeColors();
+  const hasData = Array.isArray(months) && months.length > 0;
+  const labels = hasData ? months.map((m) => m.ym) : ['暫無快照'];
+  const netValues = hasData ? months.map((m) => m.netWorth) : [0];
+  const cashValues = hasData ? months.map((m) => m.cash) : [0];
+  const invValues = hasData ? months.map((m) => m.investment) : [0];
+  const debtValues = hasData ? months.map((m) => -Math.abs(m.debt || 0)) : [0];
+
+  const chart = new Chart(canvas, {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [
+        {
+          type: 'line',
+          label: '資產淨值',
+          data: netValues,
+          borderColor: '#10B981',
+          backgroundColor: 'rgba(16, 185, 129, 0.14)',
+          borderWidth: 2.5,
+          tension: 0.32,
+          fill: true,
+          pointRadius: 3.5,
+          pointHoverRadius: 5.5,
+          pointBackgroundColor: '#34D399',
+          pointBorderColor: themeColors.pointBorder,
+          pointBorderWidth: 1.5,
+          order: 0
+        },
+        {
+          label: '現金',
+          data: cashValues,
+          backgroundColor: 'rgba(56, 189, 248, 0.58)',
+          borderRadius: 5,
+          barPercentage: 0.58,
+          order: 1
+        },
+        {
+          label: '投資',
+          data: invValues,
+          backgroundColor: 'rgba(139, 92, 246, 0.58)',
+          borderRadius: 5,
+          barPercentage: 0.58,
+          order: 2
+        },
+        {
+          label: '負債',
+          data: debtValues,
+          backgroundColor: 'rgba(244, 63, 94, 0.55)',
+          borderRadius: 5,
+          barPercentage: 0.58,
+          order: 3
+        }
+      ]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        x: {
+          grid: { display: false },
+          ticks: { color: themeColors.tickColor, font: { size: 11 } }
+        },
+        y: {
+          grid: { color: themeColors.gridColor },
+          border: { display: false },
+          ticks: {
+            color: themeColors.tickColor,
+            font: { size: 11 },
+            callback: (v) => {
+              const abs = Math.abs(v);
+              const sign = v < 0 ? '-' : '';
+              if (abs >= 10000) return `${sign}$${(abs / 10000).toFixed(abs >= 100000 ? 0 : 1)}萬`;
+              if (abs >= 1000) return `${sign}$${(abs / 1000).toFixed(0)}k`;
+              return `${sign}$${abs}`;
+            }
+          }
+        }
+      },
+      plugins: {
+        legend: {
+          labels: { color: themeColors.legendColor, boxWidth: 10, boxHeight: 10, usePointStyle: true }
+        },
+        tooltip: {
+          ...TOOLTIP_STYLE,
+          callbacks: {
+            label: (c) => ` ${c.dataset.label}: ${formatHKD(c.raw, { signed: c.raw < 0 })}`
+          }
+        }
+      }
+    }
+  });
+
+  chartRegistry.set(canvas.id, chart);
+}

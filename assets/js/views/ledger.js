@@ -34,6 +34,7 @@ import {
   closeModal,
   openConfirmModal,
   openEditModal,
+  openInputModal,
   openModal,
   showUndoToast
 } from '../components/modals.js';
@@ -345,8 +346,14 @@ function mountLedgerShell(root) {
     renderLedgerListOnly(root);
   });
   root.querySelector('#btn-save-view')?.addEventListener('click', async () => {
-    const name = window.prompt('為目前篩選改名');
-    if (!name || !name.trim()) return;
+    const name = await openInputModal({
+      title: '儲存目前篩選檢視',
+      label: '檢視名稱',
+      placeholder: '例如：待核對、東京旅行、大額支出',
+      confirmText: '儲存檢視',
+      validate: (val) => (!val ? '請輸入檢視名稱' : val.length > 40 ? '名稱最多 40 字' : '')
+    });
+    if (!name) return;
     const view = { id: `view_${Date.now()}`, name: name.trim().slice(0, 40), filters: { ...state.filters }, yearMonth: state.yearMonth, created_at: new Date().toISOString() };
     state.savedViews = [...(state.savedViews || []), view].slice(-30);
     try { const res = await LedgerApi.saveSavedViews(state.savedViews); state.savedViews = res.savedViews || state.savedViews; showToast('已儲存檢視'); }

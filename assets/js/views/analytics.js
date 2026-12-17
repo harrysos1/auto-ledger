@@ -1,6 +1,7 @@
 import { formatCurrencyAmount, formatHKD, formatHktDate, getActiveCategories, getCategoryMeta, getCurrentHktYearMonth } from '../config.js';
 import {
   computeAccountCycles,
+  computeNetWorthSeries,
   computePeriodAnalytics,
   computeRangeStats,
   computeRecurringSchedule,
@@ -9,15 +10,18 @@ import {
   computeMonthCloseChecklist,
   computeTripRollups,
   convertToHkd,
+  detectRecurringCandidates,
+  detectSubscriptionPriceChanges,
+  findUnconfiguredCardPaymentMethods,
   generateStatementCycles,
   resolveAnalyticsPeriod
 } from '../parser-core.js';
 import { exportCsv, exportExcel } from '../exporter.js';
 import { LedgerApi } from '../api.js';
-import { destroyAllCharts, renderCategoryTrendChart, renderPaymentMethodChart, renderSixMonthChart } from '../charts.js';
+import { destroyAllCharts, renderCategoryTrendChart, renderNetWorthChart, renderPaymentMethodChart, renderSixMonthChart } from '../charts.js';
 import { ensureHistoryLoaded, escapeHtml, renderCurrentView, setView, showToast, state } from '../state.js';
-import { openConfirmModal, openRecurringModal } from '../components/modals.js';
-import { openAccountModal, openSettleSplitModal } from '../components/m3-modals.js';
+import { openConfirmModal, openInputModal, openRecurringModal } from '../components/modals.js';
+import { openAccountModal, openNetWorthModal, openSettleSplitModal } from '../components/m3-modals.js';
 import { bindCollapsibles, collapsibleBodyId, collapsibleSection, collapsibleToggleHtml, enhanceCollapsibleCards, isCollapsibleOpen, openCollapsible } from '../collapsible.js';
 
 export function renderAnalytics(root) {
@@ -94,6 +98,15 @@ export function renderAnalytics(root) {
   const statementRecordedTotal = statementCycles.reduce((sum, st) => sum + (Number(st.recorded_total_hkd) || 0), 0);
   const statementDifferenceCount = statementCycles.filter((st) => st.difference_hkd !== null && st.difference_hkd !== undefined && Math.abs(st.difference_hkd) > 0.01).length;
   const monthCloseRemaining = monthClose.items.filter((item) => !item.done);
+  const netWorthSeries = computeNetWorthSeries(state.netWorthSnapshots || []);
+  const latestNw = netWorthSeries.latest;
+  const nwMomBadge = netWorthSeries.momDeltaHkd !== null
+    ? `<span class="mom-badge ${netWorthSeries.momDeltaHkd >= 0 ? 'down' : 'up'}">${netWorthSeries.momDeltaHkd >= 0 ? '▲' : '▼'} 較上月 ${formatHKD(netWorthSeries.momDeltaHkd, { signed: true, decimals: 0 })}${netWorthSeries.momDeltaPct !== null ? ` (${netWorthSeries.momDeltaPct >= 0 ? '+' : ''}${netWorthSeries.momDeltaPct}%)` : ''}</span>`
+    : '<span class="mom-badge neutral">暫無上月快照對比</span>';
+  const recurringCandidates = detectRecurringCandidates(state.transactions, state.recurring, { limit: 6 });
+  const priceChanges = detectSubscriptionPriceChanges(state.transactions, state.recurring, { limit: 6 });
+  const unconfiguredCards = findUnconfiguredCardPaymentMethods(state.transactions, accounts);
+  const nwKindLabels = { cash: '現金', investment: '投資', debt: '負債' };
 
   const subnavHtml = `
     <nav class="view-subnav analytics-subnav" role="tablist" aria-label="分析與帳務分頁">
@@ -361,6 +374,39 @@ export function renderAnalytics(root) {
       </div>
     </div>
 
+    <div class="card net-worth-card" id="analytics-net-worth-card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">資產淨值 (Net Worth)</h3>
+          <span class="card-subtitle">${latestNw ? `最新快照 ${escapeHtml(latestNw.ym)} · 總資產 − 總負債` : '記錄每月現金、投資同負債結餘，追蹤資產淨值走勢'}</span>
+        </div>
+        <button id="btn-record-net-worth" class="btn btn-sm btn-primary" type="button">記錄本月快照</button>
+      </div>
+      ${latestNw ? `
+        <div class="net-worth-hero-row">
+          <div>
+            <div class="net-worth-main-val num">${formatHKD(latestNw.netWorth, { signed: latestNw.netWorth < 0, decimals: 0 })}</div>
+            <div style="margin-top:6px;">${nwMomBadge}</div>
+          </div>
+          <div class="net-worth-kpi-strip">
+            <div><span>現金</span><strong class="num">${formatHKD(latestNw.cash, { decimals: 0 })}</strong></div>
+            <div><span>投資</span><strong class="num" style="color:var(--text-sky);">${formatHKD(latestNw.investment, { decimals: 0 })}</strong></div>
+            <div><span>負債</span><strong class="num" style="color:var(--text-rose);">−${formatHKD(latestNw.debt, { decimals: 0 })}</strong></div>
+          </div>
+        </div>
+        <div class="chart-box" style="margin-top:12px;"><canvas id="chart-net-worth"></canvas></div>
+        <div class="net-worth-accounts">
+          ${netWorthSeries.latestEntries.map((entry) => `
+            <div class="net-worth-account-pill">
+              <span class="net-worth-private">${escapeHtml(entry.account_name)}</span>
+              <span class="tag ${entry.kind === 'debt' ? 'review' : entry.kind === 'investment' ? 'investment' : 'fx'}">${escapeHtml(nwKindLabels[entry.kind] || '現金')}</span>
+              <strong class="num">${entry.kind === 'debt' ? '−' : ''}${formatHKD(entry.balance_hkd, { decimals: 0 })}</strong>
+            </div>
+          `).join('')}
+        </div>
+      ` : '<div class="empty-state" style="padding:20px 0;">未有資產淨值快照，點擊右上角「記錄本月快照」開始追蹤。</div>'}
+    </div>
+
     <div class="grid-2">
       <div class="card" id="analytics-trend-card">
         <div class="card-header">
@@ -451,6 +497,25 @@ export function renderAnalytics(root) {
           </div>
           ${urgentStatementCount ? `<span class="tag review">${urgentStatementCount} 項需處理</span>` : ''}
         </div>
+        ${unconfiguredCards.length ? `
+          <div class="card-onboarding-box">
+            <div class="card-onboarding-head">
+              <strong>偵測到尚未設定月結日嘅信用卡／付款工具</strong>
+              <span>設定截數日同還款日後即可自動產生月結單對帳</span>
+            </div>
+            <div class="copilot-list">
+              ${unconfiguredCards.map((card, i) => `
+                <div class="copilot-row">
+                  <div class="copilot-main">
+                    <strong class="copilot-private">${escapeHtml(card.paymentMethod)}</strong>
+                    <small class="num">${card.count} 筆消費 · 累計 ${formatHKD(card.totalHkd, { decimals: 0 })}</small>
+                  </div>
+                  <button class="btn btn-sm btn-primary" type="button" data-setup-card-idx="${i}">設定月結日啟用對帳</button>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        ` : ''}
         <div class="statement-grid">
           ${statementCycles.length ? statementCycles.map((st) => {
             const acc = accounts.find((a) => a.id === st.account_id) || {};
@@ -498,6 +563,44 @@ export function renderAnalytics(root) {
           }).join('') : '<div class="empty-state">未有已設定截數日嘅信用卡帳戶；喺設定加入帳戶後會自動產生。</div>'}
         </div>
       </div>
+
+      ${(recurringCandidates.length || priceChanges.length) ? `
+        <div class="card" id="analytics-copilot-card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">財務 Copilot 偵測</h3>
+              <span class="card-subtitle">自動識別重複開支候選及訂閱加價異常</span>
+            </div>
+            <span class="tag review num">${recurringCandidates.length + priceChanges.length} 項提醒</span>
+          </div>
+          <div class="copilot-list">
+            ${priceChanges.map((item, i) => `
+              <div class="copilot-row is-alert">
+                <div class="copilot-main">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span class="tag review">加價 +${item.deltaPct}%</span>
+                    <strong class="copilot-private">${escapeHtml(item.merchant)}</strong>
+                  </div>
+                  <small class="num">由 ${formatHKD(item.previousAmountHkd)} 升至 ${formatHKD(item.latestAmountHkd)}（+${formatHKD(item.deltaHkd)}）· ${escapeHtml(item.latestDate)}</small>
+                </div>
+                <button class="btn btn-sm" type="button" data-copilot-price-idx="${i}">${item.recurringId ? '更新固定金額' : '加入固定排程'}</button>
+              </div>
+            `).join('')}
+            ${recurringCandidates.map((cand, i) => `
+              <div class="copilot-row">
+                <div class="copilot-main">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span class="tag fx">連續 ${cand.monthsCount} 個月</span>
+                    <strong class="copilot-private">${escapeHtml(cand.merchant)}</strong>
+                  </div>
+                  <small class="num">每月約 ${cand.day_of_month} 號 · ${formatHKD(cand.amount_hkd)} · ${escapeHtml(cand.category)}</small>
+                </div>
+                <button class="btn btn-sm btn-primary" type="button" data-copilot-cand-idx="${i}">加入固定排程</button>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
 
       ${collapsibleSection({
         id: 'analytics.recurring',
@@ -743,6 +846,7 @@ export function renderAnalytics(root) {
 
   if (activeTab === 'charts') {
     enhanceCollapsibleCards(root, [
+      { selector: '#analytics-net-worth-card', id: 'analytics.net-worth', defaultOpen: true, summary: latestNw ? `淨值 <span class="num">${formatHKD(latestNw.netWorth, { signed: latestNw.netWorth < 0, decimals: 0 })}</span> · ${escapeHtml(latestNw.ym)}` : '未有資產淨值快照' },
       { selector: '#analytics-trend-card', id: 'analytics.trend', defaultOpen: true, summary: `${escapeHtml(period.label)} · 收入 <span class="num">${formatHKD(stats.totalIncome, { decimals: 0 })}</span> · 支出 <span class="num">${formatHKD(stats.totalExpense, { decimals: 0 })}</span>` },
       { selector: '#analytics-payment-card', id: 'analytics.payment-breakdown', defaultOpen: false, summary: activePayBreakdown.length ? `最高：${escapeHtml(activePayBreakdown[0].label || activePayBreakdown[0].name || activePayBreakdown[0].method || '付款方式')} <span class="num">${formatHKD(activePayBreakdown[0].amount || activePayBreakdown[0].total || 0, { decimals: 0 })}</span>` : '暫無付款方式資料' },
       { selector: '#analytics-category-trend', id: 'analytics.category-trend', defaultOpen: false, summary: categoryTrend.deltas?.length ? `變化最大：${escapeHtml(categoryTrend.deltas[0].category)} <span class="num">${formatHKD(categoryTrend.deltas[0].diff, { signed: true, decimals: 0 })}</span>` : '暫無分類趨勢變化' },
@@ -750,11 +854,18 @@ export function renderAnalytics(root) {
     ]);
     bindCollapsibles(root, ({ id, open }) => {
       if (!open) return;
+      if (id === 'analytics.net-worth' && latestNw) renderNetWorthChart(document.getElementById('chart-net-worth'), netWorthSeries.months);
       if (id === 'analytics.trend') renderSixMonthChart(document.getElementById('chart-six-month'), periodMonthsSeries);
       if (id === 'analytics.payment-breakdown') renderPaymentMethodChart(document.getElementById('chart-payment-methods'), activePayBreakdown, payMode);
       if (id === 'analytics.category-trend') renderCategoryTrendChart(document.getElementById('chart-category-trend'), categoryTrend);
     });
 
+    if (latestNw && isCollapsibleOpen('analytics.net-worth', true)) {
+      renderNetWorthChart(document.getElementById('chart-net-worth'), netWorthSeries.months);
+    }
+    document.getElementById('btn-record-net-worth')?.addEventListener('click', () => {
+      openNetWorthModal(anchorYm);
+    });
     if (isCollapsibleOpen('analytics.trend', true)) {
       renderSixMonthChart(document.getElementById('chart-six-month'), periodMonthsSeries);
     }
@@ -901,9 +1012,61 @@ export function renderAnalytics(root) {
     enhanceCollapsibleCards(root, [
       { selector: '#analytics-month-close', id: 'analytics.month-close', defaultOpen: monthCloseRemaining.length > 0, summary: monthCloseRemaining.length ? `尚餘 ${monthCloseRemaining.length} 項：${escapeHtml(monthCloseRemaining.slice(0, 3).map((item) => item.label).join('、'))}` : '全部項目已完成' },
       { selector: '#analytics-statements', id: 'analytics.statements', defaultOpen: true, summary: `${statementCycles.length} 張月結單 · 已記錄 <span class="num">${formatHKD(statementRecordedTotal, { decimals: 0 })}</span>${urgentStatementCount ? ` · <strong>${urgentStatementCount} 項需處理</strong>` : ''}${statementDifferenceCount ? ` · ${statementDifferenceCount} 項有差額` : ''}` },
+      { selector: '#analytics-copilot-card', id: 'analytics.copilot', defaultOpen: true, summary: `${recurringCandidates.length} 項固定候選 · ${priceChanges.length} 項加價提醒` },
       { selector: '#analytics-account-cycles', id: 'analytics.account-cycles', defaultOpen: false, summary: `${accountCycles.length} 個帳戶週期 · 本期淨實付 <span class="num">${formatHKD(accountCycles.reduce((sum, item) => sum + (Number(item.netSpend) || 0), 0), { decimals: 0 })}</span>` }
     ]);
     bindCollapsibles(root);
+
+    root.querySelectorAll('[data-setup-card-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const card = unconfiguredCards[Number(btn.dataset.setupCardIdx)];
+        if (!card) return;
+        openAccountModal(null, {
+          name: card.suggestedName,
+          type: 'credit_card',
+          aliases: card.suggestedAliases,
+          statement_day: 15,
+          due_day: 5
+        });
+      });
+    });
+
+    root.querySelectorAll('[data-copilot-cand-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cand = recurringCandidates[Number(btn.dataset.copilotCandIdx)];
+        if (!cand) return;
+        openRecurringModal(null, {
+          name: cand.merchant,
+          amount: cand.amount,
+          currency: cand.currency,
+          category: cand.category,
+          type: 'expense',
+          payment_method: cand.payment_method,
+          day_of_month: cand.day_of_month
+        });
+      });
+    });
+
+    root.querySelectorAll('[data-copilot-price-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const item = priceChanges[Number(btn.dataset.copilotPriceIdx)];
+        if (!item) return;
+        const existingRec = item.recurringId ? state.recurring.find((r) => r.id === item.recurringId) : null;
+        if (existingRec) {
+          openRecurringModal({ ...existingRec, amount: item.latestAmountOrig, currency: item.currency });
+        } else {
+          openRecurringModal(null, {
+            name: item.merchant,
+            amount: item.latestAmountOrig,
+            currency: item.currency,
+            category: item.category,
+            type: 'expense',
+            payment_method: item.payment_method,
+            day_of_month: item.day_of_month
+          });
+        }
+      });
+    });
 
     const refreshStatements = async () => {
       try { const res = await LedgerApi.listStatements(todayStr); state.statements = res.statements || state.statements; } catch (_) {}
@@ -928,7 +1091,13 @@ export function renderAnalytics(root) {
       catch (err) { showToast(err.message || '更新月結單失敗', 'error'); }
     }));
     root.querySelectorAll('[data-adjust-statement]').forEach((btn) => btn.addEventListener('click', async () => {
-      const reason = window.prompt('請輸入對帳調整原因（會寫入交易備註及 Audit Log）');
+      const reason = await openInputModal({
+        title: '建立對帳調整交易',
+        label: '調整原因（會寫入交易備註及 Audit Log）',
+        placeholder: '例如：銀行年費回贈、外幣匯率差額',
+        confirmText: '建立調整',
+        validate: (val) => (!val ? '請輸入對帳調整原因' : '')
+      });
       if (!reason) return;
       try {
         await LedgerApi.saveStatement(statementPayload(btn.dataset.adjustStatement));

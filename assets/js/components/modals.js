@@ -34,7 +34,7 @@ import {
   state,
   updateTopbarChrome
 } from '../state.js';
-import { bindCollapsibles, collapsibleSection } from '../collapsible.js';
+import { bindCollapsibles, collapsibleSection, openCollapsible } from '../collapsible.js';
 
 function getRecentCounterparties(transactions = []) {
   const counts = new Map();
@@ -140,6 +140,14 @@ export function bindCurrencyPicker(prefix, initialCode, onChange) {
 let isConfirmBusy = false;
 let lastFocusedElement = null;
 let modalKeyHandler = null;
+let activeModalCleanup = null;
+
+function setModalCleanup(fn) {
+  if (typeof activeModalCleanup === 'function') {
+    try { activeModalCleanup(); } catch (_) {}
+  }
+  activeModalCleanup = typeof fn === 'function' ? fn : null;
+}
 function trapModalFocus(backdrop, panel, closeFn, { focusPanel = true } = {}) {
   if (!lastFocusedElement) lastFocusedElement = document.activeElement;
   backdrop.setAttribute('role', 'dialog');
@@ -176,6 +184,7 @@ function releaseModalFocus() {
 }
 
 export function openModal(html) {
+  setModalCleanup(null);
   const backdrop = document.getElementById('modal-backdrop');
   const panel = document.getElementById('modal-panel');
   if (html && typeof html === 'object') {
@@ -198,8 +207,164 @@ export function openModal(html) {
 }
 
 export function closeModal() {
+  setModalCleanup(null);
   document.getElementById('modal-backdrop').classList.remove('open');
   if (!document.getElementById('confirm-backdrop')?.classList.contains('open')) releaseModalFocus();
+}
+
+export function openInputModal({
+  title = '請輸入',
+  label = '',
+  placeholder = '',
+  defaultValue = '',
+  confirmText = '確定',
+  cancelText = '取消',
+  validate = null
+} = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    openModal({
+      title,
+      bodyHtml: `
+        <div class="form-field" style="margin-bottom:8px;">
+          ${label ? `<label class="field-label" for="input-modal-field">${escapeHtml(label)}</label>` : ''}
+          <input id="input-modal-field" class="input" type="text" value="${escapeHtml(defaultValue)}" placeholder="${escapeHtml(placeholder)}" autofocus />
+          <div id="input-modal-error" style="color:var(--text-rose);font-size:12px;margin-top:6px;min-height:16px;"></div>
+        </div>
+      `,
+      footerHtml: `
+        <div style="display:flex;gap:10px;justify-content:flex-end;">
+          <button id="input-modal-cancel" class="btn" type="button">${escapeHtml(cancelText)}</button>
+          <button id="input-modal-ok" class="btn btn-primary" type="button">${escapeHtml(confirmText)}</button>
+        </div>
+      `
+    });
+
+    setModalCleanup(() => finish(null));
+
+    const inp = document.getElementById('input-modal-field');
+    const errEl = document.getElementById('input-modal-error');
+    const submit = () => {
+      const trimmed = String(inp?.value || '').trim();
+      if (typeof validate === 'function') {
+        const msg = validate(trimmed);
+        if (msg) {
+          if (errEl) errEl.textContent = msg;
+          inp?.focus();
+          return;
+        }
+      } else if (!trimmed) {
+        if (errEl) errEl.textContent = '請輸入內容';
+        inp?.focus();
+        return;
+      }
+      finish(trimmed);
+      closeModal();
+    };
+
+    document.getElementById('input-modal-cancel')?.addEventListener('click', closeModal);
+    document.getElementById('input-modal-ok')?.addEventListener('click', submit);
+    inp?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submit();
+      }
+    });
+    setTimeout(() => {
+      if (!inp) return;
+      inp.focus();
+      inp.select();
+    }, 35);
+  });
+}
+
+export function openOutboxModal() {
+  const items = LedgerApi.getOutbox();
+  state.outbox = items;
+  const kindLabel = (k) => (k === 'add' ? '新增帳目' : k === 'update' ? '修改帳目' : k === 'delete' ? '刪除帳目' : k || '離線操作');
+
+  openModal({
+    title: `離線待同步 (${items.length})`,
+    bodyHtml: items.length
+      ? `<div class="outbox-list" style="max-height:360px;overflow-y:auto;">
+          ${items.map((item) => {
+            const isConflict = item.status === 'conflict';
+            const merchant = item.payload?.merchant || item.payload?.updates?.merchant || item.txId || item.client_mutation_id;
+            return `
+              <div class="outbox-row" style="flex-direction:column;align-items:stretch;gap:6px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                  <strong>${escapeHtml(kindLabel(item.kind))} · ${escapeHtml(merchant)}</strong>
+                  <span class="tag ${isConflict ? 'review' : 'fx'}">${isConflict ? '衝突' : '待同步'}</span>
+                </div>
+                ${item.error ? `<small style="color:var(--text-rose);">${escapeHtml(item.error)}</small>` : ''}
+                ${isConflict ? `
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button class="btn btn-sm btn-primary" type="button" data-modal-outbox-keep="${escapeHtml(item.client_mutation_id)}">保留本機覆蓋</button>
+                    <button class="btn btn-sm btn-danger" type="button" data-modal-outbox-discard="${escapeHtml(item.client_mutation_id)}">放棄本機修改</button>
+                  </div>
+                ` : ''}
+              </div>
+            `;
+          }).join('')}
+        </div>`
+      : '<div class="empty-state" style="padding:18px 0;">目前沒有待同步的離線操作。</div>',
+    footerHtml: `
+      <div style="display:flex;gap:10px;justify-content:flex-end;">
+        <button id="outbox-modal-close" class="btn" type="button">關閉</button>
+        ${items.length ? '<button id="outbox-modal-flush" class="btn btn-primary" type="button">立即重試同步</button>' : ''}
+      </div>
+    `
+  });
+
+  document.getElementById('outbox-modal-close')?.addEventListener('click', closeModal);
+  document.getElementById('outbox-modal-flush')?.addEventListener('click', async () => {
+    const btn = document.getElementById('outbox-modal-flush');
+    if (btn) { btn.disabled = true; btn.textContent = '同步中...'; }
+    try {
+      const res = await LedgerApi.flushOutbox();
+      state.outbox = res.outbox || [];
+      updateTopbarChrome();
+      if (res.synced > 0) {
+        showToast(`已同步 ${res.synced} 項離線操作`);
+        const { loadInitialData } = await import('../state.js');
+        await loadInitialData();
+      }
+      if (!state.outbox.length) closeModal();
+      else openOutboxModal();
+    } catch (err) {
+      showToast(err.message || '同步失敗', 'error');
+      if (btn) { btn.disabled = false; btn.textContent = '立即重試同步'; }
+    }
+  });
+
+  document.querySelectorAll('[data-modal-outbox-keep],[data-modal-outbox-discard]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const keep = btn.hasAttribute('data-modal-outbox-keep');
+      const id = keep ? btn.dataset.modalOutboxKeep : btn.dataset.modalOutboxDiscard;
+      btn.disabled = true;
+      try {
+        const res = await LedgerApi.resolveOutboxConflict(id, keep);
+        state.outbox = res.outbox || [];
+        updateTopbarChrome();
+        showToast(keep ? '已保留本機修改並重試' : '已放棄本機修改');
+        if (keep) {
+          const { loadInitialData } = await import('../state.js');
+          await loadInitialData();
+        }
+        if (!state.outbox.length) closeModal();
+        else openOutboxModal();
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message || '處理衝突失敗', 'error');
+      }
+    });
+  });
 }
 
 export function closeConfirmModal() {
@@ -1305,6 +1470,21 @@ export function openQuickAddModal() {
   const recentTags = getRecentTags(state.transactions, state.defaultTripTag);
   const canUseOcr = state.mode === 'live' && Boolean(state.capabilities && state.capabilities.hasGemini);
   let ocrClassification = null;
+  const hasPrefilledExtras = Boolean(state.defaultTripTag);
+  const quickExtrasSummaryText = () => {
+    const splitWith = document.getElementById('add-split-with')?.value.trim() || '';
+    const splitExp = readMathValue('add-split-expected', 0);
+    const rec = readMathValue('add-recovered', 0);
+    const tags = normalizeTagsString(document.getElementById('add-tags')?.value || state.defaultTripTag || '');
+    const parts = [];
+    if (splitWith || splitExp > 0 || rec > 0) {
+      parts.push(splitExp > 0 ? `AA 待收 HK$${splitExp.toFixed(0)}` : rec > 0 ? `AA 已收 HK$${rec.toFixed(0)}` : `AA：${splitWith}`);
+    } else {
+      parts.push('個人全額');
+    }
+    if (tags) parts.push(`#${tags.split(',')[0]}`);
+    return parts.join(' · ');
+  };
 
   openModal(`
     <div class="modal-header">
@@ -1354,27 +1534,6 @@ export function openQuickAddModal() {
         <label class="field-label" for="add-date">日期</label>
         <input id="add-date" class="input" type="date" value="${today}" />
       </div>
-      <div class="form-field">
-        <label class="field-label" for="add-split-with">拆帳對象（選填）</label>
-        <input id="add-split-with" class="input" placeholder="例如：Abbie" />
-      </div>
-      <div class="form-field">
-        <label class="field-label" for="add-split-expected">待對方找數 (HKD，選填)</label>
-        <input id="add-split-expected" class="input num" type="text" inputmode="decimal" value="0" />
-      </div>
-      <div class="form-field full">
-        <label class="field-label" for="add-recovered">已收 AA 款項 (HKD，選填)</label>
-        <input id="add-recovered" class="input num" type="text" inputmode="decimal" value="0" />
-      </div>
-      ${
-        counterparties.length
-          ? `<div class="form-field full">
-              <div class="chip-row">
-                ${counterparties.map((p) => `<button class="chip" data-add-person="${escapeHtml(p)}" type="button">${escapeHtml(p)}</button>`).join('')}
-              </div>
-            </div>`
-          : ''
-      }
     </div>
 
     <div id="add-fx-preview" class="fx-hint-box" style="display:none;"></div>
@@ -1386,18 +1545,57 @@ export function openQuickAddModal() {
       </div>
     </div>
 
+    ${collapsibleSection({
+      id: 'modal.quick-add-extras',
+      title: 'AA 拆帳與 #標籤（選填）',
+      defaultOpen: hasPrefilledExtras,
+      className: 'modal-collapsible',
+      headingLevel: 4,
+      summary: `<span id="quick-add-extras-summary">${escapeHtml(state.defaultTripTag ? `個人全額 · #${state.defaultTripTag}` : '個人全額')}</span>`,
+      content: `
+        <div class="chip-row" style="margin-bottom:10px;">
+          <button class="chip active" data-add-split-mode="full" type="button">個人全額</button>
+          <button class="chip" data-add-split-mode="half-pending" type="button">÷2 待收</button>
+          <button class="chip" data-add-split-mode="half-received" type="button">÷2 已收</button>
+        </div>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="form-field">
+            <label class="field-label" for="add-split-with">拆帳對象</label>
+            <input id="add-split-with" class="input" placeholder="例如：Abbie" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="add-split-expected">待對方找數 (HKD)</label>
+            <input id="add-split-expected" class="input num" type="text" inputmode="decimal" value="0" />
+          </div>
+          <div class="form-field full">
+            <label class="field-label" for="add-recovered">已收 AA 款項 (HKD)</label>
+            <input id="add-recovered" class="input num" type="text" inputmode="decimal" value="0" />
+          </div>
+          ${
+            counterparties.length
+              ? `<div class="form-field full">
+                  <div class="chip-row">
+                    ${counterparties.map((p) => `<button class="chip" data-add-person="${escapeHtml(p)}" type="button">${escapeHtml(p)}</button>`).join('')}
+                  </div>
+                </div>`
+              : ''
+          }
+          <div class="form-field full">
+            <label class="field-label" for="add-tags">行程／專案標籤（預設套用目前行程）</label>
+            <input id="add-tags" class="input" value="${escapeHtml(state.defaultTripTag || '')}" placeholder="例如：東京2026" />
+            ${
+              recentTags.length
+                ? `<div class="chip-row" style="margin-top:6px;">
+                    ${recentTags.map((tg) => `<button class="chip" data-pick-add-tag="${escapeHtml(tg)}" type="button">#${escapeHtml(tg)}</button>`).join('')}
+                  </div>`
+                : ''
+            }
+          </div>
+        </div>
+      `
+    })}
+
     <div class="form-grid" style="margin-bottom:16px;">
-      <div class="form-field full">
-        <label class="field-label" for="add-tags">行程／專案標籤（選填，預設套用目前行程）</label>
-        <input id="add-tags" class="input" value="${escapeHtml(state.defaultTripTag || '')}" placeholder="例如：東京2026" />
-        ${
-          recentTags.length
-            ? `<div class="chip-row" style="margin-top:6px;">
-                ${recentTags.map((tg) => `<button class="chip" data-pick-add-tag="${escapeHtml(tg)}" type="button">#${escapeHtml(tg)}</button>`).join('')}
-              </div>`
-            : ''
-        }
-      </div>
       <div class="form-field full">
         <label class="field-label" for="add-note">備註（選填）</label>
         <input id="add-note" class="input" placeholder="備註..." />
@@ -1406,6 +1604,20 @@ export function openQuickAddModal() {
 
     <button id="btn-submit-add" class="btn btn-primary" style="width:100%;" type="button">寫入帳本</button>
   `);
+
+  const quickExtrasSection = document.querySelector('#modal-panel [data-collapsible-id="modal.quick-add-extras"]');
+  if (quickExtrasSection) {
+    const bodyEl = quickExtrasSection.querySelector(':scope > .collapsible-body');
+    const toggleEl = quickExtrasSection.querySelector('[data-collapse-toggle="modal.quick-add-extras"]');
+    quickExtrasSection.classList.toggle('is-open', hasPrefilledExtras);
+    quickExtrasSection.classList.toggle('is-closed', !hasPrefilledExtras);
+    if (bodyEl) bodyEl.hidden = !hasPrefilledExtras;
+    if (toggleEl) toggleEl.setAttribute('aria-expanded', hasPrefilledExtras ? 'true' : 'false');
+  }
+  const syncQuickExtrasSummary = () => {
+    const el = document.getElementById('quick-add-extras-summary');
+    if (el) el.textContent = quickExtrasSummaryText();
+  };
 
   document.getElementById('modal-close').addEventListener('click', closeModal);
 
@@ -1548,10 +1760,38 @@ export function openQuickAddModal() {
     });
   }
 
+  document.querySelectorAll('[data-add-split-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-add-split-mode]').forEach((b) => b.classList.toggle('active', b === btn));
+      const mode = btn.dataset.addSplitMode;
+      const origAmt = readMathValue('add-amount', 0);
+      const hkdAmt = selectedCurrency === 'HKD' ? origAmt : convertToHkd(origAmt, selectedCurrency, state.fxRates).amount_hkd;
+      const half = Math.round((hkdAmt / 2) * 100) / 100;
+      const expEl = document.getElementById('add-split-expected');
+      const recEl = document.getElementById('add-recovered');
+      if (mode === 'full') {
+        if (expEl) expEl.value = '0';
+        if (recEl) recEl.value = '0';
+      } else if (mode === 'half-pending') {
+        if (expEl) expEl.value = String(half || 0);
+        if (recEl) recEl.value = '0';
+      } else if (mode === 'half-received') {
+        if (expEl) expEl.value = String(half || 0);
+        if (recEl) recEl.value = String(half || 0);
+      }
+      syncQuickExtrasSummary();
+    });
+  });
+
+  ['add-split-with', 'add-split-expected', 'add-recovered', 'add-tags'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('input', syncQuickExtrasSummary);
+  });
+
   document.querySelectorAll('[data-add-person]').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.getElementById('add-split-with').value = btn.dataset.addPerson;
       document.querySelectorAll('[data-add-person]').forEach((b) => b.classList.toggle('active', b === btn));
+      syncQuickExtrasSummary();
     });
   });
 
@@ -1563,6 +1803,7 @@ export function openQuickAddModal() {
       inp.value = curList.includes(tg)
         ? curList.filter((x) => x !== tg).join(',')
         : normalizeTagsString([...curList, tg]);
+      syncQuickExtrasSummary();
     });
   });
 
@@ -1622,18 +1863,19 @@ export function openQuickAddModal() {
   });
 }
 
-export function openRecurringModal(existingRec = null) {
+export function openRecurringModal(existingRec = null, prefill = null) {
   const activeCats = getActiveCategories();
-  const isEdit = Boolean(existingRec);
-  let recType = existingRec && ['investment', 'income'].includes(existingRec.type) ? existingRec.type : 'expense';
-  let selectedCurrency = String((existingRec && existingRec.currency) || 'HKD').toUpperCase();
-  const initialActive = existingRec
-    ? (existingRec.active !== false && String(existingRec.active).toLowerCase() !== 'false')
+  const isEdit = Boolean(existingRec && existingRec.id);
+  const seed = existingRec || prefill || null;
+  let recType = seed && ['investment', 'income'].includes(seed.type) ? seed.type : 'expense';
+  let selectedCurrency = String((seed && seed.currency) || 'HKD').toUpperCase();
+  const initialActive = seed
+    ? (seed.active !== false && String(seed.active).toLowerCase() !== 'false')
     : true;
-  const initialCat = (existingRec && existingRec.category && !['投資儲蓄', '收入'].includes(existingRec.category))
-    ? existingRec.category
+  const initialCat = (seed && seed.category && !['投資儲蓄', '收入'].includes(seed.category))
+    ? seed.category
     : '訂閱服務';
-  const initialMethod = String((existingRec && existingRec.payment_method) || 'HSBC 信用卡').trim() || 'HSBC 信用卡';
+  const initialMethod = String((seed && seed.payment_method) || 'HSBC 信用卡').trim() || 'HSBC 信用卡';
   const methodOptions = [];
   const seenMethods = new Set();
   [
@@ -1670,7 +1912,7 @@ export function openRecurringModal(existingRec = null) {
     <div class="form-grid" style="margin-bottom:12px;">
       <div class="form-field full">
         <label class="field-label" for="rec-name">項目名稱</label>
-        <input id="rec-name" class="input" placeholder="例如：公司出糧、Spotify、住宅月租、月供 ETF" value="${escapeHtml(existingRec ? existingRec.name : '')}" />
+        <input id="rec-name" class="input" placeholder="例如：公司出糧、Spotify、住宅月租、月供 ETF" value="${escapeHtml(seed ? (seed.name || seed.merchant || '') : '')}" />
       </div>
       <div class="form-field full">
         <label class="field-label">扣款幣別</label>
@@ -1678,11 +1920,11 @@ export function openRecurringModal(existingRec = null) {
       </div>
       <div class="form-field">
         <label class="field-label" for="rec-day">每月日期 (1-31)</label>
-        <input id="rec-day" class="input num" type="number" min="1" max="31" value="${escapeHtml(existingRec ? existingRec.day_of_month : 1)}" />
+        <input id="rec-day" class="input num" type="number" min="1" max="31" value="${escapeHtml(seed ? (seed.day_of_month || 1) : 1)}" />
       </div>
       <div class="form-field">
         <label class="field-label" id="rec-amt-label" for="rec-amt">金額 (${escapeHtml(selectedCurrency)})</label>
-        <input id="rec-amt" class="input num" type="text" inputmode="decimal" placeholder="88 或 253/2" value="${escapeHtml(existingRec ? existingRec.amount : '')}" />
+        <input id="rec-amt" class="input num" type="text" inputmode="decimal" placeholder="88 或 253/2" value="${escapeHtml(seed && seed.amount !== undefined ? seed.amount : '')}" />
       </div>
       <div class="form-field" id="rec-cat-wrap" style="${recType !== 'expense' ? 'display:none;' : ''}">
         <label class="field-label" for="rec-cat">分類</label>
@@ -1946,7 +2188,11 @@ export function openTriageModal(startTxId = null) {
             <span class="tag">${escapeHtml(tx.payment_method || '未指定')}</span>
             <span class="triage-date">${escapeHtml(tx.date || '')} ${escapeHtml(formatHktTime(tx.timestamp || ''))}</span>
           </div>
-          <div class="triage-merchant">${escapeHtml(tx.merchant || '未命名商戶')}</div>
+          <div class="form-field" style="margin-top:8px;">
+            <label class="field-label" for="triage-merchant">商戶名稱</label>
+            <input id="triage-merchant" class="input triage-merchant-input" type="text" value="${escapeHtml(tx.merchant || '')}" placeholder="輸入商戶名稱" />
+            ${tx.merchant_raw && tx.merchant_raw !== tx.merchant ? `<small style="color:var(--text-muted);font-size:11px;margin-top:3px;">原始：${escapeHtml(tx.merchant_raw)}</small>` : ''}
+          </div>
           ${tx.note ? `<div class="triage-note">${escapeHtml(tx.note)}</div>` : ''}
 
           <div class="form-field" style="margin-top:12px;">
@@ -1971,7 +2217,7 @@ export function openTriageModal(startTxId = null) {
 
           <label class="check-row" style="margin-top:12px;">
             <input id="triage-learn-rule" type="checkbox" ${!isGenericPlaceholderMerchant(tx.merchant) ? 'checked' : ''} />
-            <span>記住商戶分類規則（下次自動套用）</span>
+            <span>記住此商戶規則（下次自動套用）</span>
           </label>
         </div>
       `,
@@ -1979,10 +2225,24 @@ export function openTriageModal(startTxId = null) {
         <div class="triage-actions">
           <button id="triage-delete" class="btn btn-sm btn-danger" type="button">刪除</button>
           <button id="triage-skip" class="btn btn-sm" type="button">略過</button>
+          <button id="triage-edit" class="btn btn-sm" type="button">編輯</button>
           <button id="triage-aa" class="btn btn-sm" type="button">÷2 AA 拆帳</button>
           <button id="triage-confirm" class="btn btn-sm btn-primary" type="button">✓ 確認</button>
         </div>
+        <div class="triage-shortcut-hint">快捷鍵：Enter / V 確認 · S 略過 · E 編輯 · Esc 關閉</div>
       `
+    });
+
+    const merchantInput = document.getElementById('triage-merchant');
+    const learnCheckbox = document.getElementById('triage-learn-rule');
+    let learnTouched = false;
+    learnCheckbox?.addEventListener('change', () => { learnTouched = true; });
+    merchantInput?.addEventListener('input', () => {
+      if (learnTouched || !learnCheckbox) return;
+      const val = merchantInput.value.trim();
+      if (val && !isGenericPlaceholderMerchant(val)) {
+        learnCheckbox.checked = true;
+      }
     });
 
     const amtInput = document.getElementById('triage-amount');
@@ -1994,7 +2254,7 @@ export function openTriageModal(startTxId = null) {
     let isTriageBusy = false;
     const setTriageBusy = (busy) => {
       isTriageBusy = busy;
-      ['triage-delete', 'triage-skip', 'triage-aa', 'triage-confirm'].forEach((id) => {
+      ['triage-delete', 'triage-skip', 'triage-edit', 'triage-aa', 'triage-confirm'].forEach((id) => {
         const el = document.getElementById(id);
         if (el) el.disabled = busy;
       });
@@ -2013,7 +2273,9 @@ export function openTriageModal(startTxId = null) {
       }
       setTriageBusy(true);
       const learnRule = Boolean(document.getElementById('triage-learn-rule')?.checked);
+      const nextMerchant = merchantInput?.value.trim() || tx.merchant || '未命名商戶';
       const finalPatch = {
+        merchant: nextMerchant,
         amount_hkd: nextAmt,
         amount_orig: tx.currency === 'HKD' || !tx.currency ? nextAmt : tx.amount_orig,
         status: 'verified',
@@ -2028,6 +2290,7 @@ export function openTriageModal(startTxId = null) {
         const updated = res.transaction || res;
         const i = state.transactions.findIndex((x) => x.id === tx.id);
         if (i !== -1) state.transactions[i] = updated || { ...tx, ...finalPatch };
+        if (Array.isArray(res.rules)) state.rules = res.rules;
         showUndoToast('已確認此筆帳目', res.undo);
         idx += 1;
         renderCard();
@@ -2036,6 +2299,35 @@ export function openTriageModal(startTxId = null) {
         showToast(err.message || '更新失敗', 'error');
       }
     }
+
+    const onTriageKeyDown = (event) => {
+      if (isTriageBusy) return;
+      if (document.getElementById('confirm-backdrop')?.classList.contains('open')) return;
+      if (!document.getElementById('modal-backdrop')?.classList.contains('open')) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const activeEl = document.activeElement;
+      const tag = activeEl?.tagName || '';
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || activeEl?.isContentEditable) return;
+      const key = String(event.key || '').toLowerCase();
+      if (key === 'enter' || key === 'v') {
+        event.preventDefault();
+        commitAndNext({ category: tx.category || '其他' });
+      } else if (key === 's') {
+        event.preventDefault();
+        idx += 1;
+        renderCard();
+      } else if (key === 'e') {
+        event.preventDefault();
+        openEditModal(tx);
+      }
+    };
+    document.addEventListener('keydown', onTriageKeyDown);
+    setModalCleanup(() => document.removeEventListener('keydown', onTriageKeyDown));
+
+    document.getElementById('triage-edit')?.addEventListener('click', () => {
+      if (isTriageBusy) return;
+      openEditModal(tx);
+    });
 
     document.querySelectorAll('[data-triage-cat]').forEach((btn) => {
       btn.addEventListener('click', () => {
