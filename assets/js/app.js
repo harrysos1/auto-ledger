@@ -1,5 +1,5 @@
 import { setRuntimeCategories } from './config.js';
-import { normalizeTaxReserveConfig } from './shared-core.js';
+import { normalizeBalanceSheetConfig, normalizeTaxReserveConfig } from './shared-core.js';
 import {
   LedgerApi,
   getCachedLiveBootstrap,
@@ -57,6 +57,9 @@ function applyBootstrapData(data, { showCleanupToasts = false } = {}) {
   state.hasOlderTransactions = Boolean(data.hasOlderTransactions);
   state.statements = data.statements || [];
   state.netWorthSnapshots = data.netWorthSnapshots || [];
+  state.balanceSheetConfig = normalizeBalanceSheetConfig(data.balanceSheetConfig);
+  state.ibkrPortfolio = data.ibkrPortfolio || null;
+  state.ibkrSheetId = String(data.ibkrSheetId || '');
   state.lastBackupAt = data.lastBackupAt || '';
   state.savedViews = data.savedViews || [];
   state.monthCloseChecks = data.monthCloseChecks || {};

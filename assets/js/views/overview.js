@@ -1,5 +1,5 @@
 import { formatHKD, formatHktDate, getActiveCategories, getCategoryMeta, renderCategoryIcon } from '../config.js';
-import { computeBudgetPace, computeCashFlowForecast, computeMonthlyStats, computeSplitSummary, detectRecurringCandidates, detectSubscriptionPriceChanges, generateLocalInsights } from '../parser-core.js';
+import { computeBalanceSheet, computeBudgetPace, computeCashFlowForecast, computeMonthlyStats, computeSplitSummary, detectRecurringCandidates, detectSubscriptionPriceChanges, generateLocalInsights } from '../parser-core.js';
 import { LedgerApi } from '../api.js';
 import { renderCategoryDonut, renderDailyTrendChart } from '../charts.js';
 import { escapeHtml, renderCurrentView, setView, shiftMonth, showToast, state } from '../state.js';
@@ -30,10 +30,21 @@ function renderSavingsRing(savingsRate) {
 }
 
 export function renderOverview(root) {
+  const todayStr = formatHktDate();
   const prevYm = shiftMonth(state.yearMonth, -1);
   const stats = computeMonthlyStats(state.transactions, state.budgets, state.yearMonth, state.taxReserve);
   const prevStats = computeMonthlyStats(state.transactions, state.budgets, prevYm, state.taxReserve);
   const splitSummary = computeSplitSummary(state.transactions);
+  const balanceSheet = computeBalanceSheet({
+    snapshots: state.netWorthSnapshots || [],
+    config: state.balanceSheetConfig,
+    ibkrPortfolio: state.ibkrPortfolio,
+    transactions: state.transactions,
+    statements: state.statements || [],
+    accounts: state.accounts || [],
+    fxRates: state.fxRates,
+    referenceDate: todayStr
+  });
   const forecast = computeCashFlowForecast({
     transactions: state.transactions,
     budgets: state.budgets,
@@ -41,10 +52,10 @@ export function renderOverview(root) {
     accounts: state.accounts,
     statements: state.statements,
     taxReserve: state.taxReserve,
-    referenceDate: formatHktDate(),
+    referenceDate: todayStr,
     yearMonth: state.yearMonth
   });
-  const budgetPace = computeBudgetPace(state.transactions, state.budgets, formatHktDate());
+  const budgetPace = computeBudgetPace(state.transactions, state.budgets, todayStr);
   const paceByCategory = new Map(budgetPace.map((item) => [item.category, item]));
 
   let momHtml = `<span class="mom-badge neutral">暫無上月對比</span>`;
@@ -168,6 +179,45 @@ export function renderOverview(root) {
     ? `${forecast.timeline.length} 項事件 · 下一項 ${escapeHtml(nextTimelineEvent.date.slice(5))} ${escapeHtml(nextTimelineEvent.title)}${nextTimelineEvent.amountHkd ? ` <span class="num">${formatHKD(nextTimelineEvent.direction === 'out' ? -nextTimelineEvent.amountHkd : nextTimelineEvent.amountHkd, { signed: true, decimals: 0 })}</span>` : ''}`
     : '未來 14 日未有已知現金流事件';
 
+  const nwMode = ['net', 'assets', 'liabilities'].includes(state.netWorthHeroMode) ? state.netWorthHeroMode : 'net';
+  const nwMeta = nwMode === 'assets'
+    ? { label: '總資產', value: balanceSheet.totalAssetsHkd, signed: false, color: 'var(--text-sky)' }
+    : nwMode === 'liabilities'
+      ? { label: '總負債', value: balanceSheet.totalLiabilitiesHkd, signed: false, color: 'var(--text-rose)' }
+      : { label: '資產淨值', value: balanceSheet.netWorthHkd, signed: balanceSheet.netWorthHkd < 0, color: balanceSheet.netWorthHkd >= 0 ? 'var(--text-emerald)' : 'var(--text-rose)' };
+  const nwMomBadge = balanceSheet.momDeltaHkd !== null
+    ? `<span class="mom-badge ${balanceSheet.momDeltaHkd >= 0 ? 'down' : 'up'}">${balanceSheet.momDeltaHkd >= 0 ? '▲' : '▼'} 較上月 ${formatHKD(balanceSheet.momDeltaHkd, { signed: true, decimals: 0 })}</span>`
+    : '';
+  const overviewNetWorthCard = balanceSheet.hasData
+    ? `
+      <section class="card overview-nw-card" id="overview-net-worth-card">
+        <div class="overview-nw-left">
+          <button id="btn-ov-nw-cycle" class="overview-nw-cycle-btn" type="button" aria-label="切換顯示資產淨值、總資產或總負債">
+            <span class="overview-nw-kicker">
+              <span>${nwMeta.label}</span>
+              <span class="overview-nw-hint">點擊切換</span>
+            </span>
+            <strong class="overview-nw-amount num" style="color:${nwMeta.color};">${nwMode === 'liabilities' && nwMeta.value > 0 ? '−' : ''}${formatHKD(nwMeta.value, { signed: nwMeta.signed, decimals: 0 })}</strong>
+          </button>
+          <div class="overview-nw-meta">
+            ${nwMomBadge}
+            <span class="pill num" style="font-size:11px;padding:2px 8px;">負債比 ${balanceSheet.debtToAssetRatioPct}%</span>
+            ${state.ibkrPortfolio && balanceSheet.config.includeIbkrPortfolio ? `<span class="tag investment" style="font-size:11px;padding:2px 8px;">IBKR 已連動</span>` : ''}
+          </div>
+        </div>
+        <button id="btn-ov-goto-wealth" class="btn btn-sm" type="button">資產負債表 ›</button>
+      </section>
+    `
+    : `
+      <section class="card overview-nw-card overview-nw-empty" id="overview-net-worth-card">
+        <div class="overview-nw-left">
+          <div class="overview-nw-kicker"><span>個人資產負債表</span></div>
+          <div style="font-size:13px;color:var(--text-secondary);">一次掌握存款、IBKR ETF 持倉與負債總覽</div>
+        </div>
+        <button id="btn-ov-goto-wealth" class="btn btn-sm btn-primary" type="button">開始建立 ›</button>
+      </section>
+    `;
+
   root.innerHTML = `
     ${healthStrip}
 
@@ -250,6 +300,7 @@ export function renderOverview(root) {
     </section>
 
     ${reviewBanner}
+    ${overviewNetWorthCard}
 
     <div class="grid-2 overview-primary-grid">
       ${collapsibleSection({
@@ -393,6 +444,18 @@ export function renderOverview(root) {
 
   document.getElementById('btn-hero-pending-aa')?.addEventListener('click', () => {
     state.analyticsSubTab = 'ledgers';
+    setView('analytics');
+  });
+
+  document.getElementById('btn-ov-nw-cycle')?.addEventListener('click', () => {
+    const order = ['net', 'assets', 'liabilities'];
+    const idx = order.indexOf(state.netWorthHeroMode);
+    state.netWorthHeroMode = order[(idx + 1) % order.length];
+    renderCurrentView();
+  });
+
+  document.getElementById('btn-ov-goto-wealth')?.addEventListener('click', () => {
+    state.analyticsSubTab = 'wealth';
     setView('analytics');
   });
 

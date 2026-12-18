@@ -1,6 +1,7 @@
 import { formatCurrencyAmount, formatHKD, formatHktDate, getActiveCategories, getCategoryMeta, getCurrentHktYearMonth } from '../config.js';
 import {
   computeAccountCycles,
+  computeBalanceSheet,
   computeNetWorthSeries,
   computePeriodAnalytics,
   computeRangeStats,
@@ -18,16 +19,16 @@ import {
 } from '../parser-core.js';
 import { exportCsv, exportExcel } from '../exporter.js';
 import { LedgerApi } from '../api.js';
-import { destroyAllCharts, renderCategoryTrendChart, renderNetWorthChart, renderPaymentMethodChart, renderSixMonthChart } from '../charts.js';
+import { destroyAllCharts, renderAssetAllocationDonut, renderCategoryTrendChart, renderNetWorthChart, renderPaymentMethodChart, renderSixMonthChart } from '../charts.js';
 import { ensureHistoryLoaded, escapeHtml, renderCurrentView, setView, showToast, state } from '../state.js';
 import { openConfirmModal, openInputModal, openRecurringModal } from '../components/modals.js';
-import { openAccountModal, openNetWorthModal, openSettleSplitModal } from '../components/m3-modals.js';
+import { openAccountModal, openBalanceSheetSettingsModal, openNetWorthModal, openSettleSplitModal } from '../components/m3-modals.js';
 import { bindCollapsibles, collapsibleBodyId, collapsibleSection, collapsibleToggleHtml, enhanceCollapsibleCards, isCollapsibleOpen, openCollapsible } from '../collapsible.js';
 
 export function renderAnalytics(root) {
   const todayStr = formatHktDate();
   const anchorYm = state.yearMonth || getCurrentHktYearMonth();
-  const activeTab = ['charts', 'bills', 'ledgers'].includes(state.analyticsSubTab) ? state.analyticsSubTab : 'charts';
+  const activeTab = ['charts', 'wealth', 'bills', 'ledgers'].includes(state.analyticsSubTab) ? state.analyticsSubTab : 'charts';
 
   const periodSpec = state.analyticsPeriod || { preset: 'month' };
   const period = resolveAnalyticsPeriod(periodSpec.preset || 'month', anchorYm, periodSpec, todayStr);
@@ -98,19 +99,30 @@ export function renderAnalytics(root) {
   const statementRecordedTotal = statementCycles.reduce((sum, st) => sum + (Number(st.recorded_total_hkd) || 0), 0);
   const statementDifferenceCount = statementCycles.filter((st) => st.difference_hkd !== null && st.difference_hkd !== undefined && Math.abs(st.difference_hkd) > 0.01).length;
   const monthCloseRemaining = monthClose.items.filter((item) => !item.done);
-  const netWorthSeries = computeNetWorthSeries(state.netWorthSnapshots || []);
-  const latestNw = netWorthSeries.latest;
-  const nwMomBadge = netWorthSeries.momDeltaHkd !== null
-    ? `<span class="mom-badge ${netWorthSeries.momDeltaHkd >= 0 ? 'down' : 'up'}">${netWorthSeries.momDeltaHkd >= 0 ? '▲' : '▼'} 較上月 ${formatHKD(netWorthSeries.momDeltaHkd, { signed: true, decimals: 0 })}${netWorthSeries.momDeltaPct !== null ? ` (${netWorthSeries.momDeltaPct >= 0 ? '+' : ''}${netWorthSeries.momDeltaPct}%)` : ''}</span>`
-    : '<span class="mom-badge neutral">暫無上月快照對比</span>';
+  const balanceSheet = computeBalanceSheet({
+    snapshots: state.netWorthSnapshots || [],
+    config: state.balanceSheetConfig,
+    ibkrPortfolio: state.ibkrPortfolio,
+    transactions: state.transactions,
+    statements: state.statements || [],
+    accounts,
+    fxRates: state.fxRates,
+    referenceDate: todayStr
+  });
+  const nwMomBadge = balanceSheet.momDeltaHkd !== null
+    ? `<span class="mom-badge ${balanceSheet.momDeltaHkd >= 0 ? 'down' : 'up'}">${balanceSheet.momDeltaHkd >= 0 ? '▲' : '▼'} 較上月 ${formatHKD(balanceSheet.momDeltaHkd, { signed: true, decimals: 0 })}${balanceSheet.momDeltaPct !== null ? ` (${balanceSheet.momDeltaPct >= 0 ? '+' : ''}${balanceSheet.momDeltaPct}%)` : ''}</span>`
+    : '<span class="mom-badge neutral">暫無上月淨值對比</span>';
   const recurringCandidates = detectRecurringCandidates(state.transactions, state.recurring, { limit: 6 });
   const priceChanges = detectSubscriptionPriceChanges(state.transactions, state.recurring, { limit: 6 });
   const unconfiguredCards = findUnconfiguredCardPaymentMethods(state.transactions, accounts);
-  const nwKindLabels = { cash: '現金', investment: '投資', debt: '負債' };
 
   const subnavHtml = `
     <nav class="view-subnav analytics-subnav" role="tablist" aria-label="分析與帳務分頁">
       <button type="button" role="tab" aria-selected="${activeTab === 'charts'}" class="view-subnav-btn ${activeTab === 'charts' ? 'active' : ''}" data-analytics-tab="charts">趨勢圖表</button>
+      <button type="button" role="tab" aria-selected="${activeTab === 'wealth'}" class="view-subnav-btn ${activeTab === 'wealth' ? 'active' : ''}" data-analytics-tab="wealth">
+        <span>資產負債</span>
+        ${state.ibkrPortfolio ? '<span class="subnav-dot subnav-dot-emerald" aria-label="IBKR 已連動"></span>' : ''}
+      </button>
       <button type="button" role="tab" aria-selected="${activeTab === 'bills'}" class="view-subnav-btn ${activeTab === 'bills' ? 'active' : ''}" data-analytics-tab="bills">
         <span>帳單與月結</span>
         ${urgentStatementCount > 0 || monthCloseRemaining.length > 0 ? '<span class="subnav-dot" aria-label="有待處理項目"></span>' : ''}
@@ -372,39 +384,6 @@ export function renderAnalytics(root) {
         <div class="analytics-kpi-value num">${formatHKD(recSchedule.totalAnnualCommitHkd, { decimals: 0 })}</div>
         <div class="analytics-kpi-sub num">支出 ${formatHKD(recSchedule.annualExpenseHkd, { decimals: 0 })}${recSchedule.annualInvestmentHkd > 0 ? ` · 投資 ${formatHKD(recSchedule.annualInvestmentHkd, { decimals: 0 })}` : ''}</div>
       </div>
-    </div>
-
-    <div class="card net-worth-card" id="analytics-net-worth-card">
-      <div class="card-header">
-        <div>
-          <h3 class="card-title">資產淨值 (Net Worth)</h3>
-          <span class="card-subtitle">${latestNw ? `最新快照 ${escapeHtml(latestNw.ym)} · 總資產 − 總負債` : '記錄每月現金、投資同負債結餘，追蹤資產淨值走勢'}</span>
-        </div>
-        <button id="btn-record-net-worth" class="btn btn-sm btn-primary" type="button">記錄本月快照</button>
-      </div>
-      ${latestNw ? `
-        <div class="net-worth-hero-row">
-          <div>
-            <div class="net-worth-main-val num">${formatHKD(latestNw.netWorth, { signed: latestNw.netWorth < 0, decimals: 0 })}</div>
-            <div style="margin-top:6px;">${nwMomBadge}</div>
-          </div>
-          <div class="net-worth-kpi-strip">
-            <div><span>現金</span><strong class="num">${formatHKD(latestNw.cash, { decimals: 0 })}</strong></div>
-            <div><span>投資</span><strong class="num" style="color:var(--text-sky);">${formatHKD(latestNw.investment, { decimals: 0 })}</strong></div>
-            <div><span>負債</span><strong class="num" style="color:var(--text-rose);">−${formatHKD(latestNw.debt, { decimals: 0 })}</strong></div>
-          </div>
-        </div>
-        <div class="chart-box" style="margin-top:12px;"><canvas id="chart-net-worth"></canvas></div>
-        <div class="net-worth-accounts">
-          ${netWorthSeries.latestEntries.map((entry) => `
-            <div class="net-worth-account-pill">
-              <span class="net-worth-private">${escapeHtml(entry.account_name)}</span>
-              <span class="tag ${entry.kind === 'debt' ? 'review' : entry.kind === 'investment' ? 'investment' : 'fx'}">${escapeHtml(nwKindLabels[entry.kind] || '現金')}</span>
-              <strong class="num">${entry.kind === 'debt' ? '−' : ''}${formatHKD(entry.balance_hkd, { decimals: 0 })}</strong>
-            </div>
-          `).join('')}
-        </div>
-      ` : '<div class="empty-state" style="padding:20px 0;">未有資產淨值快照，點擊右上角「記錄本月快照」開始追蹤。</div>'}
     </div>
 
     <div class="grid-2">
@@ -827,26 +806,400 @@ export function renderAnalytics(root) {
     </div>
   `;
 
+  const heroMode = ['net', 'assets', 'liabilities'].includes(state.netWorthHeroMode) ? state.netWorthHeroMode : 'net';
+  const heroPrimary = heroMode === 'assets'
+    ? { label: '總資產 (Assets)', value: balanceSheet.totalAssetsHkd, signed: false, color: 'var(--text-sky)' }
+    : heroMode === 'liabilities'
+      ? { label: '總負債 (Liabilities)', value: balanceSheet.totalLiabilitiesHkd, signed: false, color: 'var(--text-rose)' }
+      : { label: '資產淨值 (Net Worth)', value: balanceSheet.netWorthHkd, signed: balanceSheet.netWorthHkd < 0, color: balanceSheet.netWorthHkd >= 0 ? 'var(--text-emerald)' : 'var(--text-rose)' };
+  const debtColor = balanceSheet.debtToAssetRatioPct > 50
+    ? 'var(--text-rose)'
+    : balanceSheet.debtToAssetRatioPct > 30
+      ? 'var(--text-amber)'
+      : 'var(--text-emerald)';
+  const allocMode = state.allocationChartMode === 'item' ? 'item' : 'group';
+  const allocItems = allocMode === 'item' ? balanceSheet.allocationByItem : balanceSheet.allocationByGroup;
+  const assetGroups = balanceSheet.groups.filter((g) => g.side === 'asset');
+  const liabilityGroups = balanceSheet.groups.filter((g) => g.side === 'liability');
+  const ibkr = state.ibkrPortfolio && typeof state.ibkrPortfolio === 'object' ? state.ibkrPortfolio : null;
+  const sourceBadgeHtml = (src) => {
+    if (src === 'ibkr') return '<span class="tag investment wealth-src-badge">IBKR</span>';
+    if (src === 'auto_aa') return '<span class="tag aa wealth-src-badge">待收 AA</span>';
+    if (src === 'auto_statement') return '<span class="tag review wealth-src-badge">月結單</span>';
+    return '';
+  };
+  const renderBalanceGroupBlock = (group) => `
+    <div class="wealth-group-card">
+      <div class="wealth-group-head">
+        <div class="wealth-group-title">
+          <span class="legend-dot" style="background:${escapeHtml(group.color)};"></span>
+          <span>${escapeHtml(group.label)}</span>
+          ${group.totalHkd > 0 ? `<span class="wealth-group-pct num">${group.pctOfSide}%</span>` : ''}
+        </div>
+        <strong class="num">${group.side === 'liability' && group.totalHkd > 0 ? '−' : ''}${formatHKD(group.totalHkd, { decimals: 0 })}</strong>
+      </div>
+      ${group.items.length ? `
+        <div class="wealth-items-list">
+          ${group.items.map((item) => `
+            <div class="wealth-item-row">
+              <div class="wealth-item-main">
+                <div class="wealth-item-name">
+                  <span class="net-worth-private">${escapeHtml(item.account_name)}</span>
+                  ${sourceBadgeHtml(item.source)}
+                </div>
+                ${(item.currency && item.currency !== 'HKD') || item.display_sub ? `
+                  <div class="wealth-item-sub">
+                    ${item.currency && item.currency !== 'HKD' ? `<span class="num">${formatCurrencyAmount(item.amount_orig, item.currency)}</span>` : ''}
+                    ${item.currency && item.currency !== 'HKD' && item.display_sub ? ' · ' : ''}
+                    ${item.display_sub ? escapeHtml(item.display_sub) : ''}
+                  </div>
+                ` : ''}
+              </div>
+              <div class="wealth-item-val num ${item.side === 'liability' ? 'negative' : ''}">${item.side === 'liability' && item.balance_hkd > 0 ? '−' : ''}${formatHKD(item.balance_hkd, { decimals: 0 })}</div>
+            </div>
+          `).join('')}
+        </div>
+      ` : '<div class="wealth-group-empty">未有項目</div>'}
+    </div>
+  `;
+
+  const wealthSubtitleParts = [];
+  if (balanceSheet.latestSnapshotYm) wealthSubtitleParts.push(`快照 ${balanceSheet.latestSnapshotYm}`);
+  if (ibkr && ibkr.syncedAt) wealthSubtitleParts.push(`IBKR 同步於 ${formatHktDate(ibkr.syncedAt)}`);
+  const wealthSubtitle = wealthSubtitleParts.length
+    ? wealthSubtitleParts.join(' · ')
+    : '結合現金存款、IBKR 投資組合與負債結餘';
+
+  const wealthTabHtml = `
+    <section class="card wealth-hero-card" id="wealth-hero-card">
+      <div class="wealth-hero-top">
+        <button id="btn-wealth-hero-cycle" class="wealth-hero-cycle-btn" type="button" aria-label="點擊切換淨資產、總資產或總負債">
+          <div class="wealth-hero-label">${heroPrimary.label} <span class="overview-nw-hint">點擊切換</span></div>
+          <div class="wealth-hero-val num" style="color:${heroPrimary.color};">${heroMode === 'liabilities' && heroPrimary.value > 0 ? '−' : ''}${formatHKD(heroPrimary.value, { signed: heroPrimary.signed, decimals: 0 })}</div>
+        </button>
+        <div class="wealth-hero-actions">
+          <button id="btn-wealth-edit-balances" class="btn btn-sm btn-primary" type="button">更新結餘</button>
+          <button id="btn-wealth-settings" class="btn btn-sm" type="button">目標與連動</button>
+          <button id="btn-wealth-sync-ibkr" class="btn btn-sm" type="button">${ibkr ? '同步 IBKR' : '綁定 IBKR'}</button>
+        </div>
+      </div>
+      <div class="wealth-hero-sub">
+        ${nwMomBadge}
+        <span style="font-size:12px;color:var(--text-muted);">${escapeHtml(wealthSubtitle)}</span>
+      </div>
+      ${balanceSheet.hasPotentialIbkrOverlap ? `
+        <div class="wealth-overlap-warn">偵測到手動快照內含 IBKR 項目，同時已開啟 IBKR 自動同步，請檢查「更新結餘」避免重複計算。</div>
+      ` : ''}
+      <div class="wealth-kpi-grid">
+        <div class="wealth-kpi-box">
+          <span>總資產</span>
+          <strong class="num" style="color:var(--text-sky);">${formatHKD(balanceSheet.totalAssetsHkd, { decimals: 0 })}</strong>
+        </div>
+        <div class="wealth-kpi-box">
+          <span>總負債</span>
+          <strong class="num" style="color:var(--text-rose);">${balanceSheet.totalLiabilitiesHkd > 0 ? '−' : ''}${formatHKD(balanceSheet.totalLiabilitiesHkd, { decimals: 0 })}</strong>
+        </div>
+        <div class="wealth-kpi-box">
+          <span>負債比率</span>
+          <strong class="num" style="color:${debtColor};">${balanceSheet.debtToAssetRatioPct}%</strong>
+        </div>
+        <div class="wealth-kpi-box">
+          <span>流動資產佔比</span>
+          <strong class="num">${balanceSheet.liquidRatioPct}%</strong>
+        </div>
+      </div>
+    </section>
+
+    <div class="card" id="wealth-allocation-card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">資產配置分析</h3>
+          <span class="card-subtitle">${balanceSheet.hasTargetAllocation ? '已設定目標比例 · 自動計算配置偏離與調倉參考' : '按大類或個別持倉檢視資金分佈'}</span>
+        </div>
+        <div class="mini-seg-tabs" role="tablist" aria-label="資產配置視角">
+          <button class="mini-seg-tab ${allocMode === 'group' ? 'active' : ''}" data-alloc-mode="group" type="button">按大類</button>
+          <button class="mini-seg-tab ${allocMode === 'item' ? 'active' : ''}" data-alloc-mode="item" type="button">按細項</button>
+        </div>
+      </div>
+      ${allocItems.length ? `
+        <div class="wealth-allocation-layout">
+          <div class="donut-canvas-wrap wealth-donut-wrap">
+            <canvas id="chart-asset-allocation"></canvas>
+            <div class="donut-center">
+              <span style="font-size:11px;color:var(--text-muted);">總資產</span>
+              <span class="num" style="font-size:14.5px;font-weight:700;">${formatHKD(balanceSheet.totalAssetsHkd, { decimals: 0 })}</span>
+            </div>
+          </div>
+          <div class="wealth-alloc-legend">
+            ${allocItems.map((item) => {
+              const hasTarget = allocMode === 'group' && balanceSheet.hasTargetAllocation;
+              const drift = item.driftPct;
+              const delta = item.rebalanceDeltaHkd;
+              const driftCls = drift === null ? '' : Math.abs(drift) <= 2 ? 'neutral' : drift > 0 ? 'over' : 'under';
+              const driftText = drift === null
+                ? ''
+                : Math.abs(drift) <= 2
+                  ? '接近目標'
+                  : `${drift > 0 ? '+' : ''}${drift}%`;
+              return `
+                <div class="wealth-alloc-row">
+                  <div class="wealth-alloc-top">
+                    <div class="legend-left">
+                      <span class="legend-dot" style="background:${escapeHtml(item.color)};"></span>
+                      <span class="${allocMode === 'item' ? 'net-worth-private' : ''}">${escapeHtml(item.label)}</span>
+                    </div>
+                    <div class="num legend-right">
+                      <strong>${formatHKD(item.amountHkd, { decimals: 0 })}</strong>
+                      <span class="legend-pct">${item.pct}%</span>
+                    </div>
+                  </div>
+                  <div class="progress-track wealth-alloc-track">
+                    <div class="progress-fill" style="width:${Math.min(100, item.pct)}%;background:${escapeHtml(item.color)};"></div>
+                  </div>
+                  ${hasTarget ? `
+                    <div class="wealth-alloc-target num">
+                      <span>目標 ${item.targetPct}%</span>
+                      <span class="wealth-drift-badge ${driftCls}">${escapeHtml(driftText)}</span>
+                      ${delta !== null && Math.abs(delta) >= 100 ? `<span>${delta > 0 ? '建議增持' : '可減持'} ${formatHKD(Math.abs(delta), { decimals: 0 })}</span>` : ''}
+                    </div>
+                  ` : ''}
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      ` : '<div class="empty-state" style="padding:20px 0;">未有資產紀錄，點擊「更新結餘」或「綁定 IBKR」即可生成資產配置圖。</div>'}
+    </div>
+
+    <div class="card" id="wealth-statement-card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">資產負債表明細</h3>
+          <span class="card-subtitle">共 ${balanceSheet.items.length} 個項目 · 支援多幣種折算與自動連動</span>
+        </div>
+        <button id="btn-wealth-statement-add" class="btn btn-sm" type="button">+ 更新項目</button>
+      </div>
+      <div class="wealth-linkage-bar">
+        <label class="wealth-linkage-chip">
+          <input id="toggle-wealth-aa" type="checkbox" ${balanceSheet.config.includePendingAA ? 'checked' : ''} />
+          <span>計入待收 AA</span>
+          <strong class="num">${formatHKD(balanceSheet.pendingAaPreviewHkd, { decimals: 0 })}</strong>
+        </label>
+        <label class="wealth-linkage-chip">
+          <input id="toggle-wealth-statements" type="checkbox" ${balanceSheet.config.includeUnpaidStatements ? 'checked' : ''} />
+          <span>計入未還信用卡月結單</span>
+          <strong class="num">${formatHKD(balanceSheet.unpaidStatementsPreviewHkd, { decimals: 0 })}</strong>
+        </label>
+      </div>
+      <div class="wealth-statement-grid">
+        <div class="wealth-side-col">
+          <div class="wealth-side-header">
+            <span>資產 (Assets)</span>
+            <strong class="num" style="color:var(--text-sky);">${formatHKD(balanceSheet.totalAssetsHkd, { decimals: 0 })}</strong>
+          </div>
+          ${assetGroups.map(renderBalanceGroupBlock).join('')}
+        </div>
+        <div class="wealth-side-col">
+          <div class="wealth-side-header">
+            <span>負債 (Liabilities)</span>
+            <strong class="num" style="color:var(--text-rose);">${balanceSheet.totalLiabilitiesHkd > 0 ? '−' : ''}${formatHKD(balanceSheet.totalLiabilitiesHkd, { decimals: 0 })}</strong>
+          </div>
+          ${liabilityGroups.map(renderBalanceGroupBlock).join('')}
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="wealth-ibkr-card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">IBKR 投資組合持倉</h3>
+          <span class="card-subtitle">${ibkr ? `唯讀同步自《Interactive Brokers 月供及調倉紀錄》 · 匯率 1 USD = ${ibkr.usdToHkd} HKD` : '連接你 Google Drive 上嘅 IBKR 月供及調倉 Google Sheet'}</span>
+        </div>
+        ${ibkr ? '<button id="btn-ibkr-resync" class="btn btn-sm btn-primary" type="button">立即同步</button>' : '<button id="btn-ibkr-setup" class="btn btn-sm btn-primary" type="button">綁定 IBKR Sheet</button>'}
+      </div>
+      ${ibkr ? `
+        <div class="wealth-kpi-grid ibkr-kpi-grid">
+          <div class="wealth-kpi-box">
+            <span>組合總淨值 (NAV)</span>
+            <strong class="num">${formatHKD(ibkr.navHkd, { decimals: 0 })}</strong>
+            <small class="num">${formatCurrencyAmount(ibkr.navUsd, 'USD')}</small>
+          </div>
+          <div class="wealth-kpi-box">
+            <span>累計淨投入本金</span>
+            <strong class="num">${formatHKD(ibkr.netContributionHkd, { decimals: 0 })}</strong>
+            <small class="num">${formatCurrencyAmount(ibkr.netContributionUsd, 'USD')}</small>
+          </div>
+          <div class="wealth-kpi-box">
+            <span>未實現盈虧</span>
+            <strong class="num ${ibkr.unrealizedPnlHkd >= 0 ? 'positive' : 'negative'}">${formatHKD(ibkr.unrealizedPnlHkd, { signed: true, decimals: 0 })}</strong>
+            <small class="num">${formatCurrencyAmount(ibkr.unrealizedPnlUsd, 'USD')} (${ibkr.unrealizedReturnPct >= 0 ? '+' : ''}${ibkr.unrealizedReturnPct}%)</small>
+          </div>
+          <div class="wealth-kpi-box">
+            <span>未投資現金</span>
+            <strong class="num">${formatHKD(ibkr.totalCashHkd, { decimals: 0 })}</strong>
+            <small class="num">${formatCurrencyAmount(ibkr.cashUsd, 'USD')} + ${formatHKD(ibkr.cashHkd, { decimals: 0 })}</small>
+          </div>
+        </div>
+        ${Array.isArray(ibkr.holdings) && ibkr.holdings.length ? `
+          <div class="ibkr-holdings-list">
+            ${ibkr.holdings.map((h) => `
+              <div class="ibkr-holding-row">
+                <div class="ibkr-holding-main">
+                  <div class="ibkr-holding-title">
+                    <strong class="ibkr-private">${escapeHtml(h.symbol)}</strong>
+                    ${h.exchange ? `<span class="tag fx" style="font-size:10.5px;padding:1px 7px;">${escapeHtml(h.exchange)}</span>` : ''}
+                  </div>
+                  <div class="ibkr-holding-sub num">${h.shares} 股 × ${formatCurrencyAmount(h.priceUsd, 'USD')}</div>
+                  <div class="progress-track wealth-alloc-track">
+                    <div class="progress-fill" style="width:${Math.min(100, h.weightPct)}%;background:#8B5CF6;"></div>
+                  </div>
+                </div>
+                <div class="ibkr-holding-right">
+                  <strong class="num">${formatHKD(h.marketValueHkd, { decimals: 0 })}</strong>
+                  <small class="num">${formatCurrencyAmount(h.marketValueUsd, 'USD')} · ${h.weightPct}%</small>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        ` : '<div class="empty-state" style="padding:14px 0;">目前未有持倉股數大於 0 的 ETF</div>'}
+        <div class="ibkr-card-foot">
+          <span class="pill" style="font-size:11px;">計入總資產：${balanceSheet.config.includeIbkrPortfolio ? '開啟' : '已暫停'}</span>
+          <button id="btn-ibkr-config" class="btn btn-sm" type="button">設定連結與顯示</button>
+        </div>
+      ` : `
+        <div class="empty-state" style="padding:18px 0;">
+          <p style="margin:0 0 12px;">貼上你 Google Drive 的《Interactive Brokers 月供及調倉紀錄》試算表連結，即可唯讀同步持倉 ETF、現金結餘與月度 NAV 走勢。</p>
+          <button id="btn-ibkr-setup-inline" class="btn btn-sm btn-primary" type="button">設定 IBKR Google Sheet</button>
+        </div>
+      `}
+    </div>
+
+    <div class="card" id="wealth-trend-card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">資產淨值走勢</h3>
+          <span class="card-subtitle">結合每月手動快照與 IBKR 月底 NAV 曲線</span>
+        </div>
+      </div>
+      ${balanceSheet.combinedSeries.length ? '<div class="chart-box"><canvas id="chart-net-worth"></canvas></div>' : '<div class="empty-state" style="padding:20px 0;">記錄本月快照或同步 IBKR 後即可繪製淨值走勢圖。</div>'}
+    </div>
+  `;
+
   root.innerHTML = `
     ${subnavHtml}
     <div id="analytics-tabpanel" role="tabpanel">
-      ${activeTab === 'charts' ? chartsTabHtml : activeTab === 'bills' ? billsTabHtml : ledgersTabHtml}
+      ${activeTab === 'charts' ? chartsTabHtml : activeTab === 'wealth' ? wealthTabHtml : activeTab === 'bills' ? billsTabHtml : ledgersTabHtml}
     </div>
   `;
 
   root.querySelectorAll('[data-analytics-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const nextTab = btn.dataset.analyticsTab;
-      if (!['charts', 'bills', 'ledgers'].includes(nextTab) || nextTab === activeTab) return;
+      if (!['charts', 'wealth', 'bills', 'ledgers'].includes(nextTab) || nextTab === activeTab) return;
       destroyAllCharts();
       state.analyticsSubTab = nextTab;
       renderAnalytics(root);
     });
   });
 
+  if (activeTab === 'wealth') {
+    enhanceCollapsibleCards(root, [
+      { selector: '#wealth-allocation-card', id: 'analytics.wealth-allocation', defaultOpen: true, summary: allocItems.length ? `最高：${escapeHtml(allocItems[0].label)} <span class="num">${allocItems[0].pct}% (${formatHKD(allocItems[0].amountHkd, { decimals: 0 })})</span>` : '未有資產配置資料' },
+      { selector: '#wealth-statement-card', id: 'analytics.wealth-statement', defaultOpen: true, summary: `資產 <span class="num">${formatHKD(balanceSheet.totalAssetsHkd, { decimals: 0 })}</span> · 負債 <span class="num">${formatHKD(balanceSheet.totalLiabilitiesHkd, { decimals: 0 })}</span>` },
+      { selector: '#wealth-ibkr-card', id: 'analytics.wealth-ibkr', defaultOpen: Boolean(ibkr), summary: ibkr ? `NAV <span class="num">${formatHKD(ibkr.navHkd, { decimals: 0 })}</span> · ${ibkr.holdings.length} 隻 ETF` : '未綁定 IBKR Google Sheet' },
+      { selector: '#wealth-trend-card', id: 'analytics.wealth-trend', defaultOpen: true, summary: balanceSheet.combinedSeries.length ? `近 ${balanceSheet.combinedSeries.length} 個月 · 最新 <span class="num">${formatHKD(balanceSheet.combinedSeries[balanceSheet.combinedSeries.length - 1].netWorth, { decimals: 0 })}</span>` : '未有淨值走勢資料' }
+    ]);
+    bindCollapsibles(root, ({ id, open }) => {
+      if (!open) return;
+      if (id === 'analytics.wealth-allocation' && allocItems.length) {
+        renderAssetAllocationDonut(document.getElementById('chart-asset-allocation'), allocItems);
+      }
+      if (id === 'analytics.wealth-trend' && balanceSheet.combinedSeries.length) {
+        renderNetWorthChart(document.getElementById('chart-net-worth'), balanceSheet.combinedSeries);
+      }
+    });
+
+    if (allocItems.length && isCollapsibleOpen('analytics.wealth-allocation', true)) {
+      renderAssetAllocationDonut(document.getElementById('chart-asset-allocation'), allocItems);
+    }
+    if (balanceSheet.combinedSeries.length && isCollapsibleOpen('analytics.wealth-trend', true)) {
+      renderNetWorthChart(document.getElementById('chart-net-worth'), balanceSheet.combinedSeries);
+    }
+
+    document.getElementById('btn-wealth-hero-cycle')?.addEventListener('click', () => {
+      const order = ['net', 'assets', 'liabilities'];
+      const idx = order.indexOf(state.netWorthHeroMode);
+      state.netWorthHeroMode = order[(idx + 1) % order.length];
+      renderAnalytics(root);
+    });
+
+    document.getElementById('btn-wealth-edit-balances')?.addEventListener('click', () => openNetWorthModal(anchorYm));
+    document.getElementById('btn-wealth-statement-add')?.addEventListener('click', () => openNetWorthModal(anchorYm));
+    document.getElementById('btn-wealth-settings')?.addEventListener('click', () => openBalanceSheetSettingsModal());
+    document.getElementById('btn-ibkr-config')?.addEventListener('click', () => openBalanceSheetSettingsModal());
+    document.getElementById('btn-ibkr-setup')?.addEventListener('click', () => openBalanceSheetSettingsModal());
+    document.getElementById('btn-ibkr-setup-inline')?.addEventListener('click', () => openBalanceSheetSettingsModal());
+
+    const runIbkrSync = async (btn) => {
+      if (state.mode === 'live' && !state.ibkrSheetId) {
+        showToast('請先填寫 IBKR Google Sheet 連結或 ID');
+        openBalanceSheetSettingsModal();
+        return;
+      }
+      const origText = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '同步中...';
+      }
+      try {
+        const res = await LedgerApi.syncIbkrPortfolio({});
+        state.ibkrPortfolio = res.ibkrPortfolio || state.ibkrPortfolio;
+        state.ibkrSheetId = String(res.ibkrSheetId || state.ibkrSheetId || '');
+        showToast('已同步最新 IBKR 投資組合');
+        renderAnalytics(root);
+      } catch (err) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+        showToast(err.message || '同步 IBKR 失敗', 'error');
+      }
+    };
+    document.getElementById('btn-wealth-sync-ibkr')?.addEventListener('click', (e) => runIbkrSync(e.currentTarget));
+    document.getElementById('btn-ibkr-resync')?.addEventListener('click', (e) => runIbkrSync(e.currentTarget));
+
+    root.querySelectorAll('[data-alloc-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.dataset.allocMode === 'item' ? 'item' : 'group';
+        if (nextMode === allocMode) return;
+        state.allocationChartMode = nextMode;
+        renderAnalytics(root);
+      });
+    });
+
+    const saveLinkageToggle = async (patch) => {
+      const nextCfg = { ...balanceSheet.config, ...patch };
+      state.balanceSheetConfig = nextCfg;
+      renderAnalytics(root);
+      try {
+        const res = await LedgerApi.saveBalanceSheetConfig({ balanceSheetConfig: nextCfg });
+        if (res && res.balanceSheetConfig) state.balanceSheetConfig = res.balanceSheetConfig;
+        showToast('已更新資產負債連動設定');
+      } catch (err) {
+        showToast(err.message || '更新連動設定失敗', 'error');
+      }
+    };
+    document.getElementById('toggle-wealth-aa')?.addEventListener('change', (e) => {
+      saveLinkageToggle({ includePendingAA: Boolean(e.target.checked) });
+    });
+    document.getElementById('toggle-wealth-statements')?.addEventListener('change', (e) => {
+      saveLinkageToggle({ includeUnpaidStatements: Boolean(e.target.checked) });
+    });
+    return;
+  }
+
   if (activeTab === 'charts') {
     enhanceCollapsibleCards(root, [
-      { selector: '#analytics-net-worth-card', id: 'analytics.net-worth', defaultOpen: true, summary: latestNw ? `淨值 <span class="num">${formatHKD(latestNw.netWorth, { signed: latestNw.netWorth < 0, decimals: 0 })}</span> · ${escapeHtml(latestNw.ym)}` : '未有資產淨值快照' },
       { selector: '#analytics-trend-card', id: 'analytics.trend', defaultOpen: true, summary: `${escapeHtml(period.label)} · 收入 <span class="num">${formatHKD(stats.totalIncome, { decimals: 0 })}</span> · 支出 <span class="num">${formatHKD(stats.totalExpense, { decimals: 0 })}</span>` },
       { selector: '#analytics-payment-card', id: 'analytics.payment-breakdown', defaultOpen: false, summary: activePayBreakdown.length ? `最高：${escapeHtml(activePayBreakdown[0].label || activePayBreakdown[0].name || activePayBreakdown[0].method || '付款方式')} <span class="num">${formatHKD(activePayBreakdown[0].amount || activePayBreakdown[0].total || 0, { decimals: 0 })}</span>` : '暫無付款方式資料' },
       { selector: '#analytics-category-trend', id: 'analytics.category-trend', defaultOpen: false, summary: categoryTrend.deltas?.length ? `變化最大：${escapeHtml(categoryTrend.deltas[0].category)} <span class="num">${formatHKD(categoryTrend.deltas[0].diff, { signed: true, decimals: 0 })}</span>` : '暫無分類趨勢變化' },
@@ -854,18 +1207,11 @@ export function renderAnalytics(root) {
     ]);
     bindCollapsibles(root, ({ id, open }) => {
       if (!open) return;
-      if (id === 'analytics.net-worth' && latestNw) renderNetWorthChart(document.getElementById('chart-net-worth'), netWorthSeries.months);
       if (id === 'analytics.trend') renderSixMonthChart(document.getElementById('chart-six-month'), periodMonthsSeries);
       if (id === 'analytics.payment-breakdown') renderPaymentMethodChart(document.getElementById('chart-payment-methods'), activePayBreakdown, payMode);
       if (id === 'analytics.category-trend') renderCategoryTrendChart(document.getElementById('chart-category-trend'), categoryTrend);
     });
 
-    if (latestNw && isCollapsibleOpen('analytics.net-worth', true)) {
-      renderNetWorthChart(document.getElementById('chart-net-worth'), netWorthSeries.months);
-    }
-    document.getElementById('btn-record-net-worth')?.addEventListener('click', () => {
-      openNetWorthModal(anchorYm);
-    });
     if (isCollapsibleOpen('analytics.trend', true)) {
       renderSixMonthChart(document.getElementById('chart-six-month'), periodMonthsSeries);
     }

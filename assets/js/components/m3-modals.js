@@ -1,5 +1,7 @@
 import {
   CATEGORY_ICONS,
+  CURRENCIES,
+  formatCurrencyAmount,
   formatHKD,
   formatHktDate,
   getAllCategories,
@@ -8,9 +10,14 @@ import {
   setRuntimeCategories
 } from '../config.js';
 import {
+  BALANCE_SHEET_GROUPS,
   computeNetWorthSeries,
   computePendingSplitHkd,
-  computeSplitSummary
+  computeSplitSummary,
+  extractGoogleSheetId,
+  isLiabilityKind,
+  normalizeBalanceSheetConfig,
+  normalizeBalanceSheetKind
 } from '../parser-core.js';
 import { LedgerApi } from '../api.js';
 import {
@@ -560,39 +567,58 @@ export function openSettleSplitModal(incomingTx = null, prefilterPerson = '') {
 export function openNetWorthModal(targetYm = '') {
   const defaultYm = /^\d{4}-\d{2}$/.test(targetYm) ? targetYm : (state.yearMonth || getCurrentHktYearMonth());
   const todayStr = formatHktDate();
-  const series = computeNetWorthSeries(state.netWorthSnapshots || []);
+  const fxRates = state.fxRates || {};
+  const series = computeNetWorthSeries(state.netWorthSnapshots || [], fxRates);
+  const currencyList = ['HKD', 'USD', 'JPY', 'CNY', 'GBP', 'EUR', 'TWD', 'SGD', 'AUD'];
+  const getRate = (cur) => {
+    const c = String(cur || 'HKD').toUpperCase();
+    if (c === 'HKD') return 1;
+    return Number(fxRates[c]) > 0 ? Number(fxRates[c]) : (CURRENCIES[c]?.rateToHkd || 1);
+  };
+
+  const toEditorRow = (item, keepId = true) => {
+    const kind = normalizeBalanceSheetKind(item?.kind);
+    const currency = String(item?.currency || 'HKD').trim().toUpperCase() || 'HKD';
+    const fxRate = Number(item?.fx_rate) > 0 ? Number(item.fx_rate) : getRate(currency);
+    const rawHkd = Math.max(0, Number(item?.balance_hkd) || 0);
+    const rawOrig = Number(item?.amount_orig);
+    const amountOrig = currency === 'HKD'
+      ? rawHkd
+      : (!Number.isNaN(rawOrig) && rawOrig > 0 ? rawOrig : (fxRate > 0 ? Math.round((rawHkd / fxRate) * 100) / 100 : rawHkd));
+    const balanceHkd = currency === 'HKD' ? amountOrig : Math.round(amountOrig * fxRate * 100) / 100;
+    return {
+      id: keepId ? (item?.id || '') : '',
+      account_name: String(item?.account_name || ''),
+      kind,
+      currency,
+      amount_orig: amountOrig,
+      fx_rate: fxRate,
+      balance_hkd: balanceHkd,
+      source: item?.source || 'manual',
+      note: item?.note || ''
+    };
+  };
 
   const seedEntriesForYm = (ym) => {
     const existing = (state.netWorthSnapshots || []).filter((item) => item.ym === ym);
     if (existing.length) {
-      return existing.map((item) => ({
-        id: item.id,
-        account_name: item.account_name,
-        kind: item.kind || 'cash',
-        balance_hkd: Number(item.balance_hkd) || 0,
-        note: item.note || ''
-      }));
+      return existing.map((item) => toEditorRow(item, true));
     }
     if (series.latestEntries && series.latestEntries.length) {
-      return series.latestEntries.map((item) => ({
-        id: '',
-        account_name: item.account_name,
-        kind: item.kind || 'cash',
-        balance_hkd: Number(item.balance_hkd) || 0,
-        note: item.note || ''
-      }));
+      return series.latestEntries.map((item) => toEditorRow(item, false));
     }
     return [
-      { id: '', account_name: '銀行活期 / 儲蓄', kind: 'cash', balance_hkd: 0, note: '' },
-      { id: '', account_name: '投資戶口 / ETF', kind: 'investment', balance_hkd: 0, note: '' },
-      { id: '', account_name: '信用卡 / 貸款結欠', kind: 'debt', balance_hkd: 0, note: '' }
+      toEditorRow({ account_name: '銀行活期 / 儲蓄', kind: 'cash', currency: 'HKD', amount_orig: 0 }, false),
+      toEditorRow({ account_name: '強積金 / 固定資產', kind: 'fixed', currency: 'HKD', amount_orig: 0 }, false),
+      toEditorRow({ account_name: '信用卡未找數結欠', kind: 'credit_card', currency: 'HKD', amount_orig: 0 }, false)
     ];
   };
 
   let rows = seedEntriesForYm(defaultYm);
+  const ibkrLinked = Boolean(state.balanceSheetConfig?.includeIbkrPortfolio && state.ibkrPortfolio);
 
   openModal({
-    title: '記錄本月資產淨值快照',
+    title: '更新資產與負債結餘',
     bodyHtml: `
       <div class="form-grid" style="margin-bottom:12px;">
         <div class="form-field">
@@ -605,19 +631,24 @@ export function openNetWorthModal(targetYm = '') {
         </div>
       </div>
 
-      <div class="net-worth-kpi-strip modal-nw-kpis" style="margin-bottom:12px;">
-        <div><span>總資產</span><strong id="nw-preview-assets" class="num">HK$0</strong></div>
-        <div><span>總負債</span><strong id="nw-preview-debt" class="num" style="color:var(--text-rose);">HK$0</strong></div>
-        <div><span>資產淨值</span><strong id="nw-preview-net" class="num" style="color:var(--text-emerald);">HK$0</strong></div>
+      ${ibkrLinked ? `
+        <div class="nw-ibkr-tip">IBKR 持倉與現金已啟用自動同步，此處無需重複輸入 IBKR 金額。</div>
+      ` : ''}
+
+      <div class="net-worth-kpi-strip modal-nw-kpis nw-4col-kpis" style="margin-bottom:12px;">
+        <div><span>手動總資產</span><strong id="nw-preview-assets" class="num">HK$0</strong></div>
+        <div><span>手動總負債</span><strong id="nw-preview-debt" class="num" style="color:var(--text-rose);">HK$0</strong></div>
+        <div><span>手動淨值</span><strong id="nw-preview-net" class="num" style="color:var(--text-emerald);">HK$0</strong></div>
+        <div><span>負債比</span><strong id="nw-preview-ratio" class="num">0%</strong></div>
       </div>
 
       <div id="nw-rows-wrap" class="nw-rows-wrap"></div>
-      <button id="btn-nw-add-row" class="btn btn-sm" type="button" style="margin-top:8px;">+ 新增帳戶項目</button>
+      <button id="btn-nw-add-row" class="btn btn-sm" type="button" style="margin-top:10px;">+ 新增帳戶項目</button>
     `,
     footerHtml: `
       <div style="display:flex;gap:10px;">
         <button id="btn-nw-cancel" class="btn" style="flex:1;" type="button">取消</button>
-        <button id="btn-nw-save" class="btn btn-primary" style="flex:1;" type="button">儲存本月快照</button>
+        <button id="btn-nw-save" class="btn btn-primary" style="flex:1;" type="button">儲存本月結餘</button>
       </div>
     `
   });
@@ -627,36 +658,67 @@ export function openNetWorthModal(targetYm = '') {
     let debt = 0;
     rows.forEach((r) => {
       const val = Math.max(0, Number(r.balance_hkd) || 0);
-      if (r.kind === 'debt') debt += val;
+      if (isLiabilityKind(r.kind)) debt += val;
       else assets += val;
     });
     const net = assets - debt;
+    const ratio = assets > 0 ? Math.round((debt / assets) * 1000) / 10 : 0;
     const assetsEl = document.getElementById('nw-preview-assets');
     const debtEl = document.getElementById('nw-preview-debt');
     const netEl = document.getElementById('nw-preview-net');
+    const ratioEl = document.getElementById('nw-preview-ratio');
     if (assetsEl) assetsEl.textContent = formatHKD(assets, { decimals: 0 });
     if (debtEl) debtEl.textContent = formatHKD(debt, { decimals: 0 });
     if (netEl) {
       netEl.textContent = formatHKD(net, { signed: net < 0, decimals: 0 });
       netEl.style.color = net >= 0 ? 'var(--text-emerald)' : 'var(--text-rose)';
     }
+    if (ratioEl) ratioEl.textContent = `${ratio}%`;
   };
 
   const renderRows = () => {
     const wrap = document.getElementById('nw-rows-wrap');
     if (!wrap) return;
     wrap.innerHTML = rows.map((row, idx) => `
-      <div class="nw-editor-row" data-nw-row="${idx}">
-        <input class="input nw-name-input" type="text" value="${escapeHtml(row.account_name)}" placeholder="帳戶 / 資產名稱" data-nw-name="${idx}" />
-        <select class="input nw-kind-select" data-nw-kind="${idx}" aria-label="類別">
-          <option value="cash" ${row.kind === 'cash' ? 'selected' : ''}>現金</option>
-          <option value="investment" ${row.kind === 'investment' ? 'selected' : ''}>投資</option>
-          <option value="debt" ${row.kind === 'debt' ? 'selected' : ''}>負債</option>
-        </select>
-        <input class="input num nw-bal-input" type="number" step="0.01" min="0" value="${Number(row.balance_hkd) || 0}" data-nw-bal="${idx}" aria-label="結餘 (HKD)" />
-        <button class="icon-btn nw-del-row" type="button" data-nw-del="${idx}" aria-label="刪除項目">✕</button>
+      <div class="nw-editor-row nw-editor-row-v2" data-nw-row="${idx}">
+        <div class="nw-editor-top">
+          <input class="input nw-name-input" type="text" value="${escapeHtml(row.account_name)}" placeholder="帳戶 / 資產或負債名稱" data-nw-name="${idx}" />
+          <button class="icon-btn nw-del-row" type="button" data-nw-del="${idx}" aria-label="刪除項目">✕</button>
+        </div>
+        <div class="nw-editor-bottom">
+          <select class="input nw-kind-select" data-nw-kind="${idx}" aria-label="分類">
+            ${BALANCE_SHEET_GROUPS.map((g) => `
+              <option value="${g.id}" ${row.kind === g.id ? 'selected' : ''}>${escapeHtml(g.label)}</option>
+            `).join('')}
+          </select>
+          <select class="input nw-cur-select" data-nw-cur="${idx}" aria-label="幣種">
+            ${currencyList.map((code) => `
+              <option value="${code}" ${row.currency === code ? 'selected' : ''}>${code}</option>
+            `).join('')}
+          </select>
+          <input class="input num nw-bal-input" type="number" step="0.01" min="0" value="${Number(row.amount_orig) || 0}" data-nw-amt="${idx}" aria-label="結餘原幣金額" />
+        </div>
+        <div class="nw-fx-hint num" id="nw-fx-hint-${idx}" ${row.currency === 'HKD' ? 'hidden' : ''}>
+          折算約 ${formatHKD(row.balance_hkd, { decimals: 0 })} (1 ${escapeHtml(row.currency)} ≈ ${Number(row.fx_rate).toFixed(3)} HKD)
+        </div>
       </div>
     `).join('');
+
+    const refreshRowHkd = (i) => {
+      const r = rows[i];
+      if (!r) return;
+      r.balance_hkd = r.currency === 'HKD'
+        ? Math.max(0, Math.round((Number(r.amount_orig) || 0) * 100) / 100)
+        : Math.max(0, Math.round((Number(r.amount_orig) || 0) * (Number(r.fx_rate) || 1) * 100) / 100);
+      const hint = document.getElementById(`nw-fx-hint-${i}`);
+      if (hint) {
+        hint.hidden = r.currency === 'HKD';
+        if (!hint.hidden) {
+          hint.textContent = `折算約 ${formatHKD(r.balance_hkd, { decimals: 0 })} (1 ${r.currency} ≈ ${Number(r.fx_rate).toFixed(3)} HKD)`;
+        }
+      }
+      updatePreview();
+    };
 
     wrap.querySelectorAll('[data-nw-name]').forEach((el) => {
       el.addEventListener('input', () => {
@@ -668,17 +730,27 @@ export function openNetWorthModal(targetYm = '') {
       el.addEventListener('change', () => {
         const i = Number(el.dataset.nwKind);
         if (rows[i]) {
-          rows[i].kind = el.value;
+          rows[i].kind = normalizeBalanceSheetKind(el.value);
           updatePreview();
         }
       });
     });
-    wrap.querySelectorAll('[data-nw-bal]').forEach((el) => {
-      el.addEventListener('input', () => {
-        const i = Number(el.dataset.nwBal);
+    wrap.querySelectorAll('[data-nw-cur]').forEach((el) => {
+      el.addEventListener('change', () => {
+        const i = Number(el.dataset.nwCur);
         if (rows[i]) {
-          rows[i].balance_hkd = Math.max(0, Number(el.value) || 0);
-          updatePreview();
+          rows[i].currency = el.value;
+          rows[i].fx_rate = getRate(el.value);
+          refreshRowHkd(i);
+        }
+      });
+    });
+    wrap.querySelectorAll('[data-nw-amt]').forEach((el) => {
+      el.addEventListener('input', () => {
+        const i = Number(el.dataset.nwAmt);
+        if (rows[i]) {
+          rows[i].amount_orig = Math.max(0, Number(el.value) || 0);
+          refreshRowHkd(i);
         }
       });
     });
@@ -703,7 +775,7 @@ export function openNetWorthModal(targetYm = '') {
     }
   });
   document.getElementById('btn-nw-add-row')?.addEventListener('click', () => {
-    rows.push({ id: '', account_name: '', kind: 'cash', balance_hkd: 0, note: '' });
+    rows.push(toEditorRow({ account_name: '', kind: 'cash', currency: 'HKD', amount_orig: 0 }, false));
     renderRows();
   });
   document.getElementById('btn-nw-cancel')?.addEventListener('click', closeModal);
@@ -716,7 +788,7 @@ export function openNetWorthModal(targetYm = '') {
     const cleanEntries = rows
       .map((r) => ({ ...r, account_name: String(r.account_name || '').trim() }))
       .filter((r) => r.account_name);
-    if (!cleanEntries.length) {
+    if (!cleanEntries.length && !ibkrLinked) {
       showToast('請至少保留一個有名稱的帳戶項目', 'error');
       return;
     }
@@ -727,11 +799,173 @@ export function openNetWorthModal(targetYm = '') {
       state.netWorthSnapshots = res.netWorthSnapshots || state.netWorthSnapshots;
       closeModal();
       renderCurrentView();
-      showToast(`已儲存 ${ym} 資產淨值快照`);
+      showToast(`已儲存 ${ym} 資產負債結餘`);
     } catch (err) {
       saveBtn.disabled = false;
-      saveBtn.textContent = '儲存本月快照';
-      showToast(err.message || '儲存快照失敗', 'error');
+      saveBtn.textContent = '儲存本月結餘';
+      showToast(err.message || '儲存結餘失敗', 'error');
     }
   });
 }
+
+export function openBalanceSheetSettingsModal() {
+  const cfg = normalizeBalanceSheetConfig(state.balanceSheetConfig);
+  const currentSheetId = String(state.ibkrSheetId || '');
+  const assetGroups = BALANCE_SHEET_GROUPS.filter((g) => g.side === 'asset');
+
+  openModal({
+    title: '資產負債連動與目標配置',
+    bodyHtml: `
+      <div class="bs-modal-section">
+        <div class="bs-modal-section-title">自動數據連動</div>
+        <div class="toggle-row" style="margin-bottom:8px;">
+          <div>
+            <div class="toggle-title">自動計入 IBKR 投資組合</div>
+            <div class="toggle-desc">同步有效 ETF 持倉市值及未投資 USD/HKD 現金</div>
+          </div>
+          <label class="switch" aria-label="計入 IBKR">
+            <input id="bs-inc-ibkr" type="checkbox" ${cfg.includeIbkrPortfolio ? 'checked' : ''} />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+        <div class="toggle-row" style="margin-bottom:8px;">
+          <div>
+            <div class="toggle-title">自動計入待收 AA 墊支</div>
+            <div class="toggle-desc">將未收回的 AA 分帳款項計入「應收款項」</div>
+          </div>
+          <label class="switch" aria-label="計入待收 AA">
+            <input id="bs-inc-aa" type="checkbox" ${cfg.includePendingAA ? 'checked' : ''} />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">自動計入未還信用卡月結單</div>
+            <div class="toggle-desc">將未標記已還款的結單結欠計入「信用卡／短期負債」</div>
+          </div>
+          <label class="switch" aria-label="計入未還月結單">
+            <input id="bs-inc-stmt" type="checkbox" ${cfg.includeUnpaidStatements ? 'checked' : ''} />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="bs-modal-section">
+        <div class="bs-modal-section-head">
+          <div class="bs-modal-section-title">目標資產配置比例 (%)</div>
+          <span id="bs-target-sum" class="pill num" style="font-size:11.5px;padding:3px 9px;">合計 0%</span>
+        </div>
+        <p class="bs-modal-desc">留空或設為 0% 代表暫不追蹤目標偏離；建議總和為 100%。</p>
+        <div class="form-grid">
+          ${assetGroups.map((g) => `
+            <div class="form-field">
+              <label class="field-label" for="bs-target-${g.id}">${escapeHtml(g.label)} (%)</label>
+              <input id="bs-target-${g.id}" class="input num" type="number" min="0" max="100" step="0.5" value="${cfg.targetAllocation[g.id] || 0}" data-bs-target="${g.id}" />
+            </div>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="bs-modal-section">
+        <div class="bs-modal-section-title">IBKR 紀錄 Google Sheet（唯讀同步）</div>
+        <p class="bs-modal-desc">貼上你 Google Drive 的《Interactive Brokers 月供及調倉紀錄》試算表連結或 Sheet ID；不會上傳至公開程式碼庫。</p>
+        <input id="bs-ibkr-sheet-input" class="input" placeholder="https://docs.google.com/spreadsheets/d/..." value="${escapeHtml(currentSheetId)}" />
+      </div>
+    `,
+    footerHtml: `
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="btn-bs-cancel" class="btn" style="flex:1;min-width:90px;" type="button">取消</button>
+        <button id="btn-bs-save" class="btn" style="flex:1;min-width:110px;" type="button">儲存設定</button>
+        <button id="btn-bs-save-sync" class="btn btn-primary" style="flex:1.4;min-width:150px;" type="button">儲存並同步 IBKR</button>
+      </div>
+    `
+  });
+
+  const updateTargetSum = () => {
+    let sum = 0;
+    document.querySelectorAll('[data-bs-target]').forEach((el) => {
+      sum += Math.max(0, Number(el.value) || 0);
+    });
+    sum = Math.round(sum * 10) / 10;
+    const badge = document.getElementById('bs-target-sum');
+    if (badge) {
+      badge.textContent = sum === 0 ? '未啟用目標 (0%)' : `合計 ${sum}%${Math.abs(sum - 100) < 0.01 ? ' ✓' : ' (建議 100%)'}`;
+      badge.style.color = sum === 0 ? 'var(--text-muted)' : (Math.abs(sum - 100) < 0.01 ? 'var(--text-emerald)' : 'var(--text-amber)');
+    }
+  };
+  document.querySelectorAll('[data-bs-target]').forEach((el) => el.addEventListener('input', updateTargetSum));
+  updateTargetSum();
+
+  document.getElementById('btn-bs-cancel')?.addEventListener('click', closeModal);
+
+  const collectForm = () => {
+    const targetAllocation = {};
+    document.querySelectorAll('[data-bs-target]').forEach((el) => {
+      targetAllocation[el.dataset.bsTarget] = Math.max(0, Number(el.value) || 0);
+    });
+    const balanceSheetConfig = normalizeBalanceSheetConfig({
+      includeIbkrPortfolio: Boolean(document.getElementById('bs-inc-ibkr')?.checked),
+      includePendingAA: Boolean(document.getElementById('bs-inc-aa')?.checked),
+      includeUnpaidStatements: Boolean(document.getElementById('bs-inc-stmt')?.checked),
+      targetAllocation
+    });
+    const rawSheetInput = String(document.getElementById('bs-ibkr-sheet-input')?.value || '').trim();
+    if (rawSheetInput && rawSheetInput !== 'demo-ibkr-sheet' && !extractGoogleSheetId(rawSheetInput)) {
+      throw new Error('請貼上有效的 Google Sheet 網址或試算表 ID');
+    }
+    return { balanceSheetConfig, rawSheetInput };
+  };
+
+  const handleSave = async (withSync) => {
+    const saveBtn = document.getElementById('btn-bs-save');
+    const syncBtn = document.getElementById('btn-bs-save-sync');
+    let form = null;
+    try {
+      form = collectForm();
+    } catch (err) {
+      showToast(err.message, 'error');
+      return;
+    }
+    if (saveBtn) saveBtn.disabled = true;
+    if (syncBtn) syncBtn.disabled = true;
+    if (withSync && syncBtn) syncBtn.textContent = '同步中...';
+    else if (saveBtn) saveBtn.textContent = '儲存中...';
+
+    try {
+      const cfgRes = await LedgerApi.saveBalanceSheetConfig({
+        balanceSheetConfig: form.balanceSheetConfig,
+        ibkrSheetId: form.rawSheetInput
+      });
+      state.balanceSheetConfig = cfgRes.balanceSheetConfig || form.balanceSheetConfig;
+      state.ibkrSheetId = String(cfgRes.ibkrSheetId || '');
+      if (cfgRes.ibkrPortfolio !== undefined) state.ibkrPortfolio = cfgRes.ibkrPortfolio;
+
+      if (withSync && (form.rawSheetInput || state.ibkrSheetId || state.mode === 'demo')) {
+        const syncRes = await LedgerApi.syncIbkrPortfolio({
+          sheetId: form.rawSheetInput || state.ibkrSheetId
+        });
+        state.ibkrPortfolio = syncRes.ibkrPortfolio || state.ibkrPortfolio;
+        state.ibkrSheetId = String(syncRes.ibkrSheetId || state.ibkrSheetId || '');
+        showToast('已儲存設定並完成 IBKR 投資組合同步');
+      } else {
+        showToast('已儲存資產負債表設定');
+      }
+      closeModal();
+      renderCurrentView();
+    } catch (err) {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = '儲存設定';
+      }
+      if (syncBtn) {
+        syncBtn.disabled = false;
+        syncBtn.textContent = '儲存並同步 IBKR';
+      }
+      showToast(err.message || '儲存或同步失敗', 'error');
+    }
+  };
+
+  document.getElementById('btn-bs-save')?.addEventListener('click', () => handleSave(false));
+  document.getElementById('btn-bs-save-sync')?.addEventListener('click', () => handleSave(true));
+}
+

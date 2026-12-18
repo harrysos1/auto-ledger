@@ -54,6 +54,16 @@ export const state = {
   trashCount: 0,
   statements: [],
   netWorthSnapshots: [],
+  balanceSheetConfig: {
+    includePendingAA: false,
+    includeUnpaidStatements: false,
+    includeIbkrPortfolio: true,
+    targetAllocation: { cash: 0, investment: 0, fixed: 0, receivable: 0 }
+  },
+  ibkrPortfolio: null,
+  ibkrSheetId: '',
+  netWorthHeroMode: 'net',
+  allocationChartMode: 'group',
   lastBackupAt: '',
   savedViews: [],
   monthCloseChecks: {},

@@ -1,5 +1,5 @@
 import { getActiveCategories, getAllCategories, renderIconByKey, setRuntimeCategories } from '../config.js';
-import { computeRangeStats, detectCsvMapping, findUnconfiguredCardPaymentMethods, isDeletedTransaction, normalizeTagsString, normalizeTaxReserveConfig, parseCsvText } from '../parser-core.js';
+import { computeRangeStats, detectCsvMapping, findUnconfiguredCardPaymentMethods, isDeletedTransaction, normalizeBalanceSheetConfig, normalizeTagsString, normalizeTaxReserveConfig, parseCsvText } from '../parser-core.js';
 import {
   LedgerApi,
   getDefaultNotificationSettings,
@@ -18,6 +18,7 @@ import {
   loadInitialData,
   renderCurrentView,
   savePrivacyPreferences,
+  setView,
   showToast,
   state,
   updateTopbarChrome
@@ -32,7 +33,7 @@ import {
   openTrashModal,
   showUndoToast
 } from '../components/modals.js';
-import { openAccountModal, openCategoryModal } from '../components/m3-modals.js';
+import { openAccountModal, openBalanceSheetSettingsModal, openCategoryModal } from '../components/m3-modals.js';
 import { bindCollapsibles, enhanceCollapsibleCards, openCollapsible } from '../collapsible.js';
 
 function getExportFilteredRows() {
@@ -409,6 +410,35 @@ export function renderSettings(root) {
       </div>
     </div>
 
+    <!-- Balance Sheet & IBKR Sync -->
+    ${(() => {
+      const bsCfg = normalizeBalanceSheetConfig(state.balanceSheetConfig);
+      const ibkr = state.ibkrPortfolio;
+      const linked = Boolean(state.ibkrSheetId);
+      return `
+        <div class="card" style="margin-top:18px;" id="settings-wealth-card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">資產負債與 IBKR 同步</h3>
+              <span class="card-subtitle">設定目標資產配置、待收 AA／未還月結單自動連動，以及唯讀同步 IBKR Google Sheet</span>
+            </div>
+            <span class="tag ${linked || ibkr ? 'investment' : ''}">${linked || ibkr ? '已綁定 IBKR' : '未綁定 IBKR'}</span>
+          </div>
+          <div class="settings-wealth-summary">
+            <span class="pill" style="font-size:12px;">IBKR 計入：${bsCfg.includeIbkrPortfolio ? '開啟' : '停用'}</span>
+            <span class="pill" style="font-size:12px;">待收 AA：${bsCfg.includePendingAA ? '自動計入' : '手動'}</span>
+            <span class="pill" style="font-size:12px;">未還月結單：${bsCfg.includeUnpaidStatements ? '自動計入' : '手動'}</span>
+            ${ibkr && ibkr.syncedAt ? `<span class="pill" style="font-size:12px;">上次同步：${escapeHtml(formatRelativeTime(ibkr.syncedAt))}</span>` : ''}
+          </div>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px;">
+            <button id="btn-settings-wealth-config" class="btn btn-primary" type="button">目標配置與 IBKR 連結</button>
+            <button id="btn-settings-wealth-sync" class="btn" type="button">立即同步 IBKR</button>
+            <button id="btn-settings-wealth-view" class="btn" type="button">打開資產負債表 ›</button>
+          </div>
+        </div>
+      `;
+    })()}
+
     <div class="grid-2" style="margin-top:18px;">
       <!-- Accounts & Statement Cycles -->
       <div class="card" id="settings-accounts-card">
@@ -548,6 +578,7 @@ export function renderSettings(root) {
     { selector: '#settings-rules-card', id: 'settings.rules', defaultOpen: false, summary: `${state.rules.length} 條商戶自動分類規則` },
     { selector: '#settings-tax-reserve-card', id: 'settings.tax-reserve', defaultOpen: false, summary: escapeHtml(taxSummary) },
     { selector: '#settings-default-trip-card', id: 'settings.default-trip-tag', defaultOpen: false, summary: state.defaultTripTag ? `啟用中：#${escapeHtml(state.defaultTripTag)}` : '未設定預設標籤' },
+    { selector: '#settings-wealth-card', id: 'settings.wealth', defaultOpen: false, summary: state.ibkrPortfolio ? `已綁定 IBKR · ${state.ibkrPortfolio.holdings ? state.ibkrPortfolio.holdings.length : 0} 隻 ETF` : (state.ibkrSheetId ? '已設定 IBKR Sheet ID（待同步）' : '未綁定 IBKR Google Sheet') },
     { selector: '#settings-accounts-card', id: 'settings.accounts', defaultOpen: false, summary: `${accounts.length} 個帳戶 · ${accounts.filter((a) => a.active !== false && String(a.active).toLowerCase() !== 'false').length} 個啟用中` },
     { selector: '#settings-categories-card', id: 'settings.categories', defaultOpen: false, summary: `${allCats.length} 個分類 · ${allCats.filter((c) => c.active !== false && String(c.active).toLowerCase() !== 'false').length} 個啟用中` }
   ]);
@@ -567,7 +598,7 @@ export function renderSettings(root) {
       btn.setAttribute('aria-pressed', String(active));
     });
     const titleGroup = (title) => {
-      if (/預算|稅項|行程|帳戶|分類與圖示/.test(title)) return 'finance';
+      if (/預算|稅項|行程|資產負債|帳戶|分類與圖示/.test(title)) return 'finance';
       if (/自動入帳健康|Telegram|商戶自動分類/.test(title)) return 'automation';
       if (/匯出|資料安全/.test(title)) return 'data';
       if (/外觀|連線與安全/.test(title)) return 'appearance';
@@ -1172,5 +1203,35 @@ export function renderSettings(root) {
         }
       });
     });
+  });
+
+  document.getElementById('btn-settings-wealth-config')?.addEventListener('click', () => {
+    openBalanceSheetSettingsModal();
+  });
+  document.getElementById('btn-settings-wealth-view')?.addEventListener('click', () => {
+    state.analyticsSubTab = 'wealth';
+    setView('analytics');
+  });
+  document.getElementById('btn-settings-wealth-sync')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    if (state.mode === 'live' && !state.ibkrSheetId) {
+      showToast('請先設定 IBKR Google Sheet 連結');
+      openBalanceSheetSettingsModal();
+      return;
+    }
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '同步中...';
+    try {
+      const res = await LedgerApi.syncIbkrPortfolio({});
+      state.ibkrPortfolio = res.ibkrPortfolio || state.ibkrPortfolio;
+      state.ibkrSheetId = String(res.ibkrSheetId || state.ibkrSheetId || '');
+      showToast('已同步最新 IBKR 投資組合');
+      renderSettings(root);
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = orig;
+      showToast(err.message || '同步 IBKR 失敗', 'error');
+    }
   });
 }

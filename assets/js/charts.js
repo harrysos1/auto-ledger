@@ -390,6 +390,63 @@ export function renderPaymentMethodChart(canvas, paymentBreakdown = [], mode = '
   chartRegistry.set(canvas.id, chart);
 }
 
+export function renderAssetAllocationDonut(canvas, items = [], onSelectItem) {
+  const Chart = getChartLib();
+  if (!Chart || !canvas) return;
+  destroyExisting(canvas);
+
+  const themeColors = getChartThemeColors();
+  const nonZero = (Array.isArray(items) ? items : []).filter((item) => Number(item?.amountHkd) > 0);
+  const labels = nonZero.length ? nonZero.map((item) => item.label) : ['暫無資產'];
+  const values = nonZero.length ? nonZero.map((item) => Number(item.amountHkd) || 0) : [1];
+  const colors = nonZero.length
+    ? nonZero.map((item) => item.color || '#8B5CF6')
+    : ['rgba(148, 163, 184, 0.18)'];
+
+  const chart = new Chart(canvas, {
+    type: 'doughnut',
+    data: {
+      labels,
+      datasets: [
+        {
+          data: values,
+          backgroundColor: colors,
+          borderColor: themeColors.donutBorder,
+          borderWidth: 3,
+          hoverOffset: 8,
+          borderRadius: 4
+        }
+      ]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      cutout: '70%',
+      onClick: (_, elements) => {
+        if (elements && elements.length > 0 && nonZero.length > 0 && onSelectItem) {
+          const item = nonZero[elements[0].index];
+          if (item) onSelectItem(item);
+        }
+      },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          ...TOOLTIP_STYLE,
+          callbacks: {
+            label: (ctx) => {
+              if (!nonZero.length) return ' 暫無資產紀錄';
+              const item = nonZero[ctx.dataIndex];
+              return ` ${item.label}: ${formatHKD(item.amountHkd, { decimals: 0 })} (${item.pct}%)`;
+            }
+          }
+        }
+      }
+    }
+  });
+
+  chartRegistry.set(canvas.id, chart);
+}
+
 export function renderNetWorthChart(canvas, months = []) {
   const Chart = getChartLib();
   if (!Chart || !canvas) return;
@@ -399,56 +456,72 @@ export function renderNetWorthChart(canvas, months = []) {
   const hasData = Array.isArray(months) && months.length > 0;
   const labels = hasData ? months.map((m) => m.ym) : ['暫無快照'];
   const netValues = hasData ? months.map((m) => m.netWorth) : [0];
-  const cashValues = hasData ? months.map((m) => m.cash) : [0];
-  const invValues = hasData ? months.map((m) => m.investment) : [0];
-  const debtValues = hasData ? months.map((m) => -Math.abs(m.debt || 0)) : [0];
+  const cashValues = hasData ? months.map((m) => m.cash || 0) : [0];
+  const invValues = hasData ? months.map((m) => m.investment || 0) : [0];
+  const fixedOtherValues = hasData ? months.map((m) => Math.round(((m.fixed || 0) + (m.receivable || 0)) * 100) / 100) : [0];
+  const hasFixedOther = fixedOtherValues.some((v) => v > 0);
+  const debtValues = hasData ? months.map((m) => -Math.abs(m.totalDebt || m.debt || 0)) : [0];
+
+  const datasets = [
+    {
+      type: 'line',
+      label: '資產淨值',
+      data: netValues,
+      borderColor: '#10B981',
+      backgroundColor: 'rgba(16, 185, 129, 0.14)',
+      borderWidth: 2.5,
+      tension: 0.32,
+      fill: true,
+      pointRadius: 3.5,
+      pointHoverRadius: 5.5,
+      pointBackgroundColor: '#34D399',
+      pointBorderColor: themeColors.pointBorder,
+      pointBorderWidth: 1.5,
+      order: 0
+    },
+    {
+      label: '現金',
+      data: cashValues,
+      backgroundColor: 'rgba(56, 189, 248, 0.58)',
+      borderRadius: 5,
+      barPercentage: 0.6,
+      order: 1
+    },
+    {
+      label: '投資',
+      data: invValues,
+      backgroundColor: 'rgba(139, 92, 246, 0.58)',
+      borderRadius: 5,
+      barPercentage: 0.6,
+      order: 2
+    }
+  ];
+
+  if (hasFixedOther) {
+    datasets.push({
+      label: '固定／應收',
+      data: fixedOtherValues,
+      backgroundColor: 'rgba(20, 184, 166, 0.55)',
+      borderRadius: 5,
+      barPercentage: 0.6,
+      order: 3
+    });
+  }
+
+  datasets.push({
+    label: '負債',
+    data: debtValues,
+    backgroundColor: 'rgba(244, 63, 94, 0.55)',
+    borderRadius: 5,
+    barPercentage: 0.6,
+    order: 4
+  });
 
   const chart = new Chart(canvas, {
     type: 'bar',
     data: {
       labels,
-      datasets: [
-        {
-          type: 'line',
-          label: '資產淨值',
-          data: netValues,
-          borderColor: '#10B981',
-          backgroundColor: 'rgba(16, 185, 129, 0.14)',
-          borderWidth: 2.5,
-          tension: 0.32,
-          fill: true,
-          pointRadius: 3.5,
-          pointHoverRadius: 5.5,
-          pointBackgroundColor: '#34D399',
-          pointBorderColor: themeColors.pointBorder,
-          pointBorderWidth: 1.5,
-          order: 0
-        },
-        {
-          label: '現金',
-          data: cashValues,
-          backgroundColor: 'rgba(56, 189, 248, 0.58)',
-          borderRadius: 5,
-          barPercentage: 0.58,
-          order: 1
-        },
-        {
-          label: '投資',
-          data: invValues,
-          backgroundColor: 'rgba(139, 92, 246, 0.58)',
-          borderRadius: 5,
-          barPercentage: 0.58,
-          order: 2
-        },
-        {
-          label: '負債',
-          data: debtValues,
-          backgroundColor: 'rgba(244, 63, 94, 0.55)',
-          borderRadius: 5,
-          barPercentage: 0.58,
-          order: 3
-        }
-      ]
+      datasets
     },
     options: {
       responsive: true,
@@ -482,7 +555,7 @@ export function renderNetWorthChart(canvas, months = []) {
         tooltip: {
           ...TOOLTIP_STYLE,
           callbacks: {
-            label: (c) => ` ${c.dataset.label}: ${formatHKD(c.raw, { signed: c.raw < 0 })}`
+            label: (c) => ` ${c.dataset.label}: ${formatHKD(c.raw, { signed: c.raw < 0, decimals: 0 })}`
           }
         }
       }

@@ -2686,7 +2686,12 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25);
   flex-shrink: 0;
 }
+.subnav-dot-emerald {
+  background: #10b981;
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.25);
+}
 .view-subnav-btn.active .subnav-dot { background: #fde68a; }
+.view-subnav-btn.active .subnav-dot-emerald { background: #a7f3d0; }
 
 .data-safety-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-top: 16px; }
 .data-safety-grid section { border: 1px solid var(--border-subtle); border-radius: 16px; padding: 16px; display: flex; flex-direction: column; gap: 12px; align-items: stretch; }
@@ -2715,6 +2720,7 @@ body.privacy-mode .insight-item,
 body.privacy-mode .insight-card .collapsible-summary,
 body.privacy-mode .insight-text,
 body.privacy-mode .net-worth-private,
+body.privacy-mode .ibkr-private,
 body.privacy-mode .copilot-private { filter: blur(7px); user-select: none; }
 .privacy-blur-overlay { position: fixed; inset: 0; z-index: 10000; display: none; place-items: center; background: rgba(2, 6, 23, 0.72); backdrop-filter: blur(22px); color: white; font-weight: 800; font-size: 24px; }
 .privacy-blur-overlay.open { display: grid; }
@@ -3426,4 +3432,460 @@ body.privacy-mode .merchant-private-name { filter: blur(7px); user-select: none;
   .copilot-row { flex-direction: column; align-items: stretch; }
   .net-worth-kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); min-width: 0; width: 100%; }
   .nw-editor-row { grid-template-columns: minmax(0, 1fr) 80px minmax(0, 0.9fr) 30px; gap: 4px; }
+  .analytics-subnav { gap: 4px; padding: 4px; }
+  .analytics-subnav .view-subnav-btn {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 7px 6px;
+    font-size: 12px;
+    gap: 4px;
+  }
 }
+
+/* ==================== Balance Sheet & IBKR Portfolio (Phase 1 & 2) ==================== */
+
+.overview-nw-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 18px;
+  margin-bottom: 14px;
+}
+.overview-nw-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.overview-nw-cycle-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.overview-nw-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+.overview-nw-hint {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+.overview-nw-amount {
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+.overview-nw-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+@media (max-width: 480px) {
+  .overview-nw-card { padding: 13px 15px; gap: 10px; }
+  .overview-nw-amount { font-size: 21px; }
+}
+
+.wealth-hero-card {
+  margin-bottom: 16px;
+}
+.wealth-hero-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.wealth-hero-cycle-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wealth-hero-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+.wealth-hero-val {
+  font-size: 32px;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  line-height: 1.12;
+}
+.wealth-hero-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wealth-hero-sub {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.wealth-overlap-warn {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--text-amber, #FBBF24);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.wealth-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+.wealth-kpi-box {
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated, rgba(255, 255, 255, 0.02));
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.wealth-kpi-box span { font-size: 11.5px; color: var(--text-muted); }
+.wealth-kpi-box strong { font-size: 15px; font-weight: 800; }
+.wealth-kpi-box small { font-size: 11px; color: var(--text-muted); }
+
+.wealth-allocation-layout {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 20px;
+  align-items: center;
+}
+.wealth-donut-wrap {
+  width: 190px;
+  height: 190px;
+  margin: 0 auto;
+}
+.wealth-alloc-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+}
+.wealth-alloc-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wealth-alloc-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+.wealth-alloc-track { height: 6px; }
+.wealth-alloc-target {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.wealth-drift-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.wealth-drift-badge.neutral { background: rgba(16, 185, 129, 0.14); color: #34D399; }
+.wealth-drift-badge.over { background: rgba(245, 158, 11, 0.15); color: #FBBF24; }
+.wealth-drift-badge.under { background: rgba(56, 189, 248, 0.15); color: #38BDF8; }
+
+.wealth-linkage-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.wealth-linkage-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated, rgba(255, 255, 255, 0.02));
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.wealth-linkage-chip input { margin: 0; accent-color: #6366F1; }
+
+.wealth-statement-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.wealth-side-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.wealth-side-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 800;
+  padding: 2px 4px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.wealth-group-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: 13px;
+  padding: 11px 12px;
+  background: var(--bg-elevated, rgba(255, 255, 255, 0.02));
+}
+.wealth-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.wealth-group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 700;
+  min-width: 0;
+}
+.wealth-group-pct {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.wealth-items-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+}
+.wealth-item-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.wealth-item-main { min-width: 0; flex: 1; }
+.wealth-item-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.8px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.wealth-item-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+.wealth-item-val {
+  font-size: 13px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.wealth-item-val.negative { color: var(--text-rose); }
+.wealth-src-badge {
+  font-size: 10.5px !important;
+  padding: 1px 7px !important;
+}
+.wealth-group-empty {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.ibkr-holdings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+.ibkr-holding-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated, rgba(255, 255, 255, 0.02));
+}
+.ibkr-holding-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ibkr-holding-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+}
+.ibkr-holding-sub { font-size: 11.5px; color: var(--text-muted); }
+.ibkr-holding-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.ibkr-holding-right strong { font-size: 14px; }
+.ibkr-holding-right small { font-size: 11.5px; color: var(--text-muted); }
+.ibkr-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.nw-ibkr-tip {
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  background: rgba(99, 102, 241, 0.12);
+  color: var(--text-secondary);
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+.nw-4col-kpis {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.nw-editor-row-v2 {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated, rgba(255, 255, 255, 0.02));
+}
+.nw-editor-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 34px;
+  gap: 6px;
+  align-items: center;
+}
+.nw-editor-bottom {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) 92px minmax(0, 1fr);
+  gap: 6px;
+}
+.nw-fx-hint {
+  font-size: 11.5px;
+  color: var(--text-sky, #38BDF8);
+}
+.bs-modal-section {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.bs-modal-section:last-child { border-bottom: none; padding-bottom: 2px; }
+.bs-modal-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.bs-modal-section-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--text-primary);
+  margin-bottom: 6px;
+}
+.bs-modal-desc {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.settings-wealth-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Light theme overrides */
+html[data-theme="light"] .wealth-overlap-warn { color: #92400e; background: rgba(245, 158, 11, 0.14); }
+html[data-theme="light"] .wealth-drift-badge.neutral { color: #047857; background: rgba(16, 185, 129, 0.16); }
+html[data-theme="light"] .wealth-drift-badge.over { color: #b45309; background: rgba(245, 158, 11, 0.16); }
+html[data-theme="light"] .wealth-drift-badge.under { color: #0369a1; background: rgba(14, 165, 233, 0.16); }
+html[data-theme="light"] .nw-fx-hint { color: #0284c7; }
+html[data-theme="light"] .wealth-kpi-box,
+html[data-theme="light"] .wealth-group-card,
+html[data-theme="light"] .ibkr-holding-row,
+html[data-theme="light"] .nw-editor-row-v2,
+html[data-theme="light"] .wealth-linkage-chip {
+  background: #f8fafc;
+}
+
+@media (max-width: 760px) {
+  .wealth-allocation-layout { grid-template-columns: 1fr; gap: 14px; }
+  .wealth-statement-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .wealth-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .nw-4col-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .wealth-hero-val { font-size: 27px; }
+  .nw-editor-bottom {
+    grid-template-columns: 94px minmax(0, 1fr);
+    gap: 6px;
+  }
+  .nw-editor-bottom .nw-kind-select {
+    grid-column: 1 / -1;
+  }
+  .nw-editor-bottom .nw-cur-select,
+  .nw-editor-bottom .nw-bal-input {
+    padding-inline: 8px;
+  }
+}
+
+

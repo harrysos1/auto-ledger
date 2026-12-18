@@ -292,24 +292,77 @@ export function buildDemoLedger(referenceDate = new Date()) {
   ];
 
   const nwMonths = [
-    { ym: ym5, cash: 132000, deposit: 95000, invest: 245000, debt: 8400 },
-    { ym: ym4, cash: 138500, deposit: 95000, invest: 256000, debt: 9200 },
-    { ym: ym3, cash: 141200, deposit: 100000, invest: 264500, debt: 7800 },
-    { ym: ym2, cash: 149000, deposit: 100000, invest: 279000, debt: 8900 },
-    { ym: ym1, cash: 154600, deposit: 105000, invest: 291200, debt: 7600 },
-    { ym: ym0, cash: 162400, deposit: 105000, invest: 304800, debt: 6950 }
+    { ym: ym5, cash: 112000, usdCash: 10000, mpf: 84000, cardDebt: 8400, loanDebt: 32000, ibkrNavUsd: 29800 },
+    { ym: ym4, cash: 118500, usdCash: 10500, mpf: 86500, cardDebt: 9200, loanDebt: 29000, ibkrNavUsd: 31200 },
+    { ym: ym3, cash: 121200, usdCash: 11000, mpf: 88800, cardDebt: 7800, loanDebt: 26000, ibkrNavUsd: 33400 },
+    { ym: ym2, cash: 129000, usdCash: 11500, mpf: 91200, cardDebt: 8900, loanDebt: 23000, ibkrNavUsd: 35800 },
+    { ym: ym1, cash: 134600, usdCash: 12000, mpf: 93800, cardDebt: 7600, loanDebt: 20000, ibkrNavUsd: 37400 },
+    { ym: ym0, cash: 142400, usdCash: 12000, mpf: 96500, cardDebt: 6950, loanDebt: 17000, ibkrNavUsd: 39200 }
   ];
+  const demoUsdRate = 7.78;
   const netWorthSnapshots = [];
   nwMonths.forEach((m) => {
     const snapDate = clampDay(m.ym, Math.min(curDay, 28));
     const ts = `${snapDate}T21:00:00+08:00`;
     netWorthSnapshots.push(
-      { id: `nw_${m.ym}_cash`, ym: m.ym, date: snapDate, account_name: 'HSBC 儲蓄戶口', kind: 'cash', balance_hkd: m.cash, note: '', updated_at: ts },
-      { id: `nw_${m.ym}_dep`, ym: m.ym, date: snapDate, account_name: '定期存款 / 貨幣基金', kind: 'cash', balance_hkd: m.deposit, note: '', updated_at: ts },
-      { id: `nw_${m.ym}_inv`, ym: m.ym, date: snapDate, account_name: '港美股 & ETF 組合', kind: 'investment', balance_hkd: m.invest, note: '', updated_at: ts },
-      { id: `nw_${m.ym}_debt`, ym: m.ym, date: snapDate, account_name: '信用卡未找數餘額', kind: 'debt', balance_hkd: m.debt, note: '', updated_at: ts }
+      { id: `nw_${m.ym}_cash`, ym: m.ym, date: snapDate, account_name: 'HSBC 儲蓄戶口', kind: 'cash', currency: 'HKD', amount_orig: m.cash, fx_rate: 1, balance_hkd: m.cash, source: 'manual', note: '', updated_at: ts },
+      { id: `nw_${m.ym}_usd`, ym: m.ym, date: snapDate, account_name: '美元定期存款', kind: 'cash', currency: 'USD', amount_orig: m.usdCash, fx_rate: demoUsdRate, balance_hkd: Math.round(m.usdCash * demoUsdRate * 100) / 100, source: 'manual', note: '3 個月高息定存', updated_at: ts },
+      { id: `nw_${m.ym}_mpf`, ym: m.ym, date: snapDate, account_name: '強積金 MPF', kind: 'fixed', currency: 'HKD', amount_orig: m.mpf, fx_rate: 1, balance_hkd: m.mpf, source: 'manual', note: '', updated_at: ts },
+      { id: `nw_${m.ym}_card`, ym: m.ym, date: snapDate, account_name: '信用卡未找數結欠', kind: 'credit_card', currency: 'HKD', amount_orig: m.cardDebt, fx_rate: 1, balance_hkd: m.cardDebt, source: 'manual', note: '', updated_at: ts },
+      { id: `nw_${m.ym}_loan`, ym: m.ym, date: snapDate, account_name: '低息私人分期', kind: 'loan', currency: 'HKD', amount_orig: m.loanDebt, fx_rate: 1, balance_hkd: m.loanDebt, source: 'manual', note: '', updated_at: ts }
     );
   });
+
+  const demoIbkrHoldings = [
+    { symbol: 'SGOV', exchange: 'US ETF', shares: 220, priceUsd: 100.55, marketValueUsd: 22121.0, marketValueHkd: Math.round(22121.0 * demoUsdRate * 100) / 100, weightPct: 57.5 },
+    { symbol: 'VGSH', exchange: 'US ETF', shares: 185, priceUsd: 57.48, marketValueUsd: 10633.8, marketValueHkd: Math.round(10633.8 * demoUsdRate * 100) / 100, weightPct: 27.7 },
+    { symbol: 'SPYL', exchange: 'LSEETF', shares: 310, priceUsd: 18.35, marketValueUsd: 5688.5, marketValueHkd: Math.round(5688.5 * demoUsdRate * 100) / 100, weightPct: 14.8 }
+  ];
+  const demoHoldingsUsd = 38443.3;
+  const demoCashUsd = 510.2;
+  const demoCashHkd = 1860;
+  const demoNavUsd = Math.round((demoHoldingsUsd + demoCashUsd + demoCashHkd / demoUsdRate) * 100) / 100;
+  const demoNavHkd = Math.round(demoNavUsd * demoUsdRate * 100) / 100;
+  const demoContribUsd = 37200;
+  const demoPnlUsd = Math.round((demoNavUsd - demoContribUsd) * 100) / 100;
+
+  const ibkrPortfolio = {
+    source: 'ibkr_sheet',
+    syncedAt: isoMinutesAgo(18),
+    usdToHkd: demoUsdRate,
+    navUsd: demoNavUsd,
+    navHkd: demoNavHkd,
+    holdingsValueUsd: demoHoldingsUsd,
+    holdingsValueHkd: Math.round(demoHoldingsUsd * demoUsdRate * 100) / 100,
+    cashUsd: demoCashUsd,
+    cashUsdHkd: Math.round(demoCashUsd * demoUsdRate * 100) / 100,
+    cashHkd: demoCashHkd,
+    totalCashHkd: Math.round((demoCashUsd * demoUsdRate + demoCashHkd) * 100) / 100,
+    netContributionUsd: demoContribUsd,
+    netContributionHkd: Math.round(demoContribUsd * demoUsdRate * 100) / 100,
+    unrealizedPnlUsd: demoPnlUsd,
+    unrealizedPnlHkd: Math.round(demoPnlUsd * demoUsdRate * 100) / 100,
+    unrealizedReturnPct: Math.round((demoPnlUsd / demoContribUsd) * 10000) / 100,
+    holdings: demoIbkrHoldings,
+    monthlyNav: nwMonths.slice(0, 5).map((m, idx) => ({
+      ym: m.ym,
+      netContributionUsd: 28500 + idx * 2100,
+      navUsd: m.ibkrNavUsd,
+      navHkd: Math.round(m.ibkrNavUsd * demoUsdRate * 100) / 100
+    }))
+  };
+
+  const balanceSheetConfig = {
+    includePendingAA: false,
+    includeUnpaidStatements: false,
+    includeIbkrPortfolio: true,
+    targetAllocation: {
+      cash: 35,
+      investment: 50,
+      fixed: 15,
+      receivable: 0
+    }
+  };
 
   return {
     transactions: tx.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)),
@@ -323,6 +376,9 @@ export function buildDemoLedger(referenceDate = new Date()) {
     categories: structuredClone(DEFAULT_CATEGORIES),
     statements: [],
     netWorthSnapshots,
+    balanceSheetConfig,
+    ibkrPortfolio,
+    ibkrSheetId: 'demo-ibkr-sheet',
     savedViews: [
       { id: 'demo_view_review', name: '待核對', filters: { scope: 'all', onlyReview: true, showTransfers: true } },
       { id: 'demo_view_large', name: '大額消費', filters: { scope: 'all', type: 'expense', minAmountHkd: 1000, showTransfers: false } }

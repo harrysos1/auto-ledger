@@ -21,10 +21,13 @@ import {
   validateBackupPayload
 } from './parser-core.js';
 import {
+  extractGoogleSheetId,
   formatLinkedAllocations,
   isGenericPlaceholderMerchant,
   maxRecurringYearMonth,
   mergeRecurringDefinitions,
+  normalizeBalanceSheetConfig,
+  normalizeBalanceSheetKind,
   normalizeTagsString,
   normalizeTaxReserveConfig,
   parseLinkedAllocations,
@@ -316,6 +319,11 @@ function loadDemoState() {
         lastGmailSync: parsed.lastGmailSync || freshForMigration.lastGmailSync,
         statements: Array.isArray(parsed.statements) ? parsed.statements : freshForMigration.statements,
         netWorthSnapshots: Array.isArray(parsed.netWorthSnapshots) ? parsed.netWorthSnapshots : freshForMigration.netWorthSnapshots,
+        balanceSheetConfig: parsed.balanceSheetConfig && typeof parsed.balanceSheetConfig === 'object'
+          ? normalizeBalanceSheetConfig(parsed.balanceSheetConfig)
+          : freshForMigration.balanceSheetConfig,
+        ibkrPortfolio: parsed.ibkrPortfolio !== undefined ? parsed.ibkrPortfolio : freshForMigration.ibkrPortfolio,
+        ibkrSheetId: String(parsed.ibkrSheetId || freshForMigration.ibkrSheetId || ''),
         savedViews: Array.isArray(parsed.savedViews) ? parsed.savedViews : freshForMigration.savedViews,
         lastBackupAt: parsed.lastBackupAt || freshForMigration.lastBackupAt || '',
         monthCloseChecks: parsed.monthCloseChecks && typeof parsed.monthCloseChecks === 'object' ? parsed.monthCloseChecks : {},
@@ -459,7 +467,8 @@ function demoBackupData(demo) {
       defaultTripTag: demo.defaultTripTag || '',
       taxReserve: demo.taxReserve,
       notifications: demo.notifications,
-      monthCloseChecks: demo.monthCloseChecks || {}
+      monthCloseChecks: demo.monthCloseChecks || {},
+      balanceSheetConfig: normalizeBalanceSheetConfig(demo.balanceSheetConfig)
     }
   };
 }
@@ -472,7 +481,7 @@ function demoRestoreKey(collection, item) {
   if (collection === 'merchantRules') return item.id ? `id:${item.id}` : item.pattern ? `pattern:${String(item.pattern).toLowerCase()}` : '';
   if (collection === 'netWorthSnapshots') {
     if (item.id) return `id:${item.id}`;
-    if (item.ym && item.account_name) return `nw:${item.ym}:${String(item.account_name).trim().toLowerCase()}:${item.kind || 'cash'}`;
+    if (item.ym && item.account_name) return `nw:${item.ym}:${String(item.account_name).trim().toLowerCase()}:${normalizeBalanceSheetKind(item.kind)}`;
     return '';
   }
   if (item.id) return `id:${item.id}`;
@@ -573,6 +582,9 @@ function normalizeLiveBootstrapState(raw, { savedViews } = {}) {
     automationHealth: data.automationHealth || null,
     statements: Array.isArray(data.statements) ? data.statements : [],
     netWorthSnapshots: Array.isArray(data.netWorthSnapshots) ? data.netWorthSnapshots : [],
+    balanceSheetConfig: normalizeBalanceSheetConfig(data.balanceSheetConfig),
+    ibkrPortfolio: data.ibkrPortfolio && typeof data.ibkrPortfolio === 'object' ? data.ibkrPortfolio : null,
+    ibkrSheetId: String(data.ibkrSheetId || ''),
     lastBackupAt: data.lastBackupAt || '',
     savedViews: Array.isArray(savedViews) ? savedViews : (Array.isArray(data.savedViews) ? data.savedViews : loadSavedViewsLocal()),
     monthCloseChecks: data.monthCloseChecks && typeof data.monthCloseChecks === 'object' ? data.monthCloseChecks : {},
@@ -1708,7 +1720,8 @@ export const LedgerApi = {
           defaultTripTag: demo.defaultTripTag || '',
           taxReserve: demo.taxReserve,
           notifications: demo.notifications,
-          monthCloseChecks: demo.monthCloseChecks || {}
+          monthCloseChecks: demo.monthCloseChecks || {},
+          balanceSheetConfig: normalizeBalanceSheetConfig(demo.balanceSheetConfig)
         }
       }, {
         includeTrash: options.includeTrash !== false,
@@ -1828,6 +1841,9 @@ export const LedgerApi = {
         const settings = incoming.settings || {};
         if (settings.defaultTripTag !== undefined) demo.defaultTripTag = normalizeTagsString(settings.defaultTripTag || '');
         if (settings.taxReserve !== undefined) demo.taxReserve = normalizeTaxReserveConfig(settings.taxReserve);
+        if (settings.balanceSheetConfig && typeof settings.balanceSheetConfig === 'object') {
+          demo.balanceSheetConfig = normalizeBalanceSheetConfig(settings.balanceSheetConfig);
+        }
         if (settings.monthCloseChecks) {
           demo.monthCloseChecks = mode === 'replace'
             ? structuredClone(settings.monthCloseChecks)
@@ -2163,16 +2179,37 @@ export const LedgerApi = {
     const cfg = getStoredConfig();
     const targetYm = String(payload.ym || formatHktDate(new Date()).slice(0, 7)).slice(0, 7);
     const targetDate = String(payload.date || formatHktDate(new Date())).slice(0, 10);
+    const defaultFx = getDefaultFxRates();
     const normalizeEntry = (entry, idx) => {
-      const rawKind = String(entry?.kind || 'cash').trim().toLowerCase();
-      const kind = ['cash', 'investment', 'debt'].includes(rawKind) ? rawKind : 'cash';
+      const kind = normalizeBalanceSheetKind(entry?.kind);
+      const currency = String(entry?.currency || 'HKD').trim().toUpperCase() || 'HKD';
+      let fxRate = Number(entry?.fx_rate) > 0
+        ? Number(entry.fx_rate)
+        : (currency === 'HKD' ? 1 : (defaultFx[currency] || 1));
+      const hasBal = entry?.balance_hkd !== undefined && entry?.balance_hkd !== '' && !Number.isNaN(Number(entry.balance_hkd));
+      const hasOrig = entry?.amount_orig !== undefined && entry?.amount_orig !== '' && !Number.isNaN(Number(entry.amount_orig));
+      let bal = hasBal ? Math.max(0, Math.round(Number(entry.balance_hkd) * 100) / 100) : 0;
+      let amountOrig = hasOrig ? Math.max(0, Math.round(Number(entry.amount_orig) * 100) / 100) : 0;
+      if (currency === 'HKD') {
+        if (!hasBal && hasOrig) bal = amountOrig;
+        amountOrig = bal;
+        fxRate = 1;
+      } else if (hasOrig && amountOrig > 0) {
+        bal = Math.round(amountOrig * fxRate * 100) / 100;
+      } else if (hasBal && bal > 0) {
+        amountOrig = fxRate > 0 ? Math.round((bal / fxRate) * 100) / 100 : bal;
+      }
       return {
         id: String(entry?.id || `nw_${targetYm}_${idx + 1}_${Date.now().toString(36)}`).trim(),
         ym: targetYm,
         date: targetDate,
         account_name: String(entry?.account_name || '').trim().slice(0, 80),
         kind,
-        balance_hkd: Math.max(0, Math.round((Number(entry?.balance_hkd) || 0) * 100) / 100),
+        currency,
+        amount_orig: amountOrig,
+        fx_rate: Math.round(fxRate * 10000) / 10000,
+        balance_hkd: bal,
+        source: String(entry?.source || 'manual').trim().slice(0, 32),
         note: String(entry?.note || '').trim().slice(0, 200),
         updated_at: demoNowIso()
       };
@@ -2201,6 +2238,75 @@ export const LedgerApi = {
     const nextList = Array.isArray(res.netWorthSnapshots) ? res.netWorthSnapshots : [];
     patchLiveCache((cache) => { cache.netWorthSnapshots = nextList; });
     return { ok: true, netWorthSnapshots: nextList };
+  },
+
+  async saveBalanceSheetConfig(payload = {}) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const nextCfg = normalizeBalanceSheetConfig(payload.balanceSheetConfig || payload.config || payload);
+      demo.balanceSheetConfig = nextCfg;
+      if (payload.ibkrSheetId !== undefined || payload.sheetUrl !== undefined || payload.sheetId !== undefined) {
+        const raw = payload.ibkrSheetId !== undefined ? payload.ibkrSheetId : (payload.sheetUrl !== undefined ? payload.sheetUrl : payload.sheetId);
+        const rawStr = String(raw || '').trim();
+        if (!rawStr) {
+          demo.ibkrSheetId = '';
+          demo.ibkrPortfolio = null;
+        } else if (rawStr === 'demo-ibkr-sheet') {
+          demo.ibkrSheetId = 'demo-ibkr-sheet';
+        } else {
+          const extracted = extractGoogleSheetId(rawStr);
+          if (!extracted) throw new Error('Google Sheet 連結或 ID 格式無效');
+          demo.ibkrSheetId = extracted;
+        }
+      }
+      saveDemoState(demo);
+      return {
+        ok: true,
+        balanceSheetConfig: demo.balanceSheetConfig,
+        ibkrSheetId: demo.ibkrSheetId || '',
+        ibkrPortfolio: demo.ibkrPortfolio || null
+      };
+    }
+    const res = await callGasApi('saveBalanceSheetConfig', payload);
+    patchLiveCache((cache) => {
+      cache.balanceSheetConfig = normalizeBalanceSheetConfig(res.balanceSheetConfig);
+      if (res.ibkrSheetId !== undefined) cache.ibkrSheetId = String(res.ibkrSheetId || '');
+      if (res.ibkrPortfolio !== undefined) cache.ibkrPortfolio = res.ibkrPortfolio || null;
+    });
+    return res;
+  },
+
+  async syncIbkrPortfolio(payload = {}) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const raw = payload.sheetId || payload.sheetUrl || payload.ibkrSheetId || demo.ibkrSheetId || 'demo-ibkr-sheet';
+      const rawStr = String(raw || '').trim();
+      if (!rawStr) throw new Error('請先填寫 IBKR Google Sheet 連結或 ID');
+      if (rawStr !== 'demo-ibkr-sheet') {
+        const extracted = extractGoogleSheetId(rawStr);
+        if (!extracted) throw new Error('Google Sheet 連結或 ID 格式無效');
+        demo.ibkrSheetId = extracted;
+      } else {
+        demo.ibkrSheetId = 'demo-ibkr-sheet';
+      }
+      if (!demo.ibkrPortfolio) {
+        demo.ibkrPortfolio = buildDemoLedger(new Date()).ibkrPortfolio;
+      }
+      demo.ibkrPortfolio = {
+        ...demo.ibkrPortfolio,
+        syncedAt: demoNowIso()
+      };
+      saveDemoState(demo);
+      return { ok: true, ibkrPortfolio: demo.ibkrPortfolio, ibkrSheetId: demo.ibkrSheetId };
+    }
+    const res = await callGasApi('syncIbkrPortfolio', payload);
+    patchLiveCache((cache) => {
+      cache.ibkrPortfolio = res.ibkrPortfolio || null;
+      if (res.ibkrSheetId !== undefined) cache.ibkrSheetId = String(res.ibkrSheetId || '');
+    });
+    return res;
   },
 
   getOutbox() {

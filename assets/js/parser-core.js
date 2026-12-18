@@ -69,7 +69,14 @@ import {
   detectRecurringCandidates,
   detectSubscriptionPriceChanges,
   findUnconfiguredCardPaymentMethods,
-  computeNetWorthSeries
+  BALANCE_SHEET_GROUPS,
+  normalizeBalanceSheetKind,
+  isLiabilityKind,
+  normalizeBalanceSheetConfig,
+  extractGoogleSheetId,
+  parseIbkrSheetData,
+  computeNetWorthSeries,
+  computeBalanceSheet
 } from './shared-core.js';
 
 export {
@@ -142,7 +149,14 @@ export {
   detectRecurringCandidates,
   detectSubscriptionPriceChanges,
   findUnconfiguredCardPaymentMethods,
-  computeNetWorthSeries
+  BALANCE_SHEET_GROUPS,
+  normalizeBalanceSheetKind,
+  isLiabilityKind,
+  normalizeBalanceSheetConfig,
+  extractGoogleSheetId,
+  parseIbkrSheetData,
+  computeNetWorthSeries,
+  computeBalanceSheet
 };
 
 /**

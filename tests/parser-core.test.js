@@ -73,7 +73,14 @@ import {
   detectRecurringCandidates,
   detectSubscriptionPriceChanges,
   findUnconfiguredCardPaymentMethods,
-  computeNetWorthSeries
+  BALANCE_SHEET_GROUPS,
+  normalizeBalanceSheetKind,
+  isLiabilityKind,
+  normalizeBalanceSheetConfig,
+  extractGoogleSheetId,
+  parseIbkrSheetData,
+  computeNetWorthSeries,
+  computeBalanceSheet
 } from '../assets/js/parser-core.js';
 import {
   DEFAULT_CATEGORIES,
@@ -2432,6 +2439,194 @@ await asyncTest('Phase 2: Demo LedgerApi.saveNetWorthSnapshot replaces target mo
     const series = computeNetWorthSeries(res.netWorthSnapshots);
     const decMonth = series.months.find((m) => m.ym === '2026-12');
     assertEqual(decMonth.netWorth, 190000);
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else delete globalThis.localStorage;
+  }
+});
+
+test('Balance Sheet: 6 kinds, legacy debt mapping, multi-currency conversion, and Sheet ID extraction', () => {
+  assertEqual(BALANCE_SHEET_GROUPS.length, 6);
+  assertEqual(normalizeBalanceSheetKind('debt'), 'loan');
+  assertEqual(normalizeBalanceSheetKind('credit_card'), 'credit_card');
+  assertEqual(normalizeBalanceSheetKind('fixed'), 'fixed');
+  assertEqual(normalizeBalanceSheetKind('receivable'), 'receivable');
+  assertEqual(normalizeBalanceSheetKind('unknown_x'), 'cash');
+  assertTrue(isLiabilityKind('debt'));
+  assertTrue(isLiabilityKind('credit_card'));
+  assertTrue(isLiabilityKind('loan'));
+  assertEqual(isLiabilityKind('fixed'), false);
+
+  assertEqual(
+    extractGoogleSheetId('https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/edit#gid=0'),
+    '1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'
+  );
+  assertEqual(extractGoogleSheetId('1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'), '1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789');
+  assertEqual(extractGoogleSheetId('https://example.com/not-a-sheet'), '');
+
+  const series = computeNetWorthSeries([
+    { id: '1', ym: '2026-12', date: '2026-12-17', account_name: 'USD 定存', kind: 'cash', currency: 'USD', amount_orig: 1000, fx_rate: 7.8 },
+    { id: '2', ym: '2026-12', date: '2026-12-17', account_name: 'MPF', kind: 'fixed', currency: 'HKD', balance_hkd: 50000 },
+    { id: '3', ym: '2026-12', date: '2026-12-17', account_name: 'Card', kind: 'credit_card', currency: 'HKD', balance_hkd: 4000 },
+    { id: '4', ym: '2026-12', date: '2026-12-17', account_name: 'Loan', kind: 'debt', currency: 'HKD', balance_hkd: 10000 }
+  ]);
+  assertEqual(series.latest.cash, 7800);
+  assertEqual(series.latest.fixed, 50000);
+  assertEqual(series.latest.credit_card, 4000);
+  assertEqual(series.latest.loan, 10000);
+  assertEqual(series.latest.totalAssets, 57800);
+  assertEqual(series.latest.totalDebt, 14000);
+  assertEqual(series.latest.netWorth, 43800);
+});
+
+test('IBKR Sheet Parser: extracts active ETFs, excludes 0-share rows, parses cash, FX, and monthly NAV', () => {
+  const baselineRows = [
+    ['項目名稱', '基準數值', '幣別'],
+    ['參考匯率 (USD/HKD)', 7.8, '匯率']
+  ];
+  const dashboardRows = [
+    ['總資產淨值 NAV (USD)', '', '', '總資產淨值 NAV (HKD)', '', '', '持倉總市值 (USD)', '', '', '累計淨投入本金 (USD)'],
+    [25500, '', '', 198900, '', '', 25000, '', '', 24000],
+    ['推算 USD 現金結餘', '', '', '推算 HKD 現金結餘', '', '', '總未實現盈虧 (USD)', '', '', '總未實現回報率 (%)'],
+    [400, '', '', 780, '', '', 1500, '', '', 0.0625],
+    ['代碼', '交易所/類型', '期初股數', '累計買入股數', '累計賣出股數', '當前持有股數', '手動現價 (USD)', '參考現價 (USD)', '當前市值 (USD)', '實際佔比 (%)'],
+    ['SGOV', 'US ETF', 0, 150, 0, 150, 100, 100, 15000, 0.6],
+    ['SPYL', 'LSEETF', 0, 500, 0, 500, 20, 20, 10000, 0.4],
+    ['MCHI', 'US ETF', 0, 100, 100, 0, 50, 50, 0, 0],
+    ['合計 / 總體狀態', '3 檔標的', 0, 750, 100, 650, '-', '-', 25000, 1]
+  ];
+  const monthlyRows = [
+    ['月份', '累計淨投入本金 (USD)', '月底資產淨值 NAV (USD)'],
+    ['2026-10', 20000, 20400],
+    ['2026-11', 24000, 25100]
+  ];
+  const parsed = parseIbkrSheetData(dashboardRows, monthlyRows, baselineRows, '2026-12-17T10:00:00+08:00');
+  assertEqual(parsed.usdToHkd, 7.8);
+  assertEqual(parsed.navUsd, 25500);
+  assertEqual(parsed.navHkd, 198900);
+  assertEqual(parsed.holdingsValueHkd, 195000);
+  assertEqual(parsed.cashUsd, 400);
+  assertEqual(parsed.cashHkd, 780);
+  assertEqual(parsed.unrealizedPnlUsd, 1500);
+  assertEqual(parsed.unrealizedReturnPct, 6.25);
+  assertEqual(parsed.holdings.length, 2);
+  assertEqual(parsed.holdings[0].symbol, 'SGOV');
+  assertEqual(parsed.holdings[0].weightPct, 60);
+  assertEqual(parsed.holdings[1].symbol, 'SPYL');
+  assertEqual(parsed.monthlyNav.length, 2);
+  assertEqual(parsed.monthlyNav[1].ym, '2026-11');
+  assertEqual(parsed.monthlyNav[1].navHkd, 195780);
+});
+
+test('computeBalanceSheet: merges IBKR, target allocation drift, AA/statement toggles, and >8 items collapse', () => {
+  const snapshots = [
+    { id: 's1', ym: '2026-12', date: '2026-12-17', account_name: '現金A', kind: 'cash', balance_hkd: 40000 },
+    { id: 's2', ym: '2026-12', date: '2026-12-17', account_name: '現金B', kind: 'cash', balance_hkd: 10000 },
+    { id: 's3', ym: '2026-12', date: '2026-12-17', account_name: '現金C', kind: 'cash', balance_hkd: 5000 },
+    { id: 's4', ym: '2026-12', date: '2026-12-17', account_name: '現金D', kind: 'cash', balance_hkd: 4000 },
+    { id: 's5', ym: '2026-12', date: '2026-12-17', account_name: '現金E', kind: 'cash', balance_hkd: 3000 },
+    { id: 's6', ym: '2026-12', date: '2026-12-17', account_name: '現金F', kind: 'cash', balance_hkd: 2000 },
+    { id: 's7', ym: '2026-12', date: '2026-12-17', account_name: 'MPF', kind: 'fixed', balance_hkd: 36000 },
+    { id: 's8', ym: '2026-12', date: '2026-12-17', account_name: 'IBKR 舊紀錄', kind: 'investment', balance_hkd: 1000 },
+    { id: 's9', ym: '2026-12', date: '2026-12-17', account_name: '分期', kind: 'loan', balance_hkd: 20000 }
+  ];
+  const ibkrPortfolio = {
+    usdToHkd: 7.8,
+    navUsd: 13000,
+    navHkd: 101400,
+    holdingsValueUsd: 12000,
+    holdingsValueHkd: 93600,
+    cashUsd: 1000,
+    cashUsdHkd: 7800,
+    cashHkd: 0,
+    totalCashHkd: 7800,
+    holdings: [
+      { symbol: 'SGOV', exchange: 'US ETF', shares: 100, priceUsd: 100, marketValueUsd: 10000, marketValueHkd: 78000, weightPct: 83.3 },
+      { symbol: 'VGSH', exchange: 'US ETF', shares: 35, priceUsd: 57.14, marketValueUsd: 2000, marketValueHkd: 15600, weightPct: 16.7 }
+    ],
+    monthlyNav: [{ ym: '2026-11', netContributionUsd: 12000, navUsd: 12500, navHkd: 97500 }]
+  };
+  const transactions = [
+    { id: 'tx_aa', date: '2026-12-10', type: 'expense', amount_hkd: 1000, recovered_hkd: 200, split_expected_hkd: 700, split_with: 'Alex', payment_method: 'HSBC 信用卡' }
+  ];
+  const accounts = [
+    { id: 'acc_hsbc', name: 'HSBC 信用卡', type: 'credit_card', aliases: 'HSBC 信用卡', statement_day: 15, due_day: 5, active: true }
+  ];
+
+  const bsOff = computeBalanceSheet({
+    snapshots,
+    ibkrPortfolio,
+    transactions,
+    accounts,
+    statements: [],
+    referenceDate: '2026-12-17',
+    config: { includeIbkrPortfolio: true, includePendingAA: false, includeUnpaidStatements: false, targetAllocation: { cash: 40, investment: 45, fixed: 15, receivable: 0 } }
+  });
+  assertTrue(bsOff.hasPotentialIbkrOverlap);
+  assertEqual(bsOff.pendingAaPreviewHkd, 500);
+  assertEqual(bsOff.unpaidStatementsPreviewHkd, 1000);
+  assertEqual(bsOff.totalAssetsHkd, 202400);
+  assertEqual(bsOff.totalLiabilitiesHkd, 20000);
+  assertEqual(bsOff.netWorthHkd, 182400);
+  assertEqual(bsOff.allocationByItem.length, 8);
+  assertTrue(bsOff.allocationByItem[7].label.indexOf('其他資產') === 0);
+
+  const bsOn = computeBalanceSheet({
+    snapshots,
+    ibkrPortfolio,
+    transactions,
+    accounts,
+    statements: [],
+    referenceDate: '2026-12-17',
+    config: { includeIbkrPortfolio: true, includePendingAA: true, includeUnpaidStatements: true, targetAllocation: { cash: 40, investment: 45, fixed: 15, receivable: 0 } }
+  });
+  assertEqual(bsOn.totalAssetsHkd, 202900);
+  assertEqual(bsOn.totalLiabilitiesHkd, 21000);
+  assertEqual(bsOn.netWorthHkd, 181900);
+  assertTrue(bsOn.hasTargetAllocation);
+});
+
+await asyncTest('Demo LedgerApi: saveBalanceSheetConfig, syncIbkrPortfolio, and multi-currency saveNetWorthSnapshot', async () => {
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const mem = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+      removeItem: (k) => mem.delete(k)
+    }
+  });
+  try {
+    resetDemoState();
+    const cfgRes = await LedgerApi.saveBalanceSheetConfig({
+      balanceSheetConfig: {
+        includePendingAA: true,
+        includeUnpaidStatements: true,
+        includeIbkrPortfolio: true,
+        targetAllocation: { cash: 30, investment: 50, fixed: 15, receivable: 5 }
+      }
+    });
+    assertTrue(cfgRes.ok);
+    assertTrue(cfgRes.balanceSheetConfig.includePendingAA);
+    assertEqual(cfgRes.balanceSheetConfig.targetAllocation.investment, 50);
+
+    const syncRes = await LedgerApi.syncIbkrPortfolio({});
+    assertTrue(syncRes.ok);
+    assertTrue(Boolean(syncRes.ibkrPortfolio && syncRes.ibkrPortfolio.holdings.length >= 1));
+
+    const snapRes = await LedgerApi.saveNetWorthSnapshot({
+      ym: '2026-12',
+      date: '2026-12-17',
+      entries: [
+        { account_name: 'USD Cash', kind: 'cash', currency: 'USD', amount_orig: 1000, fx_rate: 7.8 },
+        { account_name: 'Visa Card', kind: 'credit_card', currency: 'HKD', amount_orig: 2000 }
+      ]
+    });
+    const dec = computeNetWorthSeries(snapRes.netWorthSnapshots).months.find((m) => m.ym === '2026-12');
+    assertEqual(dec.cash, 7800);
+    assertEqual(dec.credit_card, 2000);
+    assertEqual(dec.netWorth, 5800);
   } finally {
     if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
     else delete globalThis.localStorage;

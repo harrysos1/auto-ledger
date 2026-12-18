@@ -3614,8 +3614,344 @@ export function findUnconfiguredCardPaymentMethods(transactions, accounts, optio
   return out;
 }
 
-export function computeNetWorthSeries(snapshots) {
+export const BALANCE_SHEET_GROUPS = [
+  { id: 'cash', label: '現金／存款', shortLabel: '現金', side: 'asset', liquid: true, color: '#38BDF8' },
+  { id: 'investment', label: '投資／ETF', shortLabel: '投資', side: 'asset', liquid: true, color: '#8B5CF6' },
+  { id: 'fixed', label: '固定／退休資產', shortLabel: '固定資產', side: 'asset', liquid: false, color: '#14B8A6' },
+  { id: 'receivable', label: '應收款項', shortLabel: '應收', side: 'asset', liquid: true, color: '#F59E0B' },
+  { id: 'credit_card', label: '信用卡／短期負債', shortLabel: '信用卡', side: 'liability', liquid: false, color: '#FB7185' },
+  { id: 'loan', label: '貸款／按揭', shortLabel: '貸款', side: 'liability', liquid: false, color: '#E11D48' }
+];
+
+const BALANCE_SHEET_ITEM_PALETTE_ = [
+  '#8B5CF6', '#38BDF8', '#14B8A6', '#10B981', '#F59E0B', '#EC4899', '#6366F1', '#94A3B8'
+];
+
+export function normalizeBalanceSheetKind(kind) {
+  var raw = String(kind || 'cash').trim().toLowerCase();
+  if (raw === 'cash' || raw === 'investment' || raw === 'fixed' || raw === 'receivable' || raw === 'credit_card' || raw === 'loan') {
+    return raw;
+  }
+  if (raw === 'debt' || raw === 'mortgage') return 'loan';
+  if (raw === 'card' || raw === 'short_term_debt' || raw === 'credit') return 'credit_card';
+  if (raw === 'property' || raw === 'mpf' || raw === 'retirement' || raw === 'fixed_asset') return 'fixed';
+  if (raw === 'aa' || raw === 'receivables') return 'receivable';
+  return 'cash';
+}
+
+export function isLiabilityKind(kind) {
+  var k = normalizeBalanceSheetKind(kind);
+  return k === 'credit_card' || k === 'loan';
+}
+
+function clampAllocPct_(val) {
+  var num = Number(val);
+  if (!isFinite(num) || num <= 0) return 0;
+  return Math.min(100, Math.round(num * 10) / 10);
+}
+
+export function normalizeBalanceSheetConfig(raw) {
+  var src = raw && typeof raw === 'object' ? raw : {};
+  var target = src.targetAllocation && typeof src.targetAllocation === 'object' ? src.targetAllocation : {};
+  return {
+    includePendingAA: Boolean(src.includePendingAA),
+    includeUnpaidStatements: Boolean(src.includeUnpaidStatements),
+    includeIbkrPortfolio: src.includeIbkrPortfolio !== false,
+    targetAllocation: {
+      cash: clampAllocPct_(target.cash),
+      investment: clampAllocPct_(target.investment),
+      fixed: clampAllocPct_(target.fixed),
+      receivable: clampAllocPct_(target.receivable)
+    }
+  };
+}
+
+export function extractGoogleSheetId(input) {
+  var text = String(input || '').trim();
+  if (!text) return '';
+  var urlMatch = text.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/i);
+  if (urlMatch && urlMatch[1]) return urlMatch[1];
+  if (/^[a-zA-Z0-9-_]{20,}$/.test(text)) return text;
+  return '';
+}
+
+function parseLooseSheetNumber_(val) {
+  if (typeof val === 'number') return isFinite(val) ? val : 0;
+  var cleaned = String(val === undefined || val === null ? '' : val)
+    .replace(/HK\$|US\$|\$|,|%|\s+/gi, '');
+  var parsed = parseFloat(cleaned);
+  return isFinite(parsed) ? parsed : 0;
+}
+
+function hasSheetNumeric_(val) {
+  if (typeof val === 'number') return isFinite(val);
+  var s = String(val === undefined || val === null ? '' : val).trim();
+  if (!s || s === '-' || s === '—') return false;
+  var cleaned = s.replace(/HK\$|US\$|\$|,|%|\s+/gi, '');
+  if (!/[0-9]/.test(cleaned)) return false;
+  var parsed = Number(cleaned);
+  return isFinite(parsed);
+}
+
+function parseSheetYearMonth_(val) {
+  if (Object.prototype.toString.call(val) === '[object Date]' && !isNaN(val.getTime())) {
+    return formatYmdUtc_(val.getTime() + 8 * 3600 * 1000).slice(0, 7);
+  }
+  var s = String(val === undefined || val === null ? '' : val).trim();
+  var m = s.match(/^(\d{4})[-\/](\d{1,2})/);
+  if (m) return m[1] + '-' + ('0' + m[2]).slice(-2);
+  return '';
+}
+
+export function parseIbkrSheetData(dashboardRows, monthlyRows, baselineRows, syncedAt) {
+  var dash = Array.isArray(dashboardRows) ? dashboardRows : [];
+  var monthly = Array.isArray(monthlyRows) ? monthlyRows : [];
+  var baseline = Array.isArray(baselineRows) ? baselineRows : [];
+
+  var baselineFxRate = 0;
+  for (var br = 0; br < baseline.length; br++) {
+    var bRow = Array.isArray(baseline[br]) ? baseline[br] : [];
+    var rowHasFxLabel = false;
+    for (var bc = 0; bc < bRow.length; bc++) {
+      var bText = String(bRow[bc] === undefined || bRow[bc] === null ? '' : bRow[bc]);
+      if (bText.indexOf('參考匯率') !== -1 || bText.indexOf('USD/HKD') !== -1 || bText.indexOf('USDHKD') !== -1) {
+        rowHasFxLabel = true;
+      } else if (rowHasFxLabel && hasSheetNumeric_(bRow[bc])) {
+        var candidateFx = parseLooseSheetNumber_(bRow[bc]);
+        if (candidateFx > 5 && candidateFx < 12) {
+          baselineFxRate = Math.round(candidateFx * 10000) / 10000;
+          break;
+        }
+      }
+    }
+    if (baselineFxRate > 0) break;
+  }
+
+  var navUsd = 0;
+  var navHkd = 0;
+  var holdingsValueUsd = 0;
+  var netContributionUsd = 0;
+  var cashUsd = 0;
+  var cashHkd = 0;
+  var unrealizedPnlUsd = 0;
+  var unrealizedReturnPct = null;
+
+  var kpiScanLimit = Math.min(dash.length, 20);
+  for (var dr = 0; dr < kpiScanLimit; dr++) {
+    var dRow = Array.isArray(dash[dr]) ? dash[dr] : [];
+    var nextRow = dr + 1 < dash.length && Array.isArray(dash[dr + 1]) ? dash[dr + 1] : null;
+    if (!nextRow) continue;
+    for (var dc = 0; dc < dRow.length; dc++) {
+      var label = String(dRow[dc] === undefined || dRow[dc] === null ? '' : dRow[dc]).trim();
+      if (!label) continue;
+      var rawBelow = dc < nextRow.length ? nextRow[dc] : '';
+      if (!hasSheetNumeric_(rawBelow)) continue;
+      var numBelow = parseLooseSheetNumber_(rawBelow);
+      if (label.indexOf('總資產淨值 NAV (USD)') !== -1 || (label.indexOf('NAV (USD)') !== -1 && label.indexOf('月底') === -1)) {
+        navUsd = roundMoney_(numBelow);
+      } else if (label.indexOf('總資產淨值 NAV (HKD)') !== -1 || label.indexOf('NAV (HKD)') !== -1) {
+        navHkd = roundMoney_(numBelow);
+      } else if (label.indexOf('持倉總市值') !== -1) {
+        holdingsValueUsd = roundMoney_(numBelow);
+      } else if (label.indexOf('累計淨投入本金') !== -1) {
+        netContributionUsd = roundMoney_(numBelow);
+      } else if (label.indexOf('USD 現金結餘') !== -1) {
+        cashUsd = roundMoney_(numBelow);
+      } else if (label.indexOf('HKD 現金結餘') !== -1) {
+        cashHkd = roundMoney_(numBelow);
+      } else if (label.indexOf('總未實現盈虧') !== -1) {
+        unrealizedPnlUsd = roundMoney_(numBelow);
+      } else if (label.indexOf('總未實現回報率') !== -1) {
+        var rawRetStr = String(rawBelow);
+        if (rawRetStr.indexOf('%') !== -1) {
+          unrealizedReturnPct = Math.round(numBelow * 100) / 100;
+        } else {
+          unrealizedReturnPct = Math.abs(numBelow) <= 5
+            ? Math.round(numBelow * 10000) / 100
+            : Math.round(numBelow * 100) / 100;
+        }
+      }
+    }
+  }
+
+  var holdingsHeaderRow = -1;
+  var codeCol = -1;
+  var exchangeCol = -1;
+  var sharesCol = -1;
+  var manualPriceCol = -1;
+  var refPriceCol = -1;
+  var marketValueCol = -1;
+  var weightCol = -1;
+
+  for (var hr = 0; hr < dash.length; hr++) {
+    var hRow = Array.isArray(dash[hr]) ? dash[hr] : [];
+    var cIdx = -1;
+    var sIdx = -1;
+    for (var hc = 0; hc < hRow.length; hc++) {
+      var cellTxt = String(hRow[hc] === undefined || hRow[hc] === null ? '' : hRow[hc]).trim();
+      if (cellTxt === '代碼' || cellTxt.indexOf('代碼') === 0) cIdx = hc;
+      if (cellTxt.indexOf('持有股數') !== -1 || cellTxt.indexOf('當前市值') !== -1) sIdx = hc;
+    }
+    if (cIdx !== -1 && sIdx !== -1) {
+      holdingsHeaderRow = hr;
+      for (var hc2 = 0; hc2 < hRow.length; hc2++) {
+        var colTxt = String(hRow[hc2] === undefined || hRow[hc2] === null ? '' : hRow[hc2]).trim();
+        if (colTxt === '代碼' || colTxt.indexOf('代碼') === 0) codeCol = hc2;
+        else if (colTxt.indexOf('交易所') !== -1 || colTxt.indexOf('類型') !== -1) exchangeCol = hc2;
+        else if (colTxt.indexOf('當前持有股數') !== -1 || colTxt.indexOf('持有股數') !== -1) sharesCol = hc2;
+        else if (colTxt.indexOf('手動現價') !== -1) manualPriceCol = hc2;
+        else if (colTxt.indexOf('參考現價') !== -1) refPriceCol = hc2;
+        else if (colTxt.indexOf('當前市值') !== -1) marketValueCol = hc2;
+        else if (colTxt.indexOf('實際佔比') !== -1) weightCol = hc2;
+      }
+      break;
+    }
+  }
+
+  var holdingsRaw = [];
+  if (holdingsHeaderRow !== -1 && codeCol !== -1) {
+    for (var tr = holdingsHeaderRow + 1; tr < dash.length; tr++) {
+      var tRow = Array.isArray(dash[tr]) ? dash[tr] : [];
+      var sym = String(tRow[codeCol] === undefined || tRow[codeCol] === null ? '' : tRow[codeCol]).trim();
+      if (!sym || sym.indexOf('合計') !== -1 || sym.indexOf('總體狀態') !== -1) break;
+      var shares = sharesCol !== -1 ? parseLooseSheetNumber_(tRow[sharesCol]) : 0;
+      var refPrice = refPriceCol !== -1 && hasSheetNumeric_(tRow[refPriceCol]) ? parseLooseSheetNumber_(tRow[refPriceCol]) : 0;
+      var manualPrice = manualPriceCol !== -1 && hasSheetNumeric_(tRow[manualPriceCol]) ? parseLooseSheetNumber_(tRow[manualPriceCol]) : 0;
+      var priceUsd = refPrice > 0 ? refPrice : manualPrice;
+      var mvUsd = marketValueCol !== -1 && hasSheetNumeric_(tRow[marketValueCol])
+        ? parseLooseSheetNumber_(tRow[marketValueCol])
+        : roundMoney_(shares * priceUsd);
+      if (shares > 0 && mvUsd > 0) {
+        var rawWeight = weightCol !== -1 && hasSheetNumeric_(tRow[weightCol]) ? parseLooseSheetNumber_(tRow[weightCol]) : 0;
+        holdingsRaw.push({
+          symbol: sym,
+          exchange: exchangeCol !== -1 ? String(tRow[exchangeCol] || '').trim() : '',
+          shares: Math.round(shares * 10000) / 10000,
+          priceUsd: Math.round(priceUsd * 10000) / 10000,
+          marketValueUsd: roundMoney_(mvUsd),
+          rawWeight: rawWeight
+        });
+      }
+    }
+  }
+
+  var usdToHkd = baselineFxRate > 0
+    ? baselineFxRate
+    : (navUsd > 0 && navHkd > 0 ? Math.round((navHkd / navUsd) * 10000) / 10000 : FALLBACK_FX_RATES.USD);
+
+  var sumHoldingsUsd = 0;
+  holdingsRaw.forEach(function (h) { sumHoldingsUsd = roundMoney_(sumHoldingsUsd + h.marketValueUsd); });
+  if (holdingsValueUsd <= 0 && sumHoldingsUsd > 0) holdingsValueUsd = sumHoldingsUsd;
+  if (navUsd <= 0 && (holdingsValueUsd > 0 || cashUsd !== 0 || cashHkd !== 0)) {
+    navUsd = roundMoney_(holdingsValueUsd + cashUsd + (usdToHkd > 0 ? cashHkd / usdToHkd : 0));
+  }
+  if (navHkd <= 0 && navUsd > 0) {
+    navHkd = roundMoney_(navUsd * usdToHkd);
+  }
+
+  var holdings = holdingsRaw.map(function (h) {
+    var weightPct = holdingsValueUsd > 0
+      ? Math.round((h.marketValueUsd / holdingsValueUsd) * 1000) / 10
+      : (h.rawWeight > 0 && h.rawWeight <= 1 ? Math.round(h.rawWeight * 1000) / 10 : Math.round(h.rawWeight * 10) / 10);
+    return {
+      symbol: h.symbol,
+      exchange: h.exchange,
+      shares: h.shares,
+      priceUsd: h.priceUsd,
+      marketValueUsd: h.marketValueUsd,
+      marketValueHkd: roundMoney_(h.marketValueUsd * usdToHkd),
+      weightPct: weightPct
+    };
+  }).sort(function (a, b) {
+    return b.marketValueUsd - a.marketValueUsd;
+  });
+
+  var holdingsValueHkd = roundMoney_(holdingsValueUsd * usdToHkd);
+  var cashUsdHkd = roundMoney_(cashUsd * usdToHkd);
+  var totalCashHkd = roundMoney_(cashUsdHkd + cashHkd);
+  var netContributionHkd = roundMoney_(netContributionUsd * usdToHkd);
+  var unrealizedPnlHkd = roundMoney_(unrealizedPnlUsd * usdToHkd);
+  if (unrealizedReturnPct === null) {
+    unrealizedReturnPct = netContributionUsd > 0
+      ? Math.round((unrealizedPnlUsd / netContributionUsd) * 10000) / 100
+      : 0;
+  }
+
+  var mHeaderRow = -1;
+  var ymCol = -1;
+  var contribCol = -1;
+  var mNavCol = -1;
+  for (var mr = 0; mr < monthly.length; mr++) {
+    var mRow = Array.isArray(monthly[mr]) ? monthly[mr] : [];
+    var hasYm = false;
+    var hasNav = false;
+    for (var mc = 0; mc < mRow.length; mc++) {
+      var mTxt = String(mRow[mc] === undefined || mRow[mc] === null ? '' : mRow[mc]).trim();
+      if (mTxt === '月份') hasYm = true;
+      if (mTxt.indexOf('月底資產淨值') !== -1 || mTxt.indexOf('NAV') !== -1) hasNav = true;
+    }
+    if (hasYm && hasNav) {
+      mHeaderRow = mr;
+      for (var mc2 = 0; mc2 < mRow.length; mc2++) {
+        var mColTxt = String(mRow[mc2] === undefined || mRow[mc2] === null ? '' : mRow[mc2]).trim();
+        if (mColTxt === '月份') ymCol = mc2;
+        else if (mColTxt.indexOf('累計淨投入本金') !== -1) contribCol = mc2;
+        else if (mColTxt.indexOf('月底資產淨值') !== -1 || mColTxt.indexOf('NAV') !== -1) mNavCol = mc2;
+      }
+      break;
+    }
+  }
+
+  var monthlyMap = {};
+  if (mHeaderRow !== -1 && ymCol !== -1 && mNavCol !== -1) {
+    for (var mr2 = mHeaderRow + 1; mr2 < monthly.length; mr2++) {
+      var mRow2 = Array.isArray(monthly[mr2]) ? monthly[mr2] : [];
+      var ymStr = parseSheetYearMonth_(mRow2[ymCol]);
+      if (!/^\d{4}-\d{2}$/.test(ymStr)) continue;
+      if (!hasSheetNumeric_(mRow2[mNavCol])) continue;
+      var mNavUsd = roundMoney_(parseLooseSheetNumber_(mRow2[mNavCol]));
+      if (mNavUsd <= 0) continue;
+      var mContribUsd = contribCol !== -1 && hasSheetNumeric_(mRow2[contribCol])
+        ? roundMoney_(parseLooseSheetNumber_(mRow2[contribCol]))
+        : 0;
+      monthlyMap[ymStr] = {
+        ym: ymStr,
+        netContributionUsd: mContribUsd,
+        navUsd: mNavUsd,
+        navHkd: roundMoney_(mNavUsd * usdToHkd)
+      };
+    }
+  }
+
+  var monthlyNav = Object.keys(monthlyMap).sort().map(function (ymKey) {
+    return monthlyMap[ymKey];
+  });
+
+  return {
+    source: 'ibkr_sheet',
+    syncedAt: String(syncedAt || ''),
+    usdToHkd: usdToHkd,
+    navUsd: navUsd,
+    navHkd: navHkd,
+    holdingsValueUsd: holdingsValueUsd,
+    holdingsValueHkd: holdingsValueHkd,
+    cashUsd: cashUsd,
+    cashUsdHkd: cashUsdHkd,
+    cashHkd: cashHkd,
+    totalCashHkd: totalCashHkd,
+    netContributionUsd: netContributionUsd,
+    netContributionHkd: netContributionHkd,
+    unrealizedPnlUsd: unrealizedPnlUsd,
+    unrealizedPnlHkd: unrealizedPnlHkd,
+    unrealizedReturnPct: unrealizedReturnPct,
+    holdings: holdings,
+    monthlyNav: monthlyNav
+  };
+}
+
+export function computeNetWorthSeries(snapshots, fxRates) {
   var list = Array.isArray(snapshots) ? snapshots : [];
+  var fxMap = Object.assign({}, FALLBACK_FX_RATES, fxRates && typeof fxRates === 'object' ? fxRates : {});
   var byYm = {};
   var normalizedRows = [];
 
@@ -3623,22 +3959,53 @@ export function computeNetWorthSeries(snapshots) {
     if (!item || typeof item !== 'object') return;
     var ym = String(item.ym || '').slice(0, 7);
     if (!/^\d{4}-\d{2}$/.test(ym)) return;
-    var kind = String(item.kind || 'cash').trim().toLowerCase();
-    if (kind !== 'cash' && kind !== 'investment' && kind !== 'debt') kind = 'cash';
-    var bal = Math.max(0, roundMoney_(Number(item.balance_hkd) || 0));
+    var kind = normalizeBalanceSheetKind(item.kind);
+    var currency = String(item.currency || 'HKD').trim().toUpperCase() || 'HKD';
+    var fxRate = Number(item.fx_rate) > 0 ? Number(item.fx_rate) : (fxMap[currency] || 1);
+    var hasBal = item.balance_hkd !== undefined && item.balance_hkd !== '' && !isNaN(Number(item.balance_hkd));
+    var hasOrig = item.amount_orig !== undefined && item.amount_orig !== '' && !isNaN(Number(item.amount_orig));
+    var bal = hasBal ? Math.max(0, roundMoney_(Number(item.balance_hkd))) : 0;
+    var amountOrig = hasOrig ? Math.max(0, roundMoney_(Number(item.amount_orig))) : 0;
+    if (currency === 'HKD') {
+      if (!hasBal && hasOrig) bal = amountOrig;
+      amountOrig = bal;
+      fxRate = 1;
+    } else if (hasOrig && amountOrig > 0) {
+      if (!hasBal || bal <= 0) bal = roundMoney_(amountOrig * fxRate);
+    } else if (hasBal && bal > 0) {
+      amountOrig = fxRate > 0 ? roundMoney_(bal / fxRate) : bal;
+    }
+
     var norm = {
       id: String(item.id || ''),
       ym: ym,
       date: String(item.date || '').slice(0, 10),
       account_name: String(item.account_name || '').trim(),
       kind: kind,
+      currency: currency,
+      amount_orig: amountOrig,
+      fx_rate: fxRate,
       balance_hkd: bal,
+      source: String(item.source || 'manual'),
       note: String(item.note || ''),
       updated_at: String(item.updated_at || '')
     };
     normalizedRows.push(norm);
     if (!byYm[ym]) {
-      byYm[ym] = { ym: ym, cash: 0, investment: 0, debt: 0, totalAssets: 0, totalDebt: 0, netWorth: 0, count: 0 };
+      byYm[ym] = {
+        ym: ym,
+        cash: 0,
+        investment: 0,
+        fixed: 0,
+        receivable: 0,
+        credit_card: 0,
+        loan: 0,
+        debt: 0,
+        totalAssets: 0,
+        totalDebt: 0,
+        netWorth: 0,
+        count: 0
+      };
     }
     byYm[ym][kind] = roundMoney_(byYm[ym][kind] + bal);
     byYm[ym].count += 1;
@@ -3646,8 +4013,9 @@ export function computeNetWorthSeries(snapshots) {
 
   var months = Object.keys(byYm).sort().map(function (ym) {
     var m = byYm[ym];
-    m.totalAssets = roundMoney_(m.cash + m.investment);
-    m.totalDebt = roundMoney_(m.debt);
+    m.totalAssets = roundMoney_(m.cash + m.investment + m.fixed + m.receivable);
+    m.debt = roundMoney_(m.credit_card + m.loan);
+    m.totalDebt = m.debt;
     m.netWorth = roundMoney_(m.totalAssets - m.totalDebt);
     return m;
   });
@@ -3671,3 +4039,359 @@ export function computeNetWorthSeries(snapshots) {
     latestEntries: latestEntries
   };
 }
+
+export function computeBalanceSheet(options) {
+  var opts = options || {};
+  var cfg = normalizeBalanceSheetConfig(opts.config);
+  var series = computeNetWorthSeries(opts.snapshots || [], opts.fxRates);
+  var ibkr = opts.ibkrPortfolio && typeof opts.ibkrPortfolio === 'object' ? opts.ibkrPortfolio : null;
+  var items = [];
+  var hasPotentialIbkrOverlap = false;
+
+  series.latestEntries.forEach(function (entry) {
+    if (!entry || !entry.account_name) return;
+    if (cfg.includeIbkrPortfolio && ibkr && Number(ibkr.navHkd) > 0 && /\bibkr\b|interactive\s*brokers/i.test(entry.account_name)) {
+      hasPotentialIbkrOverlap = true;
+    }
+    var kind = normalizeBalanceSheetKind(entry.kind);
+    items.push({
+      id: entry.id || ('manual_' + items.length),
+      account_name: entry.account_name,
+      display_sub: entry.note || '',
+      kind: kind,
+      side: isLiabilityKind(kind) ? 'liability' : 'asset',
+      currency: entry.currency || 'HKD',
+      amount_orig: Number(entry.amount_orig) || Number(entry.balance_hkd) || 0,
+      fx_rate: Number(entry.fx_rate) || 1,
+      balance_hkd: Math.max(0, roundMoney_(entry.balance_hkd)),
+      source: entry.source || 'manual',
+      readonly: false
+    });
+  });
+
+  if (cfg.includeIbkrPortfolio && ibkr && (Number(ibkr.navHkd) > 0 || (Array.isArray(ibkr.holdings) && ibkr.holdings.length > 0))) {
+    var fx = Number(ibkr.usdToHkd) > 0 ? Number(ibkr.usdToHkd) : FALLBACK_FX_RATES.USD;
+    var holdings = Array.isArray(ibkr.holdings) ? ibkr.holdings : [];
+    holdings.forEach(function (h) {
+      if (!h || !h.symbol || !(Number(h.marketValueHkd) > 0)) return;
+      items.push({
+        id: 'ibkr_etf_' + h.symbol,
+        account_name: 'IBKR · ' + h.symbol,
+        display_sub: (Number(h.shares) || 0) + ' 股' + (h.exchange ? ' · ' + h.exchange : ''),
+        kind: 'investment',
+        side: 'asset',
+        currency: 'USD',
+        amount_orig: roundMoney_(h.marketValueUsd),
+        fx_rate: fx,
+        balance_hkd: roundMoney_(h.marketValueHkd),
+        source: 'ibkr',
+        symbol: h.symbol,
+        readonly: true
+      });
+    });
+
+    var cashUsd = Number(ibkr.cashUsd) || 0;
+    if (Math.abs(cashUsd) >= 0.01) {
+      items.push({
+        id: 'ibkr_cash_usd',
+        account_name: 'IBKR USD 現金',
+        display_sub: cashUsd < 0 ? '保證金負現金' : 'IBKR 未投資美元',
+        kind: cashUsd >= 0 ? 'cash' : 'loan',
+        side: cashUsd >= 0 ? 'asset' : 'liability',
+        currency: 'USD',
+        amount_orig: roundMoney_(Math.abs(cashUsd)),
+        fx_rate: fx,
+        balance_hkd: roundMoney_(Math.abs(cashUsd) * fx),
+        source: 'ibkr',
+        readonly: true
+      });
+    }
+
+    var cashHkd = Number(ibkr.cashHkd) || 0;
+    if (Math.abs(cashHkd) >= 0.01) {
+      items.push({
+        id: 'ibkr_cash_hkd',
+        account_name: 'IBKR HKD 現金',
+        display_sub: cashHkd < 0 ? '保證金負現金' : 'IBKR 未投資港元',
+        kind: cashHkd >= 0 ? 'cash' : 'loan',
+        side: cashHkd >= 0 ? 'asset' : 'liability',
+        currency: 'HKD',
+        amount_orig: roundMoney_(Math.abs(cashHkd)),
+        fx_rate: 1,
+        balance_hkd: roundMoney_(Math.abs(cashHkd)),
+        source: 'ibkr',
+        readonly: true
+      });
+    }
+  }
+
+  var pendingAaPreviewHkd = 0;
+  activeTransactions(opts.transactions || []).forEach(function (t) {
+    if (!t || (t.type !== 'expense' && t.type !== 'refund')) return;
+    var recovered = Math.max(0, Number(t.recovered_hkd) || 0);
+    var expected = Math.max(0, Number(t.split_expected_hkd) || 0);
+    var personRaw = String(t.split_with || '').trim();
+    if (!recovered && !expected && !personRaw) return;
+    pendingAaPreviewHkd += computePendingSplitHkd(t);
+  });
+  pendingAaPreviewHkd = roundMoney_(pendingAaPreviewHkd);
+
+  if (cfg.includePendingAA && pendingAaPreviewHkd > 0) {
+    items.push({
+      id: 'auto_pending_aa',
+      account_name: '待收 AA 墊支款項',
+      display_sub: '自動彙總未收回分帳',
+      kind: 'receivable',
+      side: 'asset',
+      currency: 'HKD',
+      amount_orig: pendingAaPreviewHkd,
+      fx_rate: 1,
+      balance_hkd: pendingAaPreviewHkd,
+      source: 'auto_aa',
+      readonly: true
+    });
+  }
+
+  var unpaidCycles = [];
+  var unpaidStatementsPreviewHkd = 0;
+  if ((opts.accounts && opts.accounts.length) || (opts.statements && opts.statements.length)) {
+    var accList = opts.accounts || [];
+    var accNameById = {};
+    accList.forEach(function (acc) {
+      if (acc) accNameById[String(acc.id || acc.name)] = acc.name || acc.id;
+    });
+    var cycles = generateStatementCycles(accList, opts.statements || [], opts.transactions || [], opts.referenceDate);
+    cycles.forEach(function (st) {
+      if (!st || st.status === 'paid' || st.status === 'ignored') return;
+      var hasStmtTot = st.statement_total_hkd !== '' && st.statement_total_hkd !== null && st.statement_total_hkd !== undefined && !isNaN(Number(st.statement_total_hkd));
+      var amt = Math.max(0, roundMoney_(hasStmtTot ? Number(st.statement_total_hkd) : (Number(st.recorded_total_hkd) || 0)));
+      if (amt <= 0) return;
+      unpaidStatementsPreviewHkd = roundMoney_(unpaidStatementsPreviewHkd + amt);
+      var cardName = accNameById[String(st.account_id)] || String(st.account_id || '信用卡');
+      unpaidCycles.push({
+        id: 'auto_stmt_' + String(st.id || unpaidCycles.length),
+        account_name: cardName + ' 結單結欠',
+        display_sub: '截數 ' + String(st.cycle_end_date || '').slice(5) + (st.due_date ? ' · 到期 ' + String(st.due_date).slice(5) : ''),
+        kind: 'credit_card',
+        side: 'liability',
+        currency: 'HKD',
+        amount_orig: amt,
+        fx_rate: 1,
+        balance_hkd: amt,
+        source: 'auto_statement',
+        readonly: true
+      });
+    });
+  }
+  if (cfg.includeUnpaidStatements && unpaidCycles.length) {
+    unpaidCycles.forEach(function (item) { items.push(item); });
+  }
+
+  var groupTotals = {};
+  var groupItems = {};
+  BALANCE_SHEET_GROUPS.forEach(function (g) {
+    groupTotals[g.id] = 0;
+    groupItems[g.id] = [];
+  });
+  items.forEach(function (item) {
+    var k = normalizeBalanceSheetKind(item.kind);
+    groupTotals[k] = roundMoney_(groupTotals[k] + item.balance_hkd);
+    groupItems[k].push(item);
+  });
+
+  var totalAssetsHkd = roundMoney_(groupTotals.cash + groupTotals.investment + groupTotals.fixed + groupTotals.receivable);
+  var totalLiabilitiesHkd = roundMoney_(groupTotals.credit_card + groupTotals.loan);
+  var netWorthHkd = roundMoney_(totalAssetsHkd - totalLiabilitiesHkd);
+  var liquidAssetsHkd = roundMoney_(groupTotals.cash + groupTotals.investment + groupTotals.receivable);
+  var debtToAssetRatioPct = totalAssetsHkd > 0 ? Math.round((totalLiabilitiesHkd / totalAssetsHkd) * 1000) / 10 : 0;
+  var liquidRatioPct = totalAssetsHkd > 0 ? Math.round((liquidAssetsHkd / totalAssetsHkd) * 1000) / 10 : 0;
+
+  var targetSum = roundMoney_(
+    (cfg.targetAllocation.cash || 0) +
+    (cfg.targetAllocation.investment || 0) +
+    (cfg.targetAllocation.fixed || 0) +
+    (cfg.targetAllocation.receivable || 0)
+  );
+  var hasTargetAllocation = targetSum > 0;
+
+  var groups = BALANCE_SHEET_GROUPS.map(function (g) {
+    var total = groupTotals[g.id] || 0;
+    var denom = g.side === 'asset' ? totalAssetsHkd : totalLiabilitiesHkd;
+    var actualPct = denom > 0 ? Math.round((total / denom) * 1000) / 10 : 0;
+    var targetPct = g.side === 'asset' ? (cfg.targetAllocation[g.id] || 0) : 0;
+    var driftPct = g.side === 'asset' && hasTargetAllocation ? Math.round((actualPct - targetPct) * 10) / 10 : null;
+    var rebalanceDeltaHkd = g.side === 'asset' && hasTargetAllocation && totalAssetsHkd > 0
+      ? roundMoney_((targetPct / 100) * totalAssetsHkd - total)
+      : null;
+    var sortedItems = (groupItems[g.id] || []).slice().sort(function (a, b) {
+      return b.balance_hkd - a.balance_hkd;
+    });
+    return {
+      id: g.id,
+      label: g.label,
+      shortLabel: g.shortLabel,
+      side: g.side,
+      liquid: g.liquid,
+      color: g.color,
+      totalHkd: total,
+      pctOfSide: actualPct,
+      targetPct: targetPct,
+      driftPct: driftPct,
+      rebalanceDeltaHkd: rebalanceDeltaHkd,
+      items: sortedItems
+    };
+  });
+
+  var allocationByGroup = groups
+    .filter(function (g) { return g.side === 'asset' && g.totalHkd > 0; })
+    .map(function (g) {
+      return {
+        id: g.id,
+        label: g.label,
+        shortLabel: g.shortLabel,
+        amountHkd: g.totalHkd,
+        pct: g.pctOfSide,
+        color: g.color,
+        targetPct: g.targetPct,
+        driftPct: g.driftPct,
+        rebalanceDeltaHkd: g.rebalanceDeltaHkd
+      };
+    })
+    .sort(function (a, b) { return b.amountHkd - a.amountHkd; });
+
+  var assetItems = items
+    .filter(function (item) { return item.side === 'asset' && item.balance_hkd > 0; })
+    .slice()
+    .sort(function (a, b) { return b.balance_hkd - a.balance_hkd; });
+
+  var allocationByItem = [];
+  if (assetItems.length <= 8) {
+    allocationByItem = assetItems.map(function (item, idx) {
+      return {
+        id: item.id,
+        label: item.account_name,
+        amountHkd: item.balance_hkd,
+        pct: totalAssetsHkd > 0 ? Math.round((item.balance_hkd / totalAssetsHkd) * 1000) / 10 : 0,
+        color: BALANCE_SHEET_ITEM_PALETTE_[idx % BALANCE_SHEET_ITEM_PALETTE_.length]
+      };
+    });
+  } else {
+    var top7 = assetItems.slice(0, 7);
+    var otherTotal = 0;
+    assetItems.slice(7).forEach(function (item) { otherTotal = roundMoney_(otherTotal + item.balance_hkd); });
+    top7.forEach(function (item, idx) {
+      allocationByItem.push({
+        id: item.id,
+        label: item.account_name,
+        amountHkd: item.balance_hkd,
+        pct: totalAssetsHkd > 0 ? Math.round((item.balance_hkd / totalAssetsHkd) * 1000) / 10 : 0,
+        color: BALANCE_SHEET_ITEM_PALETTE_[idx % 7]
+      });
+    });
+    if (otherTotal > 0) {
+      allocationByItem.push({
+        id: 'other_assets',
+        label: '其他資產 (' + (assetItems.length - 7) + ' 項)',
+        amountHkd: otherTotal,
+        pct: totalAssetsHkd > 0 ? Math.round((otherTotal / totalAssetsHkd) * 1000) / 10 : 0,
+        color: '#94A3B8'
+      });
+    }
+  }
+
+  // Merge manual NetWorthSnapshots series with IBKR monthlyNav when enabled
+  var combinedMap = {};
+  series.months.forEach(function (m) {
+    combinedMap[m.ym] = {
+      ym: m.ym,
+      cash: m.cash || 0,
+      investment: m.investment || 0,
+      fixed: m.fixed || 0,
+      receivable: m.receivable || 0,
+      credit_card: m.credit_card || 0,
+      loan: m.loan || 0,
+      debt: m.debt || 0,
+      totalAssets: m.totalAssets || 0,
+      totalDebt: m.totalDebt || 0,
+      netWorth: m.netWorth || 0
+    };
+  });
+
+  if (cfg.includeIbkrPortfolio && ibkr) {
+    var ibkrMonthly = Array.isArray(ibkr.monthlyNav) ? ibkr.monthlyNav : [];
+    var ibkrNavByYm = {};
+    ibkrMonthly.forEach(function (row) {
+      if (row && /^\d{4}-\d{2}$/.test(String(row.ym || '')) && Number(row.navHkd) > 0) {
+        ibkrNavByYm[row.ym] = roundMoney_(row.navHkd);
+      }
+    });
+    var refYm = parseYmdParts_(opts.referenceDate) ? String(opts.referenceDate).slice(0, 7) : currentHktYmd_().slice(0, 7);
+    if (Number(ibkr.navHkd) > 0 && !ibkrNavByYm[refYm] && (series.months.length === 0 || (series.latest && series.latest.ym === refYm))) {
+      ibkrNavByYm[refYm] = roundMoney_(ibkr.navHkd);
+    }
+    Object.keys(ibkrNavByYm).forEach(function (ymKey) {
+      var addInv = ibkrNavByYm[ymKey];
+      if (!combinedMap[ymKey]) {
+        combinedMap[ymKey] = {
+          ym: ymKey,
+          cash: 0,
+          investment: 0,
+          fixed: 0,
+          receivable: 0,
+          credit_card: 0,
+          loan: 0,
+          debt: 0,
+          totalAssets: 0,
+          totalDebt: 0,
+          netWorth: 0
+        };
+      }
+      var bucket = combinedMap[ymKey];
+      if (ymKey === refYm && Number(ibkr.navHkd) > 0) {
+        bucket.investment = roundMoney_(bucket.investment + (Number(ibkr.holdingsValueHkd) || 0));
+        bucket.cash = roundMoney_(bucket.cash + (Number(ibkr.cashUsdHkd) || 0) + (Number(ibkr.cashHkd) || 0));
+      } else {
+        bucket.investment = roundMoney_(bucket.investment + addInv);
+      }
+      bucket.totalAssets = roundMoney_(bucket.cash + bucket.investment + bucket.fixed + bucket.receivable);
+      bucket.debt = roundMoney_(bucket.credit_card + bucket.loan);
+      bucket.totalDebt = bucket.debt;
+      bucket.netWorth = roundMoney_(bucket.totalAssets - bucket.totalDebt);
+    });
+  }
+
+  var combinedSeries = Object.keys(combinedMap).sort().map(function (ymKey) {
+    return combinedMap[ymKey];
+  });
+  var latestCombined = combinedSeries.length ? combinedSeries[combinedSeries.length - 1] : null;
+  var prevCombined = combinedSeries.length >= 2 ? combinedSeries[combinedSeries.length - 2] : null;
+  var momDeltaHkd = latestCombined && prevCombined ? roundMoney_(latestCombined.netWorth - prevCombined.netWorth) : null;
+  var momDeltaPct = latestCombined && prevCombined && prevCombined.netWorth !== 0
+    ? Math.round((momDeltaHkd / Math.abs(prevCombined.netWorth)) * 1000) / 10
+    : null;
+
+  return {
+    config: cfg,
+    items: items,
+    groups: groups,
+    totalAssetsHkd: totalAssetsHkd,
+    totalLiabilitiesHkd: totalLiabilitiesHkd,
+    netWorthHkd: netWorthHkd,
+    liquidAssetsHkd: liquidAssetsHkd,
+    debtToAssetRatioPct: debtToAssetRatioPct,
+    liquidRatioPct: liquidRatioPct,
+    hasTargetAllocation: hasTargetAllocation,
+    targetAllocationSumPct: targetSum,
+    allocationByGroup: allocationByGroup,
+    allocationByItem: allocationByItem,
+    combinedSeries: combinedSeries,
+    momDeltaHkd: momDeltaHkd,
+    momDeltaPct: momDeltaPct,
+    latestSnapshotYm: series.latest ? series.latest.ym : '',
+    hasPotentialIbkrOverlap: hasPotentialIbkrOverlap,
+    pendingAaPreviewHkd: pendingAaPreviewHkd,
+    unpaidStatementsPreviewHkd: unpaidStatementsPreviewHkd,
+    hasData: items.length > 0 || combinedSeries.length > 0
+  };
+}
+
