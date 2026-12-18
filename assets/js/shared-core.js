@@ -3675,21 +3675,29 @@ export function extractGoogleSheetId(input) {
   return '';
 }
 
+function stripSheetNumberText_(val) {
+  var s = String(val === undefined || val === null ? '' : val).trim();
+  if (!s || s === '-' || s === '—') return { cleaned: '', negative: false };
+  var isParenNeg = /^\(.*\)$/.test(s);
+  if (isParenNeg) s = s.slice(1, -1).trim();
+  var cleaned = s.replace(/HK\$|US\$|\$|,|%|\s+/gi, '');
+  return { cleaned: cleaned, negative: isParenNeg };
+}
+
 function parseLooseSheetNumber_(val) {
   if (typeof val === 'number') return isFinite(val) ? val : 0;
-  var cleaned = String(val === undefined || val === null ? '' : val)
-    .replace(/HK\$|US\$|\$|,|%|\s+/gi, '');
-  var parsed = parseFloat(cleaned);
-  return isFinite(parsed) ? parsed : 0;
+  var info = stripSheetNumberText_(val);
+  if (!info.cleaned) return 0;
+  var parsed = parseFloat(info.cleaned);
+  if (!isFinite(parsed)) return 0;
+  return info.negative && parsed > 0 ? -parsed : parsed;
 }
 
 function hasSheetNumeric_(val) {
   if (typeof val === 'number') return isFinite(val);
-  var s = String(val === undefined || val === null ? '' : val).trim();
-  if (!s || s === '-' || s === '—') return false;
-  var cleaned = s.replace(/HK\$|US\$|\$|,|%|\s+/gi, '');
-  if (!/[0-9]/.test(cleaned)) return false;
-  var parsed = Number(cleaned);
+  var info = stripSheetNumberText_(val);
+  if (!info.cleaned || !/[0-9]/.test(info.cleaned)) return false;
+  var parsed = Number(info.cleaned);
   return isFinite(parsed);
 }
 

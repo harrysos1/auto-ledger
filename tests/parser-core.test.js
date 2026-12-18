@@ -2633,6 +2633,20 @@ await asyncTest('Demo LedgerApi: saveBalanceSheetConfig, syncIbkrPortfolio, and 
   }
 });
 
+test('IBKR Sheet Parser: parses accounting parentheses negative numbers like ($4,388.83) and -3.5%', () => {
+  const dashRows = [
+    ['總資產淨值 NAV (USD)', '', '總資產淨值 NAV (HKD)', '', '持倉總市值 (USD)', '', '累計淨投入本金 (USD)'],
+    ['$25,000.00', '', 'HK$195,000.00', '', '$24,000.00', '', '$29,388.83'],
+    ['推算 USD 現金結餘', '', '推算 HKD 現金結餘', '', '總未實現盈虧 (USD)', '', '總未實現回報率 (%)'],
+    ['$500.00', '', 'HK$3,900.00', '', '($4,388.83)', '', '-3.5%']
+  ];
+  const parsed = parseIbkrSheetData(dashRows, [], [], '2026-12-18T10:40:00+08:00');
+  assertEqual(parsed.unrealizedPnlUsd, -4388.83);
+  assertEqual(parsed.unrealizedReturnPct, -3.5);
+  assertEqual(parsed.navUsd, 25000);
+  assertEqual(parsed.navHkd, 195000);
+});
+
 export function runAllTests() {
   return results;
 }
