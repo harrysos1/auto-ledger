@@ -16,6 +16,7 @@ import {
   computeSplitSummary,
   extractGoogleSheetId,
   isLiabilityKind,
+  normalizeAccountLast4,
   normalizeBalanceSheetConfig,
   normalizeBalanceSheetKind
 } from '../parser-core.js';
@@ -71,7 +72,11 @@ export function openAccountModal(existingAccount = null, prefill = null) {
       </div>
       <div class="form-field full">
         <label class="field-label" for="acc-aliases">付款方式別名（逗號分隔，自動匹配帳單）</label>
-        <input id="acc-aliases" class="input" placeholder="例如：Apple Pay (HSBC Red), HSBC Red, HSBC 信用卡" value="${escapeHtml(seed ? (seed.aliases || '') : '')}" />
+        <input id="acc-aliases" class="input" placeholder="例如：Apple Pay (HSBC Red), HSBC Red, HSBC Red Card" value="${escapeHtml(seed ? (seed.aliases || '') : '')}" />
+      </div>
+      <div class="form-field full">
+        <label class="field-label" for="acc-last4">卡號尾 4 位（選填，自動識別銀行 Email／SMS）</label>
+        <input id="acc-last4" class="input num" placeholder="例如：1234（多張附屬卡或換卡可用逗號分隔）" value="${escapeHtml(seed ? (seed.last4 || '') : '')}" />
       </div>
       <div class="form-field">
         <label class="field-label" for="acc-stmt-day">月結單截數日 (0 = 按自然月)</label>
@@ -129,6 +134,15 @@ export function openAccountModal(existingAccount = null, prefill = null) {
       document.getElementById('acc-name').focus();
       return;
     }
+    const rawLast4 = document.getElementById('acc-last4').value.trim();
+    const cleanedTokens = rawLast4 ? rawLast4.split(/[,，/\s]+/).map((s) => s.replace(/^[*＊]+/, '').trim()).filter(Boolean) : [];
+    const invalidLast4 = cleanedTokens.some((tok) => !/^\d{4}$/.test(tok));
+    if (invalidLast4) {
+      showToast('卡號尾 4 位格式不正確（請輸入 4 位數字，多張可用逗號分隔）', 'error');
+      document.getElementById('acc-last4').focus();
+      return;
+    }
+    const last4 = normalizeAccountLast4(cleanedTokens);
     const saveBtn = document.getElementById('btn-acc-save');
     saveBtn.disabled = true;
     saveBtn.textContent = '儲存中...';
@@ -138,6 +152,7 @@ export function openAccountModal(existingAccount = null, prefill = null) {
       name,
       type: document.getElementById('acc-type').value,
       aliases: document.getElementById('acc-aliases').value.trim(),
+      last4,
       statement_day: Math.min(31, Math.max(0, Number(document.getElementById('acc-stmt-day').value) || 0)),
       due_day: Math.min(31, Math.max(0, Number(document.getElementById('acc-due-day').value) || 0)),
       monthly_target_hkd: Math.max(0, Number(document.getElementById('acc-target').value) || 0),

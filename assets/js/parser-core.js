@@ -20,7 +20,12 @@ import {
   parseTagsList,
   normalizeTagsString,
   getStatementCycleWindow,
+  parseAccountLast4List,
+  normalizeAccountLast4,
+  extractCardLast4,
+  isGenericCardPaymentMethod,
   matchAccountForTx,
+  resolvePaymentMethodDisplay,
   computePendingSplitHkd,
   normalizeOcrDraft,
   normalizeTaxReserveConfig,
@@ -100,7 +105,12 @@ export {
   parseTagsList,
   normalizeTagsString,
   getStatementCycleWindow,
+  parseAccountLast4List,
+  normalizeAccountLast4,
+  extractCardLast4,
+  isGenericCardPaymentMethod,
   matchAccountForTx,
+  resolvePaymentMethodDisplay,
   computePendingSplitHkd,
   normalizeOcrDraft,
   normalizeTaxReserveConfig,
@@ -219,7 +229,7 @@ export function isNonTransactionEmail(text, subject = '', sender = '') {
 
   const combined = `${subject || ''}\n${text || ''}`;
 
-  const failedRe = /unable\s+to\s+pay|reached\s+your\s+top[- ]?up\s+limit|payment\s+(?:failed|declined|unsuccessful)|transaction\s+(?:declined|failed|unsuccessful)|未能付款|交易失敗|付款失敗|已被拒絕/i;
+  const failedRe = /unable\s+to\s+pay|reached\s+your\s+top[- ]?up\s+limit|payment\s+(?:failed|declined|unsuccessful)|transaction\s+(?:declined|failed|unsuccessful)|未能付款|交易失敗|付款失敗|已被拒絕|被拒收|拒收|拒絕交易|交易被拒/i;
   if (failedRe.test(combined)) return true;
 
   const nonCashRe = /converted\s+rewardcash|rewardcash\s+to\s+moneyback|獎賞錢.{0,12}易賞錢|system\s+maintenance|系統維護|complete\s+your\s+mobile\s+wallet\s+setup|one[- ]time\s+password|\botp\b|一次性密碼|驗證碼|estatement|電子結單|「個人預算」/i;
@@ -393,8 +403,9 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
   if (/您已繳付信用卡款項|繳付您的信用卡款項|credit\s+card\s+payment\s+confirmation/i.test(full)) {
     const amt = extractCurrencyAmount(cleanBody) || extractCurrencyAmount(full);
     if (!amt) return null;
-    const cardMatch = cleanBody.match(/(?:結尾號碼為|ending\s+(?:with|in))[:：\s]*(\d{4})/i);
-    const repayMerch = cardMatch ? `信用卡還款 (*${cardMatch[1]})` : '信用卡還款';
+    const cardMatch = cleanBody.match(/(?:結尾號碼為|結尾數字|ending\s+(?:with|in))[:：\s]*(\d{4})/i);
+    const cardLast4 = cardMatch ? cardMatch[1] : extractCardLast4(cleanBody);
+    const repayMerch = cardLast4 ? `信用卡還款 (*${cardLast4})` : '信用卡還款';
     return {
       source: 'email',
       type: 'transfer',
@@ -403,6 +414,7 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
       amount_orig: amt.amount,
       currency: amt.currency,
       payment_method: 'HSBC 戶口',
+      card_last4: cardLast4,
       category_hint: '內部轉帳',
       status_hint: 'auto'
     };
@@ -490,6 +502,7 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
     const rawMerch = (tableMerch && tableMerch[1]) || (inlineMerch && inlineMerch[1]) || 'HSBC 信用卡消費';
     const merchant = normalizeMerchant(rawMerch);
     const transferCheck = detectTransferType(merchant, cleanBody);
+    const cardLast4 = extractCardLast4(cleanBody) || extractCardLast4(full);
 
     return {
       source: lower.includes('sms') || full.length < 220 ? 'sms' : 'email',
@@ -498,7 +511,8 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
       merchant_raw: formatEmailMerchantRaw(merchant, cleanSubj, cleanBody),
       amount_orig: amt.amount,
       currency: amt.currency,
-      payment_method: 'HSBC 信用卡',
+      payment_method: cardLast4 ? `HSBC (*${cardLast4})` : 'HSBC 信用卡',
+      card_last4: cardLast4,
       category_hint: transferCheck ? '內部轉帳' : undefined,
       status_hint: transferCheck ? 'auto' : undefined
     };
@@ -617,7 +631,7 @@ export function parseWalletNotification(title = '', subtitle = '', body = '') {
 
   if (isOctopus && isOctopusNonTransactionStateText(combined)) return null;
   if (/low\s+balance|balance\s+is\s+low|餘額不足|低餘額/i.test(combined)) return null;
-  if (/declined|failed|unsuccessful|cancelled|rejected|未能付款|交易失敗|付款失敗|已被拒絕/i.test(combined)) return null;
+  if (/declined|failed|unsuccessful|cancelled|rejected|未能付款|交易失敗|付款失敗|已被拒絕|被拒收|拒收|拒絕交易|交易被拒/i.test(combined)) return null;
   if (/ready\s+for\s+apple\s+pay|added\s+to\s+wallet|card\s+added|verification\s+code|驗證碼|已加入銀包|可以使用/i.test(combined)) return null;
 
   const cleanBody = stripBalanceSuffix(b);
@@ -845,6 +859,16 @@ export function mergeTransactions(existing, incoming) {
   if (!merged.merchant_raw && incoming.merchant_raw) {
     merged.merchant_raw = incoming.merchant_raw;
   }
+  const existingLast4 = normalizeAccountLast4(existing.card_last4).split(',')[0].trim() || extractCardLast4(existing.payment_method);
+  const incomingLast4 = normalizeAccountLast4(incoming.card_last4).split(',')[0].trim() || extractCardLast4(incoming.payment_method);
+  if (incomingLast4 && !existingLast4 && (isGenericCardPaymentMethod(existing.payment_method) || existing.source === 'email' || existing.source === 'sms' || existing.source === incoming.source)) {
+    merged.card_last4 = incomingLast4;
+  }
+  if (incoming.payment_method && isGenericCardPaymentMethod(existing.payment_method)) {
+    if (!isGenericCardPaymentMethod(incoming.payment_method) || (incomingLast4 && !existingLast4)) {
+      merged.payment_method = incoming.payment_method;
+    }
+  }
   const noteTag = `已合併 ${incoming.source || '通知'}`;
   if (!merged.note) {
     merged.note = noteTag;
@@ -863,11 +887,31 @@ function computeStatsForRows(rows = [], budgets = [], opts = {}) {
   let needsReviewCount = 0;
   let totalRecovered = 0;
 
+  const accounts = Array.isArray(opts.accounts) ? opts.accounts : [];
   const categoryMap = new Map();
   const methodMap = new Map();
   const sourceMap = new Map();
   const merchantMap = new Map();
   const dailyMap = new Map();
+
+  const recordMethodDelta = (t, src, delta, isRefund) => {
+    const resolved = resolvePaymentMethodDisplay(t, accounts, getSourceMeta(src).label);
+    const key = resolved.accountId ? `acc:${resolved.accountId}` : `pm:${normalizePaymentMethod(resolved.label, src)}`;
+    const prev = methodMap.get(key) || {
+      method: resolved.accountId ? resolved.label : normalizePaymentMethod(resolved.label, src),
+      label: resolved.accountId ? resolved.label : normalizePaymentMethod(resolved.label, src),
+      accountId: resolved.accountId,
+      accountColor: resolved.color || '',
+      cardLast4: resolved.cardLast4 || '',
+      amount: 0,
+      txCount: 0
+    };
+    prev.amount += delta;
+    if (!isRefund) prev.txCount += 1;
+    if (!prev.cardLast4 && resolved.cardLast4) prev.cardLast4 = resolved.cardLast4;
+    if (!prev.accountColor && resolved.color) prev.accountColor = resolved.color;
+    methodMap.set(key, prev);
+  };
 
   for (const t of rows) {
     if (t.status === 'needs_review') needsReviewCount += 1;
@@ -901,8 +945,7 @@ function computeStatsForRows(rows = [], budgets = [], opts = {}) {
       const src = t.source || 'manual';
       sourceMap.set(src, (sourceMap.get(src) || 0) - net);
 
-      const method = normalizePaymentMethod(t.payment_method, src);
-      methodMap.set(method, (methodMap.get(method) || 0) - net);
+      recordMethodDelta(t, src, -net, true);
 
       const merch = t.merchant || '未知商戶';
       const prevM = merchantMap.get(merch) || { merchant: merch, total: 0, count: 0, category: cat };
@@ -929,8 +972,7 @@ function computeStatsForRows(rows = [], budgets = [], opts = {}) {
     const src = t.source || 'manual';
     sourceMap.set(src, (sourceMap.get(src) || 0) + net);
 
-    const method = normalizePaymentMethod(t.payment_method, src);
-    methodMap.set(method, (methodMap.get(method) || 0) + net);
+    recordMethodDelta(t, src, net, false);
 
     const merch = t.merchant || '未知商戶';
     const prevM = merchantMap.get(merch) || { merchant: merch, total: 0, count: 0, category: cat };
@@ -986,12 +1028,16 @@ function computeStatsForRows(rows = [], budgets = [], opts = {}) {
     .filter((c) => c.amount > 0)
     .sort((a, b) => b.amount - a.amount);
 
-  const paymentMethodBreakdown = Array.from(methodMap.entries())
-    .map(([method, rawAmount]) => {
-      const amount = Math.round(Math.max(0, rawAmount) * 100) / 100;
+  const paymentMethodBreakdown = Array.from(methodMap.values())
+    .map((entry) => {
+      const amount = Math.round(Math.max(0, entry.amount) * 100) / 100;
       return {
-        method,
-        label: method,
+        method: entry.method,
+        label: entry.label,
+        accountId: entry.accountId || '',
+        accountColor: entry.accountColor || '',
+        cardLast4: entry.cardLast4 || '',
+        txCount: entry.txCount || 0,
         amount,
         pct: totalExpense > 0 ? Math.round((amount / totalExpense) * 1000) / 10 : 0
       };
@@ -1061,9 +1107,9 @@ function computeStatsForRows(rows = [], budgets = [], opts = {}) {
 /**
  * Compute comprehensive monthly statistics for Overview & Analytics.
  */
-export function computeMonthlyStats(transactions = [], budgets = [], yearMonth, taxReserve = null) {
+export function computeMonthlyStats(transactions = [], budgets = [], yearMonth, taxReserve = null, accounts = []) {
   const ymRows = activeTransactions(transactions).filter((t) => (t.date || '').startsWith(yearMonth));
-  return computeStatsForRows(ymRows, budgets, { yearMonth, taxReserve, activeMonths: 1 });
+  return computeStatsForRows(ymRows, budgets, { yearMonth, taxReserve, activeMonths: 1, accounts });
 }
 
 /**
@@ -1073,7 +1119,8 @@ export function computeRangeStats(transactions = [], budgets = [], rangeLabel = 
   return computeStatsForRows(activeTransactions(transactions), budgets, {
     rangeLabel,
     taxReserve: opts.taxReserve,
-    activeMonths: opts.activeMonths
+    activeMonths: opts.activeMonths,
+    accounts: opts.accounts
   });
 }
 
@@ -1515,7 +1562,7 @@ export function resolveAnalyticsPeriod(preset = 'month', anchorYm = '', customRa
 /**
  * Compute KPIs, monthly income/expense/investment series, and Top 5 category trends for a period.
  */
-export function computePeriodAnalytics(transactions = [], budgets = [], period = null, taxReserve = null) {
+export function computePeriodAnalytics(transactions = [], budgets = [], period = null, taxReserve = null, accounts = []) {
   const p = period || resolveAnalyticsPeriod('month');
   const round2 = (n) => Math.round(n * 100) / 100;
 
@@ -1537,7 +1584,7 @@ export function computePeriodAnalytics(transactions = [], budgets = [], period =
 
   const monthsInPeriod = Math.max(1, (p.months || []).length);
   const activeMonths = activeMonthSet.size > 0 ? activeMonthSet.size : monthsInPeriod;
-  const stats = computeRangeStats(periodTxs, budgets, p.label, { taxReserve, activeMonths });
+  const stats = computeRangeStats(periodTxs, budgets, p.label, { taxReserve, activeMonths, accounts });
   const monthlyAvgExpense = round2(stats.totalExpense / Math.max(1, activeMonths));
   const investRate = stats.afterTaxIncome > 0
     ? Math.round((stats.totalInvestment / stats.afterTaxIncome) * 1000) / 10
@@ -1549,7 +1596,7 @@ export function computePeriodAnalytics(transactions = [], budgets = [], period =
 
   const trendMonths = Array.isArray(p.trendMonths) && p.trendMonths.length ? p.trendMonths : (p.months || []);
   const monthlySeries = trendMonths.map((ym) => {
-    const mStats = computeMonthlyStats(transactions, budgets, ym, taxReserve);
+    const mStats = computeMonthlyStats(transactions, budgets, ym, taxReserve, accounts);
     const byCategory = {};
     for (const c of mStats.categoryBreakdown) {
       byCategory[c.category] = c.amount;
@@ -1624,6 +1671,7 @@ export function computePeriodAnalytics(transactions = [], budgets = [], period =
 export function computeMerchantInsights(transactions = [], period = null, options = {}) {
   const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
   const round1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
+  const accounts = Array.isArray(options.accounts) ? options.accounts : [];
   const validYmd = (value) => {
     const s = String(value || '').trim().slice(0, 10);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return '';
@@ -1777,7 +1825,8 @@ export function computeMerchantInsights(transactions = [], period = null, option
           item.categoryMap.set(cat, catInfo);
         }
 
-        const method = normalizePaymentMethod(tx.payment_method, tx.source || 'manual');
+        const resolvedMethod = resolvePaymentMethodDisplay(tx, accounts, getSourceMeta(tx.source || 'manual').label);
+        const method = resolvedMethod.accountId ? resolvedMethod.label : normalizePaymentMethod(tx.payment_method, tx.source || 'manual');
         const payInfo = item.paymentMap.get(method) || { method, count: 0, totalNet: 0, refundTotal: 0 };
         payInfo.totalNet = round2(payInfo.totalNet + net);
         if (isRefund) payInfo.refundTotal = round2(payInfo.refundTotal + Math.abs(net));

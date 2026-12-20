@@ -40,7 +40,7 @@ const TX_REQUIRED_HEADERS = [
   'deleted_at', 'deleted_by', 'classification_source', 'classification_confidence',
   'classification_reason', 'created_at', 'updated_at', 'row_version',
   'merged_into_id', 'refund_of_tx_id', 'category_allocations_json',
-  'attachment_refs_json', 'client_mutation_id'
+  'attachment_refs_json', 'client_mutation_id', 'card_last4'
 ];
 
 const AUTOMATION_EVENT_HEADERS = [
@@ -63,7 +63,7 @@ const STATEMENT_HEADERS = [
 
 const ACCOUNT_HEADERS = [
   'id', 'name', 'type', 'aliases', 'statement_day', 'due_day',
-  'monthly_target_hkd', 'color', 'active'
+  'monthly_target_hkd', 'color', 'active', 'last4'
 ];
 
 const CATEGORY_HEADERS = [
@@ -76,12 +76,13 @@ const NET_WORTH_SNAPSHOT_HEADERS = [
 ];
 
 const DEFAULT_ACCOUNTS_ = [
-  { id: 'acc_hsbc', name: 'HSBC 信用卡', type: 'credit_card', aliases: 'HSBC 信用卡,HSBC Red,HSBC Visa,Apple Pay (HSBC Red),Apple Pay (HSBC Visa),Apple Pay (HSBC),HSBC Credit Card,hsbc_card', statement_day: 15, due_day: 5, monthly_target_hkd: 8000, color: '#EF4444', active: true },
-  { id: 'acc_aeon', name: 'AEON Visa Credit Card', type: 'credit_card', aliases: 'AEON,AEON Visa,AEON Visa Credit Card', statement_day: 20, due_day: 10, monthly_target_hkd: 3000, color: '#A855F7', active: true },
-  { id: 'acc_dbs', name: 'DBS 信用卡', type: 'credit_card', aliases: 'DBS,DBS 信用卡,DBS Live Fresh,Apple Pay (DBS)', statement_day: 25, due_day: 15, monthly_target_hkd: 3000, color: '#F59E0B', active: true },
-  { id: 'acc_octopus', name: '八達通', type: 'wallet', aliases: '八達通,Octopus,Apple Wallet 八達通,Mobile Octopus', statement_day: 0, due_day: 0, monthly_target_hkd: 1500, color: '#F97316', active: true },
-  { id: 'acc_payme', name: 'PayMe', type: 'wallet', aliases: 'PayMe,payme', statement_day: 0, due_day: 0, monthly_target_hkd: 2000, color: '#E11D48', active: true },
-  { id: 'acc_cash', name: '現金', type: 'cash', aliases: '現金,Cash', statement_day: 0, due_day: 0, monthly_target_hkd: 1000, color: '#10B981', active: true }
+  { id: 'acc_hsbc_red', name: 'HSBC Red', type: 'credit_card', aliases: 'HSBC Red,HSBC Red Card,Apple Pay (HSBC Red)', last4: '', statement_day: 0, due_day: 0, monthly_target_hkd: 5000, color: '#EF4444', active: true },
+  { id: 'acc_hsbc_everymile', name: 'HSBC EveryMile', type: 'credit_card', aliases: 'HSBC EveryMile,HSBC EveryMile Card,HSBC Visa,Apple Pay (HSBC EveryMile),Apple Pay (HSBC Visa)', last4: '', statement_day: 0, due_day: 0, monthly_target_hkd: 5000, color: '#0EA5E9', active: true },
+  { id: 'acc_aeon', name: 'AEON Visa Credit Card', type: 'credit_card', aliases: 'AEON,AEON Visa,AEON Visa Credit Card', last4: '', statement_day: 20, due_day: 10, monthly_target_hkd: 3000, color: '#A855F7', active: true },
+  { id: 'acc_dbs', name: 'DBS 信用卡', type: 'credit_card', aliases: 'DBS,DBS 信用卡,DBS信用卡,DBS Live Fresh,Apple Pay (DBS)', last4: '', statement_day: 25, due_day: 15, monthly_target_hkd: 3000, color: '#F59E0B', active: true },
+  { id: 'acc_octopus', name: '八達通', type: 'wallet', aliases: '八達通,Octopus,Apple Wallet 八達通,Mobile Octopus', last4: '', statement_day: 0, due_day: 0, monthly_target_hkd: 1500, color: '#F97316', active: true },
+  { id: 'acc_payme', name: 'PayMe', type: 'wallet', aliases: 'PayMe,payme', last4: '', statement_day: 0, due_day: 0, monthly_target_hkd: 2000, color: '#E11D48', active: true },
+  { id: 'acc_cash', name: '現金', type: 'cash', aliases: '現金,Cash', last4: '', statement_day: 0, due_day: 0, monthly_target_hkd: 1000, color: '#10B981', active: true }
 ];
 
 const DEFAULT_CATEGORIES_ = [
@@ -553,6 +554,13 @@ function formatEmailMerchantRaw(merchant, subject, cleanBody) {
   if (merch && summary.slice(0, 80).toLowerCase().indexOf(merch.toLowerCase()) === -1) {
     summary = merch + ' | ' + summary;
   }
+  const cardLast4 = extractCardLast4(cleanBody);
+  if (cardLast4) {
+    const badge = ' [卡尾 *' + cardLast4 + ']';
+    if (summary.indexOf('*' + cardLast4) === -1) {
+      return summary.slice(0, 160 - badge.length) + badge;
+    }
+  }
   return summary.slice(0, 160);
 }
 
@@ -666,6 +674,10 @@ function findDuplicateTransaction(incoming, existingList, options) {
 
     const sameSource = incoming.source === item.source;
     if (sameSource && diffMinutes > 2) continue;
+
+    const incLast4 = firstCardLast4_(incoming.card_last4) || extractCardLast4(incoming.payment_method);
+    const itemLast4 = firstCardLast4_(item.card_last4) || extractCardLast4(item.payment_method);
+    if (incLast4 && itemLast4 && incLast4 !== itemLast4) continue;
 
     if (!isGenericDedupMerchant(m1) && !isGenericDedupMerchant(m2) && !merchantsLikelySame(m1, m2)) {
       if (sameSource || amtDiff > 0.01) continue;
@@ -864,6 +876,56 @@ function getStatementCycleWindow(statementDay, referenceDateStr) {
   };
 }
 
+function parseAccountLast4List(raw) {
+  const input = Array.isArray(raw) ? raw.join(',') : String(raw || '');
+  const matches = input.replace(/[*＊]/g, ' ').match(/(?:^|[^\d])(\d{4})(?=$|[^\d])/g) || [];
+  const seen = {};
+  const out = [];
+  for (let i = 0; i < matches.length; i++) {
+    const digits = matches[i].match(/\d{4}/);
+    if (!digits) continue;
+    const code = digits[0];
+    if (seen[code]) continue;
+    seen[code] = true;
+    out.push(code);
+  }
+  return out;
+}
+
+function normalizeAccountLast4(raw) {
+  return parseAccountLast4List(raw).join(', ');
+}
+
+function firstCardLast4_(raw) {
+  const list = parseAccountLast4List(raw);
+  return list.length ? list[0] : '';
+}
+
+function extractCardLast4(text) {
+  const s = String(text || '');
+  if (!s) return '';
+  const patterns = [
+    /(?:credit\s+card\s+number|card\s+number|信用卡號碼)[^\d]{0,40}(?:ending\s*(?:with|in)|結尾數字|結尾號碼為?|尾號為?)?[\s:*#\-]*(\d{4})(?!\d)/i,
+    /(?:ending\s+(?:with|in)|card\s+ending|last\s*4(?:\s*digits)?|結尾數字|結尾號碼為?|尾號為?|卡尾)[\s:*#\-]*(\d{4})(?!\d)/i,
+    /(?:hsbc|dbs|aeon|citi|visa|master(?:card)?|card|信用卡|還款)\s*\(\s*[*＊]\s*(\d{4})\s*\)/i
+  ];
+  for (let i = 0; i < patterns.length; i++) {
+    const m = s.match(patterns[i]);
+    if (m && m[1]) return m[1];
+  }
+  return '';
+}
+
+function isGenericCardPaymentMethod(paymentMethod) {
+  const pm = String(paymentMethod || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!pm) return true;
+  if (/^(?:hsbc|hsbc\s*[滙匯]豐|[滙匯]豐|hsbc\s*信用卡|hsbc\s*credit\s*card|hsbc_card|hsbc\s*card|apple\s*pay|apple\s*pay\s*\(\s*hsbc(?:\s*visa|\s*master(?:card)?|\s*[滙匯]豐)?\s*\)|credit\s*card|信用卡|card)$/.test(pm)) {
+    return true;
+  }
+  if (/^hsbc\s*\(\s*[*＊]\s*\d{4}\s*\)$/.test(pm)) return true;
+  return false;
+}
+
 function matchAccountForTx(tx, accounts) {
   const list = Array.isArray(accounts) ? accounts : [];
   const activeAccounts = [];
@@ -876,6 +938,16 @@ function matchAccountForTx(tx, accounts) {
   if (!tx || !activeAccounts.length) return null;
 
   const pm = String(tx.payment_method || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const txLast4 = firstCardLast4_(tx.card_last4) || extractCardLast4(tx.payment_method);
+
+  if (txLast4) {
+    for (let i = 0; i < activeAccounts.length; i++) {
+      const acc = activeAccounts[i];
+      const codes = parseAccountLast4List(acc.last4);
+      if (codes.indexOf(txLast4) !== -1) return acc;
+    }
+  }
+
   const srcMap = {
     apple_pay: 'apple pay',
     octopus: '八達通',
@@ -886,13 +958,18 @@ function matchAccountForTx(tx, accounts) {
     manual: '現金'
   };
   const srcFallback = srcMap[String(tx.source || '').trim().toLowerCase()] || '';
+  const genericPm = isGenericCardPaymentMethod(pm);
 
-  const findBestForString = function (needle) {
+  const findBestForString = function (needle, isGenericNeedle) {
     if (!needle) return null;
     let best = null;
     let bestScore = -1;
     for (let i = 0; i < activeAccounts.length; i++) {
       const acc = activeAccounts[i];
+      const accLast4 = parseAccountLast4List(acc.last4);
+      // Do not misattribute a transaction with an explicit unmatched last4
+      // to a card account that explicitly owns different last4 digits.
+      if (txLast4 && accLast4.length && accLast4.indexOf(txLast4) === -1) continue;
       const tokens = [String(acc.name || '')].concat(String(acc.aliases || '').split(/[,，|\n]/));
       for (let j = 0; j < tokens.length; j++) {
         const tok = tokens[j].replace(/\s+/g, ' ').trim().toLowerCase();
@@ -902,7 +979,7 @@ function matchAccountForTx(tx, accounts) {
           score = 10000 + tok.length;
         } else if (needle.indexOf(tok) !== -1) {
           score = 1000 + tok.length;
-        } else if (needle.length >= 3 && tok.indexOf(needle) !== -1) {
+        } else if (!isGenericNeedle && needle.length >= 3 && tok.indexOf(needle) !== -1) {
           score = 500 + needle.length;
         }
         if (score > bestScore) {
@@ -914,7 +991,41 @@ function matchAccountForTx(tx, accounts) {
     return best;
   };
 
-  return findBestForString(pm) || findBestForString(srcFallback);
+  if (pm) {
+    const matchedByPm = findBestForString(pm, genericPm);
+    if (matchedByPm) return matchedByPm;
+    if (txLast4) return null;
+    if (genericPm) return null;
+  }
+  if (txLast4) return null;
+  return findBestForString(srcFallback, isGenericCardPaymentMethod(srcFallback));
+}
+
+function resolvePaymentMethodDisplay(tx, accounts, fallbackLabel) {
+  const row = tx || {};
+  const accList = Array.isArray(accounts) ? accounts : [];
+  const rawPm = String(row.payment_method || '').replace(/\s+/g, ' ').trim();
+  const cardLast4 = firstCardLast4_(row.card_last4) || extractCardLast4(rawPm);
+  const matched = matchAccountForTx(row, accList);
+  if (matched) {
+    return {
+      label: String(matched.name || rawPm || fallbackLabel || '其他'),
+      accountId: String(matched.id || matched.name || ''),
+      accountName: String(matched.name || ''),
+      color: String(matched.color || ''),
+      cardLast4: cardLast4,
+      isGeneric: false
+    };
+  }
+  const displayLabel = rawPm || String(fallbackLabel || '其他');
+  return {
+    label: displayLabel,
+    accountId: '',
+    accountName: '',
+    color: '',
+    cardLast4: cardLast4,
+    isGeneric: isGenericCardPaymentMethod(rawPm)
+  };
 }
 
 function computePendingSplitHkd(tx) {
@@ -1551,9 +1662,11 @@ function filterTransactions(transactions, filters, context) {
     if (maxAmount !== null && !isNaN(maxAmount) && amount > maxAmount) return false;
     if (query) {
       var allocationText = parseCategoryAllocations(tx).map(function (item) { return item.category; }).join(' ');
+      var matchedForSearch = matchAccountForTx(tx, accounts);
       var haystack = [
         tx.merchant, tx.merchant_raw, tx.note, tx.category, allocationText, tx.split_with,
-        tx.tags, tx.payment_method, tx.source, tx.type, tx.status, tx.amount_hkd,
+        tx.tags, tx.payment_method, tx.card_last4, matchedForSearch ? matchedForSearch.name : '',
+        tx.source, tx.type, tx.status, tx.amount_hkd,
         tx.amount_orig, tx.my_share_hkd, tx.date
       ].join(' ').toLowerCase();
       if (haystack.indexOf(query) === -1) return false;
@@ -1991,6 +2104,7 @@ function detectCsvMapping(headers) {
     category: ['分類', 'category'],
     type: ['類型', 'type', 'transaction type'],
     paymentMethod: ['付款方式', 'payment_method', 'payment method', 'account', 'card'],
+    cardLast4: ['卡尾4位', '卡尾', 'card_last4', 'last4'],
     source: ['來源', 'source'],
     status: ['狀態', 'status'],
     note: ['備註', 'note', 'notes', 'memo'],
@@ -2016,6 +2130,7 @@ function detectCsvMapping(headers) {
     }
   });
   mapping.payment_method = mapping.paymentMethod;
+  mapping.card_last4 = mapping.cardLast4;
   mapping.source_ref = mapping.sourceRef;
   mapping.category_allocations = mapping.allocations;
   return mapping;
@@ -2057,6 +2172,7 @@ function planCsvImport(records, mapping, existingTransactions, options) {
   var opts = options || {};
   var map = Object.assign({}, mapping || {});
   if (!map.paymentMethod && map.payment_method) map.paymentMethod = map.payment_method;
+  if (!map.cardLast4 && map.card_last4) map.cardLast4 = map.card_last4;
   if (!map.sourceRef && map.source_ref) map.sourceRef = map.source_ref;
   if (!map.allocations && map.category_allocations) map.allocations = map.category_allocations;
   var existing = existingTransactions || [];
@@ -2106,6 +2222,7 @@ function planCsvImport(records, mapping, existingTransactions, options) {
       recovered_hkd: recovered,
       my_share_hkd: roundMoney_(amountHkd - recovered),
       payment_method: get('paymentMethod') || 'CSV 匯入',
+      card_last4: normalizeAccountLast4(get('cardLast4')),
       status: opts.trustStatus && get('status') ? get('status') : 'needs_review',
       note: get('note'),
       source_ref: sourceRef,
@@ -3672,18 +3789,22 @@ function findUnconfiguredCardPaymentMethods(transactions, accounts, options) {
     if (excluded[lower]) return;
     // CRITICAL: omit tx.source so source fallback ('email' -> 'hsbc 信用卡') does not falsely match!
     // Also ignore 'cash' account substring matches (e.g. 'Citi Cash Back Visa' matching 'Cash').
-    var matchedAcc = matchAccountForTx({ payment_method: rawPm }, accList);
+    var txLast4 = firstCardLast4_(tx.card_last4) || extractCardLast4(rawPm);
+    var matchedAcc = matchAccountForTx({ payment_method: rawPm, card_last4: txLast4 }, accList);
     if (matchedAcc && !(matchedAcc.type === 'cash' && cardHintRe.test(rawPm))) return;
 
-    if (!grouped[lower]) {
-      grouped[lower] = {
-        paymentMethod: rawPm,
+    var keyLabel = txLast4 && rawPm.indexOf(txLast4) === -1 ? (rawPm + ' (*' + txLast4 + ')') : rawPm;
+    var groupKey = keyLabel.toLowerCase();
+    if (!grouped[groupKey]) {
+      grouped[groupKey] = {
+        paymentMethod: keyLabel,
+        last4: txLast4,
         count: 0,
         totalHkd: 0,
         lastDate: ''
       };
     }
-    var g = grouped[lower];
+    var g = grouped[groupKey];
     g.count += 1;
     g.totalHkd = roundMoney_(g.totalHkd + Math.abs(Number(tx.amount_hkd) || 0));
     var d = String(tx.date || '').slice(0, 10);
@@ -3701,6 +3822,7 @@ function findUnconfiguredCardPaymentMethods(transactions, accounts, options) {
     if (suggestedName && aliases.indexOf(suggestedName) === -1) aliases.push(suggestedName);
     out.push({
       paymentMethod: g.paymentMethod,
+      last4: g.last4 || '',
       suggestedName: suggestedName,
       suggestedAliases: aliases.join(', '),
       count: g.count,
@@ -4534,7 +4656,12 @@ function computeBalanceSheet(options) {
     parseTagsList: parseTagsList,
     normalizeTagsString: normalizeTagsString,
     getStatementCycleWindow: getStatementCycleWindow,
+    parseAccountLast4List: parseAccountLast4List,
+    normalizeAccountLast4: normalizeAccountLast4,
+    extractCardLast4: extractCardLast4,
+    isGenericCardPaymentMethod: isGenericCardPaymentMethod,
     matchAccountForTx: matchAccountForTx,
+    resolvePaymentMethodDisplay: resolvePaymentMethodDisplay,
     computePendingSplitHkd: computePendingSplitHkd,
     normalizeOcrDraft: normalizeOcrDraft,
     normalizeTaxReserveConfig: normalizeTaxReserveConfig,
@@ -5010,6 +5137,7 @@ function normalizeTransactionForOutput_(tx) {
   out.category_allocations_json = String(out.category_allocations_json || '');
   out.attachment_refs_json = String(out.attachment_refs_json || '');
   out.client_mutation_id = String(out.client_mutation_id || '');
+  out.card_last4 = SharedCore.normalizeAccountLast4(out.card_last4 || '');
   return out;
 }
 
@@ -5166,6 +5294,7 @@ function getAccountsList_() {
       name: String(r.name || '').trim(),
       type: String(r.type || 'credit_card').trim(),
       aliases: String(r.aliases || '').trim(),
+      last4: SharedCore.normalizeAccountLast4(r.last4 || ''),
       statement_day: Math.min(31, Math.max(0, Number(r.statement_day) || 0)),
       due_day: Math.min(31, Math.max(0, Number(r.due_day) || 0)),
       monthly_target_hkd: Math.max(0, Number(r.monthly_target_hkd) || 0),
@@ -5847,6 +5976,18 @@ function processIncomingTransactionInternal_(payload) {
     const ts = formatTimestampHkt_(tsDate);
     const dateStr = formatDateHkt_(tsDate);
 
+    const parsedCardLast4 = SharedCore.normalizeAccountLast4(parsed.card_last4 || '') || SharedCore.extractCardLast4(parsed.payment_method || '');
+    const accountsList = getAccountsList_();
+    let resolvedPaymentMethod = parsed.payment_method || '';
+    if (parsedCardLast4 || (resolvedPaymentMethod && parsed.type !== 'transfer')) {
+      const matchedAcc = parsed.type === 'transfer' && resolvedPaymentMethod === 'HSBC 戶口'
+        ? null
+        : SharedCore.matchAccountForTx({ payment_method: resolvedPaymentMethod, card_last4: parsedCardLast4, source: parsed.source || '' }, accountsList);
+      if (matchedAcc && matchedAcc.name && (parsedCardLast4 || !SharedCore.isGenericCardPaymentMethod(resolvedPaymentMethod))) {
+        resolvedPaymentMethod = matchedAcc.name;
+      }
+    }
+
     const incoming = {
       id: String(payload.id || ('tx_' + Utilities.getUuid().slice(0, 8))),
       timestamp: ts,
@@ -5862,7 +6003,8 @@ function processIncomingTransactionInternal_(payload) {
       amount_hkd: fx.amount_hkd,
       my_share_hkd: fx.amount_hkd,
       recovered_hkd: 0,
-      payment_method: parsed.payment_method || '',
+      payment_method: resolvedPaymentMethod,
+      card_last4: parsedCardLast4,
       status: parsed.status_hint || 'auto',
       note: parsed.note || '',
       dedup_key: dateStr + '_' + fx.amount_hkd.toFixed(2),
@@ -5970,6 +6112,16 @@ function processIncomingTransactionInternal_(payload) {
       const updates = { note: mergedNote, status: dup.status };
       if ((!dup.merchant || dup.merchant.indexOf('HSBC') === 0 || isGenericOctopusMerchant_(dup.merchant)) && incoming.merchant && incoming.merchant.indexOf('HSBC') !== 0 && !isGenericOctopusMerchant_(incoming.merchant)) {
         updates.merchant = incoming.merchant;
+      }
+      const dupLast4 = SharedCore.normalizeAccountLast4(dup.card_last4 || '').split(',')[0].trim() || SharedCore.extractCardLast4(dup.payment_method || '');
+      const incLast4 = SharedCore.normalizeAccountLast4(incoming.card_last4 || '').split(',')[0].trim() || SharedCore.extractCardLast4(incoming.payment_method || '');
+      const dupIsGeneric = SharedCore.isGenericCardPaymentMethod(dup.payment_method);
+      const incIsGeneric = SharedCore.isGenericCardPaymentMethod(incoming.payment_method);
+      if (incLast4 && !dupLast4 && (dupIsGeneric || dup.source === 'email' || dup.source === 'sms' || dup.source === incoming.source)) {
+        updates.card_last4 = incLast4;
+      }
+      if (incoming.payment_method && dupIsGeneric && (!incIsGeneric || (incLast4 && !dupLast4))) {
+        updates.payment_method = incoming.payment_method;
       }
       updateTransactionById_(dup.id, updates, false, { actor: 'automation', action: 'merge_duplicate', label: '復原合併' });
       return { ok: true, action: 'merged', id: dup.id };
@@ -6426,7 +6578,7 @@ function isNonTransactionEmail_(text, subject, sender) {
   }
 
   const combined = String(subject || '') + '\n' + String(text || '');
-  if (/unable\s+to\s+pay|reached\s+your\s+top[- ]?up\s+limit|payment\s+(?:failed|declined|unsuccessful)|transaction\s+(?:declined|failed|unsuccessful)|未能付款|交易失敗|付款失敗|已被拒絕/i.test(combined)) {
+  if (/unable\s+to\s+pay|reached\s+your\s+top[- ]?up\s+limit|payment\s+(?:failed|declined|unsuccessful)|transaction\s+(?:declined|failed|unsuccessful)|未能付款|交易失敗|付款失敗|已被拒絕|被拒收|拒收|拒絕交易|交易被拒/i.test(combined)) {
     return true;
   }
   if (/converted\s+rewardcash|rewardcash\s+to\s+moneyback|獎賞錢.{0,12}易賞錢|system\s+maintenance|系統維護|complete\s+your\s+mobile\s+wallet\s+setup|one[- ]time\s+password|\botp\b|一次性密碼|驗證碼|estatement|電子結單|「個人預算」/i.test(combined)) {
@@ -6554,14 +6706,15 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
   if (/您已繳付信用卡款項|繳付您的信用卡款項|credit\s+card\s+payment\s+confirmation/i.test(full)) {
     const amt = extractCurrencyAmount_(cleanBody) || extractCurrencyAmount_(full);
     if (!amt) return null;
-    const cardMatch = cleanBody.match(/(?:結尾號碼為|ending\s+(?:with|in))[:：\s]*(\d{4})/i);
-    const repayMerch = cardMatch ? '信用卡還款 (*' + cardMatch[1] + ')' : '信用卡還款';
+    const cardMatch = cleanBody.match(/(?:結尾號碼為|結尾數字|ending\s+(?:with|in))[:：\s]*(\d{4})/i);
+    const cardLast4 = cardMatch ? cardMatch[1] : SharedCore.extractCardLast4(cleanBody);
+    const repayMerch = cardLast4 ? '信用卡還款 (*' + cardLast4 + ')' : '信用卡還款';
     return {
       source: 'email', type: 'transfer',
       merchant: repayMerch,
       merchant_raw: SharedCore.formatEmailMerchantRaw(repayMerch, cleanSubj, cleanBody),
       amount_orig: amt.amount, currency: amt.currency,
-      payment_method: 'HSBC 戶口', category_hint: '內部轉帳', status_hint: 'auto'
+      payment_method: 'HSBC 戶口', card_last4: cardLast4, category_hint: '內部轉帳', status_hint: 'auto'
     };
   }
 
@@ -6631,6 +6784,7 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
     const rawMerch = (tableMerch && tableMerch[1]) || (inlineMerch && inlineMerch[1]) || 'HSBC 信用卡消費';
     const merchant = normalizeMerchant_(rawMerch);
     const transferType = detectTransferType_(merchant, cleanBody);
+    const cardLast4 = SharedCore.extractCardLast4(cleanBody) || SharedCore.extractCardLast4(full);
 
     return {
       source: lower.indexOf('sms') !== -1 || full.length < 220 ? 'sms' : 'email',
@@ -6639,7 +6793,8 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
       merchant_raw: SharedCore.formatEmailMerchantRaw(merchant, cleanSubj, cleanBody),
       amount_orig: amt.amount,
       currency: amt.currency,
-      payment_method: 'HSBC 信用卡',
+      payment_method: cardLast4 ? ('HSBC (*' + cardLast4 + ')') : 'HSBC 信用卡',
+      card_last4: cardLast4,
       category_hint: transferType ? '內部轉帳' : '',
       status_hint: transferType ? 'auto' : ''
     };
@@ -6831,7 +6986,7 @@ function parseWithGeminiFallback_(rawText, subject) {
     '- 獎賞錢/積分轉換 (RewardCash to MoneyBack)\n' +
     '- 一次性密碼 OTP、系統維護、電子結單或錢包設定提示\n' +
     '主旨：' + subject + '\n內容：' + cleanText +
-    '\n只回覆純 JSON：{"is_transaction":true,"merchant":"商戶或對方姓名","amount_orig":0,"currency":"HKD","type":"expense或income或transfer或refund","payment_method":"HSBC或PayMe"}';
+    '\n只回覆純 JSON：{"is_transaction":true,"merchant":"商戶或對方姓名","amount_orig":0,"currency":"HKD","type":"expense或income或transfer或refund","payment_method":"HSBC或PayMe","card_last4":"如有卡尾4位數字，否則留空"}';
 
   const text = callGeminiText_(apiKey, prompt);
   if (!text) return null;
@@ -7136,7 +7291,7 @@ function parseWalletNotification_(title, subtitle, body) {
   // Filter non-transaction notifications (low balance, card setup/verification, declined, entry tap without fare)
   if (isOctopus && SharedCore.isOctopusNonTransactionStateText(combined)) return null;
   if (/low\s+balance|balance\s+is\s+low|餘額不足|低餘額/i.test(combined)) return null;
-  if (/declined|failed|unsuccessful|cancelled|rejected|未能付款|交易失敗|付款失敗|已被拒絕/i.test(combined)) return null;
+  if (/declined|failed|unsuccessful|cancelled|rejected|未能付款|交易失敗|付款失敗|已被拒絕|被拒收|拒收|拒絕交易|交易被拒/i.test(combined)) return null;
   if (/ready\s+for\s+apple\s+pay|added\s+to\s+wallet|card\s+added|verification\s+code|驗證碼|已加入銀包|可以使用/i.test(combined)) return null;
 
   const cleanBody = stripBalanceSuffix_(b);
@@ -8734,7 +8889,8 @@ function replaceAccounts_(list) {
           Math.min(31, Math.max(0, Number(a && a.due_day) || 0)),
           Math.max(0, Number(a && a.monthly_target_hkd) || 0),
           sanitizeSheetValue_('color', safeColor),
-          !a || a.active !== false
+          !a || a.active !== false,
+          sanitizeSheetValue_('last4', SharedCore.normalizeAccountLast4(a && a.last4))
         ];
       });
       sheet.getRange(2, 1, rows.length, ACCOUNT_HEADERS.length).setValues(rows);
@@ -10448,12 +10604,16 @@ function notifyNewTransactionIfEnabled_(tx) {
     ? String(tx.timestamp).slice(0, 16).replace('T', ' ')
     : String(tx.date || '');
 
+  const baseSrcLabel = tx.payment_method || formatSourceLabel_(tx.source);
+  const srcLabel = tx.card_last4 && baseSrcLabel.indexOf(tx.card_last4) === -1
+    ? (baseSrcLabel + ' (*' + tx.card_last4 + ')')
+    : baseSrcLabel;
   const lines = [
     header,
     '商戶：<b>' + escapeTelegramHtml_(tx.merchant || '未知商戶') + '</b>',
     '金額：<b>' + escapeTelegramHtml_(amountLine) + '</b>',
     '分類：' + escapeTelegramHtml_(tx.category || '其他'),
-    '來源：' + escapeTelegramHtml_(tx.payment_method || formatSourceLabel_(tx.source)),
+    '來源：' + escapeTelegramHtml_(srcLabel),
     '時間：' + escapeTelegramHtml_(timePart)
   ];
   if (isPendingOctopus) {

@@ -488,6 +488,7 @@ export function renderSettings(root) {
                         <div style="font-weight:600;font-size:13px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                           <span style="width:9px;height:9px;border-radius:50%;background:${escapeHtml(acc.color || '#6366F1')};display:inline-block;flex-shrink:0;"></span>
                           <span>${escapeHtml(acc.name)}</span>
+                          ${acc.last4 ? `<span class="tag num">*${escapeHtml(String(acc.last4).split(',')[0].trim())}</span>` : ''}
                           <span class="tag">${escapeHtml(typeText)}</span>
                           ${isInactive ? '<span class="tag paused">已停用</span>' : ''}
                         </div>
@@ -1103,6 +1104,7 @@ export function renderSettings(root) {
         name: card.suggestedName,
         type: 'credit_card',
         aliases: card.suggestedAliases,
+        last4: card.last4 || '',
         statement_day: 15,
         due_day: 5
       });

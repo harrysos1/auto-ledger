@@ -324,7 +324,7 @@ export function renderCategoryTrendChart(canvas, categoryTrend = { labels: [], s
   chartRegistry.set(canvas.id, chart);
 }
 
-export function renderPaymentMethodChart(canvas, paymentBreakdown = [], mode = 'method') {
+export function renderPaymentMethodChart(canvas, paymentBreakdown = [], mode = 'method', onSelectItem = null) {
   const Chart = getChartLib();
   if (!Chart || !canvas) return;
   destroyExisting(canvas);
@@ -336,7 +336,8 @@ export function renderPaymentMethodChart(canvas, paymentBreakdown = [], mode = '
 
   const isSource = mode === 'source';
   const labels = items.map((p) => (isSource ? (p.label || getSourceMeta(p.source).label) : (p.method || p.label || getSourceMeta(p.source).label)));
-  const colors = items.map((p, idx) => (isSource ? getSourceMeta(p.source).color : getPaymentMethodColor(labels[idx], idx)));
+  const colors = items.map((p, idx) => (isSource ? getSourceMeta(p.source).color : (p.accountColor || getPaymentMethodColor(labels[idx], idx))));
+  const canClick = typeof onSelectItem === 'function' && paymentBreakdown.length > 0;
 
   const chart = new Chart(canvas, {
     type: 'bar',
@@ -356,6 +357,20 @@ export function renderPaymentMethodChart(canvas, paymentBreakdown = [], mode = '
       indexAxis: 'y',
       responsive: true,
       maintainAspectRatio: false,
+      onClick: canClick
+        ? (_evt, elements) => {
+            if (!elements || !elements.length) return;
+            const item = items[elements[0].index];
+            if (item) onSelectItem(item, mode);
+          }
+        : undefined,
+      onHover: canClick
+        ? (evt, elements) => {
+            if (evt && evt.native && evt.native.target) {
+              evt.native.target.style.cursor = elements && elements.length ? 'pointer' : 'default';
+            }
+          }
+        : undefined,
       scales: {
         x: {
           beginAtZero: true,
@@ -379,7 +394,8 @@ export function renderPaymentMethodChart(canvas, paymentBreakdown = [], mode = '
           callbacks: {
             label: (c) => {
               const p = items[c.dataIndex];
-              return ` ${formatHKD(c.raw)} (${p ? p.pct : 0}%)`;
+              const cntText = p && p.txCount ? ` · ${p.txCount} 筆` : '';
+              return ` ${formatHKD(c.raw)} (${p ? p.pct : 0}%${cntText})`;
             }
           }
         }

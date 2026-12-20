@@ -14,15 +14,18 @@ import {
   computePendingSplitHkd,
   computeSplitSummary,
   convertToHkd,
+  extractCardLast4,
   formatClassificationMeta,
   isDeletedTransaction,
   isGenericPlaceholderMerchant,
   matchAccountForTx,
+  normalizeAccountLast4,
   normalizeCategoryAllocations,
   normalizeTagsString,
   parseCategoryAllocations,
   parseTagsList,
-  refundSummaryForTransaction
+  refundSummaryForTransaction,
+  resolvePaymentMethodDisplay
 } from '../parser-core.js';
 import { evaluateSimpleMath } from '../shared-core.js';
 import { LedgerApi } from '../api.js';
@@ -969,6 +972,8 @@ export function openEditModal(tx) {
   const counterparties = getRecentCounterparties(state.transactions);
   const recentTags = getRecentTags(state.transactions, state.defaultTripTag);
   const methodOptions = getAccountMethodOptions(state.accounts);
+  const txCardLast4 = normalizeAccountLast4(tx.card_last4).split(',')[0].trim() || extractCardLast4(tx.payment_method);
+  const resolvedPay = resolvePaymentMethodDisplay(tx, state.accounts || [], '');
   const hasPendingAa = computeSplitSummary(state.transactions).totalPending > 0;
   let allocations = parseCategoryAllocations(tx);
   const refundInfo = tx.type === 'expense' ? refundSummaryForTransaction(tx, state.transactions) : null;
@@ -1020,10 +1025,11 @@ export function openEditModal(tx) {
       </div>
       <div class="form-field full">
         <label class="field-label" for="edit-method">付款工具 / 帳戶</label>
-        <input id="edit-method" class="input" list="edit-method-list" value="${escapeHtml(tx.payment_method || '')}" placeholder="例如：HSBC 信用卡、PayMe、八達通" />
+        <input id="edit-method" class="input" list="edit-method-list" value="${escapeHtml(tx.payment_method || '')}" placeholder="例如：HSBC Red、HSBC EveryMile、PayMe、八達通" />
         <datalist id="edit-method-list">
           ${methodOptions.map((m) => `<option value="${escapeHtml(m)}"></option>`).join('')}
         </datalist>
+        ${txCardLast4 ? `<div class="field-hint" style="margin-top:4px;font-size:11.5px;color:var(--text-muted);">識別卡尾：<strong class="num">*${escapeHtml(txCardLast4)}</strong>${resolvedPay.accountName ? ` · 對應帳戶「${escapeHtml(resolvedPay.accountName)}」` : ' · 尚未對應帳戶，可於設定頁填入尾號'}</div>` : ''}
       </div>
       <div class="form-field full">
         <label class="field-label">幣別快捷切換</label>
@@ -1147,6 +1153,7 @@ export function openEditModal(tx) {
         <div class="raw-preview-meta">
           <span class="tag">${escapeHtml(getSourceMeta(tx.source).label)}</span>
           ${tx.payment_method ? `<span>${escapeHtml(tx.payment_method)}</span>` : ''}
+          ${txCardLast4 ? `<span class="tag num">*${escapeHtml(txCardLast4)}</span>` : ''}
           ${dateVal ? `<span>· ${escapeHtml(dateVal)}${formatHktTime(tx.timestamp) ? ` ${escapeHtml(formatHktTime(tx.timestamp))}` : ''}</span>` : ''}
           ${tx.linked_tx_id ? `<span class="tag aa">關聯：${escapeHtml(tx.linked_tx_id)}</span>` : ''}
         </div>
@@ -1875,7 +1882,11 @@ export function openRecurringModal(existingRec = null, prefill = null) {
   const initialCat = (seed && seed.category && !['投資儲蓄', '收入'].includes(seed.category))
     ? seed.category
     : '訂閱服務';
-  const initialMethod = String((seed && seed.payment_method) || 'HSBC 信用卡').trim() || 'HSBC 信用卡';
+  const activeCards = (state.accounts || []).filter(
+    (a) => a && a.name && a.type === 'credit_card' && a.active !== false && String(a.active).toLowerCase() !== 'false'
+  );
+  const fallbackRecMethod = (activeCards[0] && activeCards[0].name) || 'HSBC 信用卡';
+  const initialMethod = String((seed && seed.payment_method) || fallbackRecMethod).trim() || fallbackRecMethod;
   const methodOptions = [];
   const seenMethods = new Set();
   [

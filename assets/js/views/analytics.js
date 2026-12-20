@@ -1,4 +1,4 @@
-import { formatCurrencyAmount, formatHKD, formatHktDate, getActiveCategories, getCategoryMeta, getCurrentHktYearMonth } from '../config.js';
+import { formatCurrencyAmount, formatHKD, formatHktDate, getActiveCategories, getCategoryMeta, getCurrentHktYearMonth, getPaymentMethodColor, getSourceMeta } from '../config.js';
 import {
   computeAccountCycles,
   computeBalanceSheet,
@@ -30,9 +30,10 @@ export function renderAnalytics(root) {
   const anchorYm = state.yearMonth || getCurrentHktYearMonth();
   const activeTab = ['charts', 'wealth', 'bills', 'ledgers'].includes(state.analyticsSubTab) ? state.analyticsSubTab : 'charts';
 
+  const accounts = state.accounts || [];
   const periodSpec = state.analyticsPeriod || { preset: 'month' };
   const period = resolveAnalyticsPeriod(periodSpec.preset || 'month', anchorYm, periodSpec, todayStr);
-  const analytics = computePeriodAnalytics(state.transactions, state.budgets, period, state.taxReserve);
+  const analytics = computePeriodAnalytics(state.transactions, state.budgets, period, state.taxReserve, accounts);
   const stats = analytics.stats;
   const periodMonthsSeries = analytics.monthlySeries;
   const categoryTrend = analytics.categoryTrend;
@@ -44,11 +45,26 @@ export function renderAnalytics(root) {
     : 'count';
   const merchantInsights = computeMerchantInsights(state.transactions, period, {
     category: merchantCategory,
-    sortBy: merchantSort
+    sortBy: merchantSort,
+    accounts
   });
   const payMode = state.paymentChartMode === 'source' ? 'source' : 'method';
   const activePayBreakdown = payMode === 'source' ? stats.sourceBreakdown : stats.paymentMethodBreakdown;
-  const accounts = state.accounts || [];
+  const renderPayChipsHtml = (items, mode) => {
+    if (!items || !items.length) return '';
+    return items.map((p, idx) => {
+      const isSource = mode === 'source';
+      const label = isSource ? (p.label || getSourceMeta(p.source).label) : (p.method || p.label || '其他');
+      const color = isSource ? getSourceMeta(p.source).color : (p.accountColor || getPaymentMethodColor(label, idx));
+      const cntText = p.txCount ? ` · ${p.txCount} 筆` : '';
+      return `<button class="payment-breakdown-chip" type="button" data-pay-chip-idx="${idx}" title="跳至明細篩選「${escapeHtml(label)}」">
+        <span class="payment-chip-dot" style="background:${escapeHtml(color)};"></span>
+        <span class="payment-chip-label">${escapeHtml(label)}${p.cardLast4 && label.indexOf(p.cardLast4) === -1 ? ` <small class="num">*${escapeHtml(p.cardLast4)}</small>` : ''}</span>
+        <strong class="num">${formatHKD(p.amount, { decimals: 0 })}</strong>
+        <small class="num">${p.pct}%${cntText}</small>
+      </button>`;
+    }).join('');
+  };
   const cycleRefDate =
     !state.yearMonth || state.yearMonth === getCurrentHktYearMonth()
       ? todayStr
@@ -409,6 +425,7 @@ export function renderAnalytics(root) {
           </div>
         </div>
         <div class="chart-box"><canvas id="chart-payment-methods"></canvas></div>
+        <div id="payment-breakdown-chips" class="payment-breakdown-chips" aria-label="點擊卡片篩選明細">${renderPayChipsHtml(activePayBreakdown, payMode)}</div>
       </div>
     </div>
 
@@ -660,6 +677,7 @@ export function renderAnalytics(root) {
                           <div style="font-weight:700;font-size:13.5px;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
                             <span style="width:9px;height:9px;border-radius:50%;background:${escapeHtml(acc.color || '#6366F1')};display:inline-block;flex-shrink:0;"></span>
                             <span>${escapeHtml(acc.name)}</span>
+                            ${acc.last4 ? `<span class="tag num">*${escapeHtml(String(acc.last4).split(',')[0].trim())}</span>` : ''}
                             <span class="tag">${escapeHtml(typeText)}</span>
                           </div>
                           <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px;">
@@ -1205,10 +1223,48 @@ export function renderAnalytics(root) {
       { selector: '#analytics-category-trend', id: 'analytics.category-trend', defaultOpen: false, summary: categoryTrend.deltas?.length ? `變化最大：${escapeHtml(categoryTrend.deltas[0].category)} <span class="num">${formatHKD(categoryTrend.deltas[0].diff, { signed: true, decimals: 0 })}</span>` : '暫無分類趨勢變化' },
       { selector: '#analytics-top-merchants-card', id: 'analytics.top-merchants', defaultOpen: true, summary: merchantInsights.merchants.length ? `${escapeHtml(merchantCategory === 'all' ? '全部類別' : merchantCategory)} · ${escapeHtml(period.label)} · 第 1 位：<span class="merchant-private-name">${escapeHtml(merchantInsights.merchants[0].merchant)}</span> <span class="num">${merchantInsights.merchants[0].count} 次 · ${formatHKD(merchantInsights.merchants[0].totalNet, { decimals: 0 })}</span>` : `${escapeHtml(merchantCategory === 'all' ? '全部類別' : merchantCategory)} · ${escapeHtml(period.label)} · 暫無商戶排行資料` }
     ]);
+    const jumpToPaymentLedger = (item, mode) => {
+      if (!item) return;
+      const isSource = mode === 'source';
+      state.filters = {
+        ...state.filters,
+        scope: 'range',
+        startDate: period.startDate,
+        endDate: period.endDate,
+        search: !isSource && !item.accountId ? String(item.method || item.label || '') : '',
+        category: 'all',
+        source: isSource ? String(item.source || 'all') : 'all',
+        accountId: !isSource && item.accountId ? String(item.accountId) : 'all',
+        type: 'all',
+        status: 'all',
+        tag: 'all',
+        minAmountHkd: '',
+        maxAmountHkd: '',
+        onlyReview: false,
+        onlySplit: false,
+        aa: 'all',
+        showTransfers: false,
+        includeDeleted: false
+      };
+      setView('ledger');
+    };
+    const bindPayChips = (items, mode) => {
+      const wrap = document.getElementById('payment-breakdown-chips');
+      if (!wrap) return;
+      wrap.innerHTML = renderPayChipsHtml(items, mode);
+      wrap.querySelectorAll('[data-pay-chip-idx]').forEach((chip) => {
+        chip.addEventListener('click', () => {
+          const item = items[Number(chip.dataset.payChipIdx)];
+          if (item) jumpToPaymentLedger(item, mode);
+        });
+      });
+    };
+    bindPayChips(activePayBreakdown, payMode);
+
     bindCollapsibles(root, ({ id, open }) => {
       if (!open) return;
       if (id === 'analytics.trend') renderSixMonthChart(document.getElementById('chart-six-month'), periodMonthsSeries);
-      if (id === 'analytics.payment-breakdown') renderPaymentMethodChart(document.getElementById('chart-payment-methods'), activePayBreakdown, payMode);
+      if (id === 'analytics.payment-breakdown') renderPaymentMethodChart(document.getElementById('chart-payment-methods'), activePayBreakdown, payMode, jumpToPaymentLedger);
       if (id === 'analytics.category-trend') renderCategoryTrendChart(document.getElementById('chart-category-trend'), categoryTrend);
     });
 
@@ -1216,7 +1272,7 @@ export function renderAnalytics(root) {
       renderSixMonthChart(document.getElementById('chart-six-month'), periodMonthsSeries);
     }
     if (isCollapsibleOpen('analytics.payment-breakdown', false)) {
-      renderPaymentMethodChart(document.getElementById('chart-payment-methods'), activePayBreakdown, payMode);
+      renderPaymentMethodChart(document.getElementById('chart-payment-methods'), activePayBreakdown, payMode, jumpToPaymentLedger);
     }
     if (isCollapsibleOpen('analytics.category-trend', false)) {
       renderCategoryTrendChart(document.getElementById('chart-category-trend'), categoryTrend);
@@ -1284,7 +1340,8 @@ export function renderAnalytics(root) {
         root.querySelectorAll('[data-pay-mode]').forEach((b) => b.classList.toggle('active', b === btn));
         const nextData = state.paymentChartMode === 'source' ? stats.sourceBreakdown : stats.paymentMethodBreakdown;
         openCollapsible('analytics.payment-breakdown', root);
-        renderPaymentMethodChart(document.getElementById('chart-payment-methods'), nextData, state.paymentChartMode);
+        renderPaymentMethodChart(document.getElementById('chart-payment-methods'), nextData, state.paymentChartMode, jumpToPaymentLedger);
+        bindPayChips(nextData, state.paymentChartMode);
       });
     });
 

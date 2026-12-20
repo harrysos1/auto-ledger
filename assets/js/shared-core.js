@@ -451,6 +451,13 @@ export function formatEmailMerchantRaw(merchant, subject, cleanBody) {
   if (merch && summary.slice(0, 80).toLowerCase().indexOf(merch.toLowerCase()) === -1) {
     summary = merch + ' | ' + summary;
   }
+  const cardLast4 = extractCardLast4(cleanBody);
+  if (cardLast4) {
+    const badge = ' [卡尾 *' + cardLast4 + ']';
+    if (summary.indexOf('*' + cardLast4) === -1) {
+      return summary.slice(0, 160 - badge.length) + badge;
+    }
+  }
   return summary.slice(0, 160);
 }
 
@@ -564,6 +571,10 @@ export function findDuplicateTransaction(incoming, existingList, options) {
 
     const sameSource = incoming.source === item.source;
     if (sameSource && diffMinutes > 2) continue;
+
+    const incLast4 = firstCardLast4_(incoming.card_last4) || extractCardLast4(incoming.payment_method);
+    const itemLast4 = firstCardLast4_(item.card_last4) || extractCardLast4(item.payment_method);
+    if (incLast4 && itemLast4 && incLast4 !== itemLast4) continue;
 
     if (!isGenericDedupMerchant(m1) && !isGenericDedupMerchant(m2) && !merchantsLikelySame(m1, m2)) {
       if (sameSource || amtDiff > 0.01) continue;
@@ -762,6 +773,56 @@ export function getStatementCycleWindow(statementDay, referenceDateStr) {
   };
 }
 
+export function parseAccountLast4List(raw) {
+  const input = Array.isArray(raw) ? raw.join(',') : String(raw || '');
+  const matches = input.replace(/[*＊]/g, ' ').match(/(?:^|[^\d])(\d{4})(?=$|[^\d])/g) || [];
+  const seen = {};
+  const out = [];
+  for (let i = 0; i < matches.length; i++) {
+    const digits = matches[i].match(/\d{4}/);
+    if (!digits) continue;
+    const code = digits[0];
+    if (seen[code]) continue;
+    seen[code] = true;
+    out.push(code);
+  }
+  return out;
+}
+
+export function normalizeAccountLast4(raw) {
+  return parseAccountLast4List(raw).join(', ');
+}
+
+function firstCardLast4_(raw) {
+  const list = parseAccountLast4List(raw);
+  return list.length ? list[0] : '';
+}
+
+export function extractCardLast4(text) {
+  const s = String(text || '');
+  if (!s) return '';
+  const patterns = [
+    /(?:credit\s+card\s+number|card\s+number|信用卡號碼)[^\d]{0,40}(?:ending\s*(?:with|in)|結尾數字|結尾號碼為?|尾號為?)?[\s:*#\-]*(\d{4})(?!\d)/i,
+    /(?:ending\s+(?:with|in)|card\s+ending|last\s*4(?:\s*digits)?|結尾數字|結尾號碼為?|尾號為?|卡尾)[\s:*#\-]*(\d{4})(?!\d)/i,
+    /(?:hsbc|dbs|aeon|citi|visa|master(?:card)?|card|信用卡|還款)\s*\(\s*[*＊]\s*(\d{4})\s*\)/i
+  ];
+  for (let i = 0; i < patterns.length; i++) {
+    const m = s.match(patterns[i]);
+    if (m && m[1]) return m[1];
+  }
+  return '';
+}
+
+export function isGenericCardPaymentMethod(paymentMethod) {
+  const pm = String(paymentMethod || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!pm) return true;
+  if (/^(?:hsbc|hsbc\s*[滙匯]豐|[滙匯]豐|hsbc\s*信用卡|hsbc\s*credit\s*card|hsbc_card|hsbc\s*card|apple\s*pay|apple\s*pay\s*\(\s*hsbc(?:\s*visa|\s*master(?:card)?|\s*[滙匯]豐)?\s*\)|credit\s*card|信用卡|card)$/.test(pm)) {
+    return true;
+  }
+  if (/^hsbc\s*\(\s*[*＊]\s*\d{4}\s*\)$/.test(pm)) return true;
+  return false;
+}
+
 export function matchAccountForTx(tx, accounts) {
   const list = Array.isArray(accounts) ? accounts : [];
   const activeAccounts = [];
@@ -774,6 +835,16 @@ export function matchAccountForTx(tx, accounts) {
   if (!tx || !activeAccounts.length) return null;
 
   const pm = String(tx.payment_method || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const txLast4 = firstCardLast4_(tx.card_last4) || extractCardLast4(tx.payment_method);
+
+  if (txLast4) {
+    for (let i = 0; i < activeAccounts.length; i++) {
+      const acc = activeAccounts[i];
+      const codes = parseAccountLast4List(acc.last4);
+      if (codes.indexOf(txLast4) !== -1) return acc;
+    }
+  }
+
   const srcMap = {
     apple_pay: 'apple pay',
     octopus: '八達通',
@@ -784,13 +855,18 @@ export function matchAccountForTx(tx, accounts) {
     manual: '現金'
   };
   const srcFallback = srcMap[String(tx.source || '').trim().toLowerCase()] || '';
+  const genericPm = isGenericCardPaymentMethod(pm);
 
-  const findBestForString = function (needle) {
+  const findBestForString = function (needle, isGenericNeedle) {
     if (!needle) return null;
     let best = null;
     let bestScore = -1;
     for (let i = 0; i < activeAccounts.length; i++) {
       const acc = activeAccounts[i];
+      const accLast4 = parseAccountLast4List(acc.last4);
+      // Do not misattribute a transaction with an explicit unmatched last4
+      // to a card account that explicitly owns different last4 digits.
+      if (txLast4 && accLast4.length && accLast4.indexOf(txLast4) === -1) continue;
       const tokens = [String(acc.name || '')].concat(String(acc.aliases || '').split(/[,，|\n]/));
       for (let j = 0; j < tokens.length; j++) {
         const tok = tokens[j].replace(/\s+/g, ' ').trim().toLowerCase();
@@ -800,7 +876,7 @@ export function matchAccountForTx(tx, accounts) {
           score = 10000 + tok.length;
         } else if (needle.indexOf(tok) !== -1) {
           score = 1000 + tok.length;
-        } else if (needle.length >= 3 && tok.indexOf(needle) !== -1) {
+        } else if (!isGenericNeedle && needle.length >= 3 && tok.indexOf(needle) !== -1) {
           score = 500 + needle.length;
         }
         if (score > bestScore) {
@@ -812,7 +888,41 @@ export function matchAccountForTx(tx, accounts) {
     return best;
   };
 
-  return findBestForString(pm) || findBestForString(srcFallback);
+  if (pm) {
+    const matchedByPm = findBestForString(pm, genericPm);
+    if (matchedByPm) return matchedByPm;
+    if (txLast4) return null;
+    if (genericPm) return null;
+  }
+  if (txLast4) return null;
+  return findBestForString(srcFallback, isGenericCardPaymentMethod(srcFallback));
+}
+
+export function resolvePaymentMethodDisplay(tx, accounts, fallbackLabel) {
+  const row = tx || {};
+  const accList = Array.isArray(accounts) ? accounts : [];
+  const rawPm = String(row.payment_method || '').replace(/\s+/g, ' ').trim();
+  const cardLast4 = firstCardLast4_(row.card_last4) || extractCardLast4(rawPm);
+  const matched = matchAccountForTx(row, accList);
+  if (matched) {
+    return {
+      label: String(matched.name || rawPm || fallbackLabel || '其他'),
+      accountId: String(matched.id || matched.name || ''),
+      accountName: String(matched.name || ''),
+      color: String(matched.color || ''),
+      cardLast4: cardLast4,
+      isGeneric: false
+    };
+  }
+  const displayLabel = rawPm || String(fallbackLabel || '其他');
+  return {
+    label: displayLabel,
+    accountId: '',
+    accountName: '',
+    color: '',
+    cardLast4: cardLast4,
+    isGeneric: isGenericCardPaymentMethod(rawPm)
+  };
 }
 
 export function computePendingSplitHkd(tx) {
@@ -1449,9 +1559,11 @@ export function filterTransactions(transactions, filters, context) {
     if (maxAmount !== null && !isNaN(maxAmount) && amount > maxAmount) return false;
     if (query) {
       var allocationText = parseCategoryAllocations(tx).map(function (item) { return item.category; }).join(' ');
+      var matchedForSearch = matchAccountForTx(tx, accounts);
       var haystack = [
         tx.merchant, tx.merchant_raw, tx.note, tx.category, allocationText, tx.split_with,
-        tx.tags, tx.payment_method, tx.source, tx.type, tx.status, tx.amount_hkd,
+        tx.tags, tx.payment_method, tx.card_last4, matchedForSearch ? matchedForSearch.name : '',
+        tx.source, tx.type, tx.status, tx.amount_hkd,
         tx.amount_orig, tx.my_share_hkd, tx.date
       ].join(' ').toLowerCase();
       if (haystack.indexOf(query) === -1) return false;
@@ -1889,6 +2001,7 @@ export function detectCsvMapping(headers) {
     category: ['分類', 'category'],
     type: ['類型', 'type', 'transaction type'],
     paymentMethod: ['付款方式', 'payment_method', 'payment method', 'account', 'card'],
+    cardLast4: ['卡尾4位', '卡尾', 'card_last4', 'last4'],
     source: ['來源', 'source'],
     status: ['狀態', 'status'],
     note: ['備註', 'note', 'notes', 'memo'],
@@ -1914,6 +2027,7 @@ export function detectCsvMapping(headers) {
     }
   });
   mapping.payment_method = mapping.paymentMethod;
+  mapping.card_last4 = mapping.cardLast4;
   mapping.source_ref = mapping.sourceRef;
   mapping.category_allocations = mapping.allocations;
   return mapping;
@@ -1955,6 +2069,7 @@ export function planCsvImport(records, mapping, existingTransactions, options) {
   var opts = options || {};
   var map = Object.assign({}, mapping || {});
   if (!map.paymentMethod && map.payment_method) map.paymentMethod = map.payment_method;
+  if (!map.cardLast4 && map.card_last4) map.cardLast4 = map.card_last4;
   if (!map.sourceRef && map.source_ref) map.sourceRef = map.source_ref;
   if (!map.allocations && map.category_allocations) map.allocations = map.category_allocations;
   var existing = existingTransactions || [];
@@ -2004,6 +2119,7 @@ export function planCsvImport(records, mapping, existingTransactions, options) {
       recovered_hkd: recovered,
       my_share_hkd: roundMoney_(amountHkd - recovered),
       payment_method: get('paymentMethod') || 'CSV 匯入',
+      card_last4: normalizeAccountLast4(get('cardLast4')),
       status: opts.trustStatus && get('status') ? get('status') : 'needs_review',
       note: get('note'),
       source_ref: sourceRef,
@@ -3570,18 +3686,22 @@ export function findUnconfiguredCardPaymentMethods(transactions, accounts, optio
     if (excluded[lower]) return;
     // CRITICAL: omit tx.source so source fallback ('email' -> 'hsbc 信用卡') does not falsely match!
     // Also ignore 'cash' account substring matches (e.g. 'Citi Cash Back Visa' matching 'Cash').
-    var matchedAcc = matchAccountForTx({ payment_method: rawPm }, accList);
+    var txLast4 = firstCardLast4_(tx.card_last4) || extractCardLast4(rawPm);
+    var matchedAcc = matchAccountForTx({ payment_method: rawPm, card_last4: txLast4 }, accList);
     if (matchedAcc && !(matchedAcc.type === 'cash' && cardHintRe.test(rawPm))) return;
 
-    if (!grouped[lower]) {
-      grouped[lower] = {
-        paymentMethod: rawPm,
+    var keyLabel = txLast4 && rawPm.indexOf(txLast4) === -1 ? (rawPm + ' (*' + txLast4 + ')') : rawPm;
+    var groupKey = keyLabel.toLowerCase();
+    if (!grouped[groupKey]) {
+      grouped[groupKey] = {
+        paymentMethod: keyLabel,
+        last4: txLast4,
         count: 0,
         totalHkd: 0,
         lastDate: ''
       };
     }
-    var g = grouped[lower];
+    var g = grouped[groupKey];
     g.count += 1;
     g.totalHkd = roundMoney_(g.totalHkd + Math.abs(Number(tx.amount_hkd) || 0));
     var d = String(tx.date || '').slice(0, 10);
@@ -3599,6 +3719,7 @@ export function findUnconfiguredCardPaymentMethods(transactions, accounts, optio
     if (suggestedName && aliases.indexOf(suggestedName) === -1) aliases.push(suggestedName);
     out.push({
       paymentMethod: g.paymentMethod,
+      last4: g.last4 || '',
       suggestedName: suggestedName,
       suggestedAliases: aliases.join(', '),
       count: g.count,

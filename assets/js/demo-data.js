@@ -16,12 +16,13 @@ function clampDay(yearMonth, desiredDay) {
 }
 
 export const DEFAULT_ACCOUNTS = [
-  { id: 'acc_hsbc', name: 'HSBC 信用卡', type: 'credit_card', aliases: 'HSBC 信用卡,HSBC Red,HSBC Visa,Apple Pay (HSBC Red),Apple Pay (HSBC Visa),Apple Pay (HSBC),HSBC Credit Card,hsbc_card', statement_day: 15, due_day: 5, monthly_target_hkd: 8000, color: '#EF4444', active: true },
-  { id: 'acc_aeon', name: 'AEON Visa Credit Card', type: 'credit_card', aliases: 'AEON,AEON Visa,AEON Visa Credit Card', statement_day: 20, due_day: 10, monthly_target_hkd: 3000, color: '#A855F7', active: true },
-  { id: 'acc_dbs', name: 'DBS 信用卡', type: 'credit_card', aliases: 'DBS,DBS 信用卡,DBS Live Fresh,Apple Pay (DBS)', statement_day: 25, due_day: 15, monthly_target_hkd: 3000, color: '#F59E0B', active: true },
-  { id: 'acc_octopus', name: '八達通', type: 'wallet', aliases: '八達通,Octopus,Apple Wallet 八達通,Mobile Octopus', statement_day: 0, due_day: 0, monthly_target_hkd: 1500, color: '#F97316', active: true },
-  { id: 'acc_payme', name: 'PayMe', type: 'wallet', aliases: 'PayMe,payme', statement_day: 0, due_day: 0, monthly_target_hkd: 2000, color: '#E11D48', active: true },
-  { id: 'acc_cash', name: '現金', type: 'cash', aliases: '現金,Cash', statement_day: 0, due_day: 0, monthly_target_hkd: 1000, color: '#10B981', active: true }
+  { id: 'acc_hsbc_red', name: 'HSBC Red', type: 'credit_card', aliases: 'HSBC Red,HSBC Red Card,Apple Pay (HSBC Red)', last4: '1111', statement_day: 15, due_day: 5, monthly_target_hkd: 5000, color: '#EF4444', active: true },
+  { id: 'acc_hsbc_everymile', name: 'HSBC EveryMile', type: 'credit_card', aliases: 'HSBC EveryMile,HSBC EveryMile Card,HSBC Visa,Apple Pay (HSBC EveryMile),Apple Pay (HSBC Visa)', last4: '2222', statement_day: 22, due_day: 12, monthly_target_hkd: 5000, color: '#0EA5E9', active: true },
+  { id: 'acc_aeon', name: 'AEON Visa Credit Card', type: 'credit_card', aliases: 'AEON,AEON Visa,AEON Visa Credit Card', last4: '', statement_day: 20, due_day: 10, monthly_target_hkd: 3000, color: '#A855F7', active: true },
+  { id: 'acc_dbs', name: 'DBS 信用卡', type: 'credit_card', aliases: 'DBS,DBS 信用卡,DBS信用卡,DBS Live Fresh,Apple Pay (DBS)', last4: '', statement_day: 25, due_day: 15, monthly_target_hkd: 3000, color: '#F59E0B', active: true },
+  { id: 'acc_octopus', name: '八達通', type: 'wallet', aliases: '八達通,Octopus,Apple Wallet 八達通,Mobile Octopus', last4: '', statement_day: 0, due_day: 0, monthly_target_hkd: 1500, color: '#F97316', active: true },
+  { id: 'acc_payme', name: 'PayMe', type: 'wallet', aliases: 'PayMe,payme', last4: '', statement_day: 0, due_day: 0, monthly_target_hkd: 2000, color: '#E11D48', active: true },
+  { id: 'acc_cash', name: '現金', type: 'cash', aliases: '現金,Cash', last4: '', statement_day: 0, due_day: 0, monthly_target_hkd: 1000, color: '#10B981', active: true }
 ];
 
 export const DEFAULT_MERCHANT_RULES = [
@@ -152,11 +153,11 @@ export function buildDemoLedger(referenceDate = new Date()) {
   pushTx(ym0, 2, '19:45', { source: 'apple_pay', merchant: '壽司郎 Sushiro', merchant_raw: 'SUSHIRO HK', category: '餐飲', amount_orig: 960, recovered_hkd: 640, split_with: 'Abbie', split_expected_hkd: 640, payment_method: 'Apple Pay (HSBC Visa)', note: '3人晚餐 AA，PayMe 已收返 2 位朋友' });
   pushTx(ym0, 3, '10:10', { source: 'octopus', merchant: '八達通增值', merchant_raw: 'OCTOPUS ADD VALUE', type: 'transfer', category: '內部轉帳', amount_orig: 500, payment_method: 'Apple Pay (HSBC Red)', note: '自動識別為內部轉帳，不計入消費' });
   pushTx(ym0, 3, '18:20', { source: 'octopus', merchant: '7-Eleven', merchant_raw: '7-ELEVEN #0412', category: '日用品', amount_orig: 34.5, payment_method: 'Apple Wallet 八達通' });
-  pushTx(ym0, 4, '11:30', { source: 'email', merchant: 'OpenAI ChatGPT Plus', merchant_raw: 'OPENAI *CHATGPT SUBSCR', category: '訂閱服務', amount_orig: 20, currency: 'USD', fx_rate: 7.78, amount_hkd: 155.6, payment_method: 'HSBC 信用卡', note: '已合併銀行 Email 帳單' });
-  pushTx(ym1, 4, '11:30', { source: 'email', merchant: 'OpenAI ChatGPT Plus', merchant_raw: 'OPENAI *CHATGPT SUBSCR', category: '訂閱服務', amount_orig: 20, currency: 'USD', fx_rate: 7.78, amount_hkd: 155.6, payment_method: 'HSBC 信用卡' });
-  pushTx(ym2, 4, '11:30', { source: 'email', merchant: 'OpenAI ChatGPT Plus', merchant_raw: 'OPENAI *CHATGPT SUBSCR', category: '訂閱服務', amount_orig: 20, currency: 'USD', fx_rate: 7.78, amount_hkd: 155.6, payment_method: 'HSBC 信用卡' });
-  pushTx(ym0, Math.min(curDay, 6), '09:30', { source: 'email', merchant: 'Spotify Premium', merchant_raw: 'SPOTIFY HK', category: '訂閱服務', amount_orig: 78, payment_method: 'HSBC 信用卡', note: '本月訂閱加價' });
-  pushTx(ym1, 6, '09:30', { source: 'email', merchant: 'Spotify Premium', merchant_raw: 'SPOTIFY HK', category: '訂閱服務', amount_orig: 68, payment_method: 'HSBC 信用卡' });
+  pushTx(ym0, 4, '11:30', { source: 'email', merchant: 'OpenAI ChatGPT Plus', merchant_raw: 'OPENAI *CHATGPT SUBSCR', category: '訂閱服務', amount_orig: 20, currency: 'USD', fx_rate: 7.78, amount_hkd: 155.6, payment_method: 'HSBC EveryMile', card_last4: '2222', note: '已合併銀行 Email 帳單' });
+  pushTx(ym1, 4, '11:30', { source: 'email', merchant: 'OpenAI ChatGPT Plus', merchant_raw: 'OPENAI *CHATGPT SUBSCR', category: '訂閱服務', amount_orig: 20, currency: 'USD', fx_rate: 7.78, amount_hkd: 155.6, payment_method: 'HSBC EveryMile', card_last4: '2222' });
+  pushTx(ym2, 4, '11:30', { source: 'email', merchant: 'OpenAI ChatGPT Plus', merchant_raw: 'OPENAI *CHATGPT SUBSCR', category: '訂閱服務', amount_orig: 20, currency: 'USD', fx_rate: 7.78, amount_hkd: 155.6, payment_method: 'HSBC EveryMile', card_last4: '2222' });
+  pushTx(ym0, Math.min(curDay, 6), '09:30', { source: 'email', merchant: 'Spotify Premium', merchant_raw: 'SPOTIFY HK', category: '訂閱服務', amount_orig: 78, payment_method: 'HSBC Red', card_last4: '1111', note: '本月訂閱加價' });
+  pushTx(ym1, 6, '09:30', { source: 'email', merchant: 'Spotify Premium', merchant_raw: 'SPOTIFY HK', category: '訂閱服務', amount_orig: 68, payment_method: 'HSBC Red', card_last4: '1111' });
   pushTx(ym0, Math.min(curDay, 5), '14:15', { source: 'apple_pay', merchant: 'Log-On', merchant_raw: 'LOG-ON FESTIVAL WALK', category: '購物', amount_orig: 218, payment_method: 'Citi Cash Back Visa' });
   pushTx(ym1, 12, '18:20', { source: 'apple_pay', merchant: 'Outback Steakhouse', merchant_raw: 'OUTBACK STEAKHOUSE', category: '餐飲', amount_orig: 420, payment_method: 'Citi Cash Back Visa' });
   pushTx(ym0, Math.min(curDay, 4), '20:10', { source: 'apple_pay', merchant: '一蘭拉麵', merchant_raw: 'ICHIRAN RAMEN HK', category: '餐飲', amount_orig: 320, split_with: 'Abbie', split_expected_hkd: 160, recovered_hkd: 0, payment_method: 'Apple Pay (HSBC Red)', note: '2人晚餐（待 Abbie AA）' });
@@ -164,7 +165,7 @@ export function buildDemoLedger(referenceDate = new Date()) {
   pushTx(ym0, 5, '08:00', { source: 'recurring', type: 'investment', merchant: '月供投資 ETF', category: '投資儲蓄', amount_orig: 3000, payment_method: 'HSBC FPS', status: 'verified', note: '每月固定投資撥備（不計入消費支出）' });
   pushTx(ym0, 5, '12:40', { source: 'octopus', merchant: '譚仔三哥', merchant_raw: 'TAMJAI SAMGOR', category: '餐飲', amount_orig: 54, payment_method: 'Apple Wallet 八達通' });
   pushTx(ym0, Math.min(curDay, 5), '19:15', { source: 'apple_pay', merchant: '一蘭拉麵 澀谷店', merchant_raw: 'ICHIRAN SHIBUYA', category: '餐飲', amount_orig: 3200, currency: 'JPY', fx_rate: 0.052, amount_hkd: 166.4, tags: '東京2026', payment_method: 'AEON Visa Credit Card' });
-  pushTx(ym0, 5, '20:15', { source: 'email', merchant: 'HKTVmall', merchant_raw: 'HKTVMALL ONLINE', category: '購物', amount_orig: 648, payment_method: 'HSBC 信用卡', note: '已合併 HSBC 網購通知' });
+  pushTx(ym0, 5, '20:15', { source: 'email', merchant: 'HKTVmall', merchant_raw: 'HKTVMALL ONLINE', category: '購物', amount_orig: 648, payment_method: 'HSBC Red', card_last4: '1111', note: '已合併 HSBC 網購通知' });
   pushTx(ym0, Math.min(curDay, 6), '09:00', { source: 'fps', type: 'income', merchant: '公司出糧', merchant_raw: 'SALARY AUTOPAY', category: '收入', amount_orig: 36500, payment_method: 'HSBC FPS', status: 'verified', note: '月薪入帳' });
   pushTx(ym0, Math.min(curDay, 6), '10:30', { source: 'apple_pay', merchant: '成田機場 Express', merchant_raw: 'JR EAST NARITA EXPRESS', category: '交通', amount_orig: 4070, currency: 'JPY', fx_rate: 0.052, amount_hkd: 211.64, tags: '東京2026', payment_method: 'Apple Wallet 八達通' });
   pushTx(ym0, Math.min(curDay, 6), '15:20', { source: 'apple_pay', merchant: 'DON DON DONKI', merchant_raw: 'DONKI CAUSEWAY BAY', category: '日用品', amount_orig: 312.5, payment_method: 'Apple Pay (HSBC Red)' });
@@ -183,8 +184,8 @@ export function buildDemoLedger(referenceDate = new Date()) {
     pushTx(ym0, 15, '08:00', { source: 'recurring', merchant: 'Apple iCloud+ 200GB', category: '訂閱服務', amount_orig: 23, payment_method: 'Apple Pay', status: 'verified' });
   }
   if (curDay >= 20) {
-    pushTx(ym0, 18, '14:20', { source: 'email', merchant: 'Amazon Japan', merchant_raw: 'AMAZON.CO.JP', category: '購物', amount_orig: 12800, currency: 'JPY', fx_rate: 0.052, amount_hkd: 665.6, payment_method: 'HSBC 信用卡' });
-    pushTx(ym0, 20, '08:00', { source: 'recurring', merchant: '24/7 Fitness 會籍', category: '醫療健康', amount_orig: 520, payment_method: 'HSBC 信用卡', status: 'verified' });
+    pushTx(ym0, 18, '14:20', { source: 'email', merchant: 'Amazon Japan', merchant_raw: 'AMAZON.CO.JP', category: '購物', amount_orig: 12800, currency: 'JPY', fx_rate: 0.052, amount_hkd: 665.6, payment_method: 'HSBC EveryMile', card_last4: '2222' });
+    pushTx(ym0, 20, '08:00', { source: 'recurring', merchant: '24/7 Fitness 會籍', category: '醫療健康', amount_orig: 520, payment_method: 'HSBC Red', card_last4: '1111', status: 'verified' });
   }
 
   // --- Previous Month (ym1) ---

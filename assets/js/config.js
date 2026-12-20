@@ -162,13 +162,24 @@ export function normalizePaymentMethod(paymentMethod, source = 'manual') {
   if (/^payme$/i.test(raw)) return 'PayMe';
   if (/^(?:fps|轉數快(?:\s*fps)?|hsbc\s*fps)$/i.test(raw)) return 'HSBC FPS';
   if (/^hsbc\s*信用卡$/i.test(raw)) return 'HSBC 信用卡';
+  if (/^hsbc\s*red$/i.test(raw)) return 'HSBC Red';
+  if (/^hsbc\s*red\s*card$/i.test(raw)) return 'HSBC Red Card';
+  if (/^hsbc\s*every\s*mile$/i.test(raw)) return 'HSBC EveryMile';
+  if (/^hsbc\s*every\s*mile\s*card$/i.test(raw)) return 'HSBC EveryMile Card';
   if (/^dbs\s*信用卡$/i.test(raw)) return 'DBS 信用卡';
   return raw;
 }
 
 const PAYMENT_METHOD_COLORS = {
   'HSBC 信用卡': '#EF4444',
+  'HSBC Red': '#EF4444',
+  'HSBC Red Card': '#EF4444',
+  'HSBC EveryMile': '#0EA5E9',
+  'HSBC EveryMile Card': '#0EA5E9',
+  'HSBC 滙豐': '#DC2626',
+  HSBC: '#DC2626',
   'Apple Pay (HSBC Red)': '#F43F5E',
+  'Apple Pay (HSBC EveryMile)': '#0284C7',
   'Apple Pay (HSBC Visa)': '#EC4899',
   'Apple Pay': '#E2E8F0',
   八達通: '#F97316',
@@ -179,6 +190,7 @@ const PAYMENT_METHOD_COLORS = {
   現金: '#10B981',
   'AEON Visa Credit Card': '#A855F7',
   'DBS 信用卡': '#F59E0B',
+  DBS信用卡: '#F59E0B',
   手動補記: '#64748B'
 };
 

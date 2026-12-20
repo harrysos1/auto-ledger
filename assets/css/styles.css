@@ -3247,6 +3247,39 @@ html[data-theme="light"] .cat-delta-pill.down strong { color: #047857; }
   font-size: 12px;
 }
 .merchant-breakdown-chip > span { overflow-wrap: anywhere; }
+.payment-breakdown-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 12px;
+}
+.payment-breakdown-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-soft, rgba(148,163,184,0.08));
+  color: var(--text-primary);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+.payment-breakdown-chip:hover {
+  border-color: var(--accent-indigo, #6366F1);
+  transform: translateY(-1px);
+}
+.payment-breakdown-chip small { color: var(--text-muted); font-size: 11px; }
+.payment-chip-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.payment-chip-label { overflow-wrap: anywhere; }
 .merchant-recent-section { margin-top: 14px; }
 .merchant-recent-list { display: flex; flex-direction: column; }
 .merchant-recent-row {

@@ -17,6 +17,7 @@ import {
   parseCategoryAllocations,
   parseTagsList,
   refundSummaryForTransaction,
+  resolvePaymentMethodDisplay,
   summarizeFilteredTransactions
 } from '../parser-core.js';
 import { LedgerApi } from '../api.js';
@@ -89,7 +90,7 @@ function buildFilterSelectOptions() {
     .join('');
 
   const accountOptions = ['<option value="all">全部帳戶</option>']
-    .concat((state.accounts || []).map((a) => `<option value="${escapeHtml(a.id)}" ${f.accountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`))
+    .concat((state.accounts || []).map((a) => `<option value="${escapeHtml(a.id)}" ${f.accountId === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.last4 ? ` (*${escapeHtml(String(a.last4).split(',')[0].trim())})` : ''}</option>`))
     .join('');
   const savedViewOptions = ['<option value="">已儲存檢視</option>']
     .concat((state.savedViews || []).map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.name)}</option>`))
@@ -533,6 +534,8 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
                 .map((t) => {
                   const catMeta = getCategoryMeta(t.category);
                   const srcMeta = getSourceMeta(t.source);
+                  const payInfo = resolvePaymentMethodDisplay(t, state.accounts || [], srcMeta.label);
+                  const metaPayLabel = t.source === 'recurring' && !payInfo.accountId ? srcMeta.label : payInfo.label;
                   const net = t.my_share_hkd ?? calculateNetShare(t.amount_hkd, t.recovered_hkd);
                   const isSplit = Number(t.recovered_hkd) > 0;
                   const pendingAa = computePendingSplitHkd(t);
@@ -611,7 +614,7 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
                           ${line1Tag}
                         </div>
                         <div class="tx-meta">
-                          <span class="tx-meta-core">${escapeHtml(t.category)} · ${escapeHtml(srcMeta.label)}${timeStr ? ` · ${timeStr}` : ''}</span>
+                          <span class="tx-meta-core">${escapeHtml(t.category)} · ${escapeHtml(metaPayLabel)}${timeStr ? ` · ${timeStr}` : ''}</span>
                           ${line2Extra}
                         </div>
                       </div>
@@ -664,6 +667,7 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
             <div class="batch-action-btns">
               <button id="btn-batch-approve" class="btn btn-sm btn-primary" type="button">✓ 批量確認</button>
               <button id="btn-batch-categorize" class="btn btn-sm" type="button">改分類 / 類型</button>
+              <button id="btn-batch-account" class="btn btn-sm" type="button">改帳戶</button>
               ${selectedRows.length === 2 ? '<button id="btn-batch-merge" class="btn btn-sm" type="button">合併兩筆</button>' : ''}
               <button id="btn-batch-delete" class="btn btn-sm btn-danger" type="button">刪除</button>
             </div>
@@ -732,6 +736,12 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
   if (catBatchBtn) {
     catBatchBtn.addEventListener('click', () => {
       openBatchCategorizeModal(Array.from(state.selectedTxIds));
+    });
+  }
+  const accBatchBtn = root.querySelector('#btn-batch-account');
+  if (accBatchBtn) {
+    accBatchBtn.addEventListener('click', () => {
+      openBatchAccountModal(Array.from(state.selectedTxIds));
     });
   }
   const mergeBatchBtn = root.querySelector('#btn-batch-merge');
@@ -1063,6 +1073,75 @@ function openBatchCategorizeModal(ids) {
       goBtn.disabled = false;
       goBtn.textContent = `套用至 ${ids.length} 筆`;
       showToast(err.message || '批量更新失敗', 'error');
+    }
+  });
+}
+
+function openBatchAccountModal(ids) {
+  if (!ids.length) return;
+  const activeAccounts = (state.accounts || []).filter(
+    (a) => a && a.name && a.active !== false && String(a.active).toLowerCase() !== 'false'
+  );
+  const optionsHtml = activeAccounts.length
+    ? activeAccounts
+        .map((a) => `<option value="${escapeHtml(a.name)}">${escapeHtml(a.name)}${a.last4 ? ` (*${escapeHtml(String(a.last4).split(',')[0].trim())})` : ''}</option>`)
+        .join('')
+    : '<option value="現金">現金</option>';
+
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">批量改付款帳戶 / 信用卡 (${ids.length} 筆)</h3>
+      <button id="modal-close" class="icon-btn" type="button">✕</button>
+    </div>
+
+    <div class="form-field full" style="margin-bottom:14px;">
+      <label class="field-label" for="batch-acc-select">目標帳戶 / 信用卡（不會改動原有分類與類型）</label>
+      <select id="batch-acc-select" class="input">
+        ${optionsHtml}
+      </select>
+    </div>
+
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);cursor:pointer;margin-bottom:18px;">
+      <input id="batch-acc-verify" type="checkbox" />
+      同時標記為已核對
+    </label>
+
+    <div style="display:flex;gap:10px;">
+      <button id="btn-batch-acc-cancel" class="btn" style="flex:1;" type="button">取消</button>
+      <button id="btn-batch-acc-go" class="btn btn-primary" style="flex:1;" type="button">套用至 ${ids.length} 筆</button>
+    </div>
+  `);
+
+  document.getElementById('modal-close').addEventListener('click', closeModal);
+  document.getElementById('btn-batch-acc-cancel').addEventListener('click', closeModal);
+  document.getElementById('btn-batch-acc-go').addEventListener('click', async () => {
+    const picked = document.getElementById('batch-acc-select').value.trim();
+    if (!picked) {
+      showToast('請選擇目標帳戶', 'error');
+      return;
+    }
+    const goBtn = document.getElementById('btn-batch-acc-go');
+    goBtn.disabled = true;
+    goBtn.textContent = '更新中...';
+    try {
+      const updates = { payment_method: picked };
+      if (document.getElementById('batch-acc-verify').checked) {
+        updates.status = 'verified';
+      }
+      const res = await LedgerApi.batchUpdateTransactions(ids, updates, {
+        auditAction: 'batch_set_account',
+        undoLabel: '復原批量改帳戶'
+      });
+      mergeBatchUpdatedTransactions(res.transactions);
+      exitBatchMode();
+      closeModal();
+      updateTopbarChrome();
+      renderCurrentView();
+      showUndoToast(`已將 ${res.updatedCount ?? ids.length} 筆帳目歸入「${picked}」`, res.undo);
+    } catch (err) {
+      goBtn.disabled = false;
+      goBtn.textContent = `套用至 ${ids.length} 筆`;
+      showToast(err.message || '批量改帳戶失敗', 'error');
     }
   });
 }

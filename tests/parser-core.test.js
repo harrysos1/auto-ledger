@@ -26,6 +26,7 @@ import {
   computeTripRollups,
   convertToHkd,
   detectTransferType,
+  extractCardLast4,
   extractCurrencyAmount,
   findDuplicateTransaction,
   formatEmailMerchantRaw,
@@ -33,9 +34,11 @@ import {
   generateLocalInsights,
   getStatementCycleWindow,
   isAmountOnlyText,
+  isGenericCardPaymentMethod,
   matchAccountForTx,
   matchMerchantRule,
   mergeTransactions,
+  normalizeAccountLast4,
   normalizeMerchant,
   normalizeOcrDraft,
   normalizeTagsString,
@@ -44,6 +47,7 @@ import {
   parseLinkedAllocations,
   parseTagsList,
   resolveAnalyticsPeriod,
+  resolvePaymentMethodDisplay,
   stripEmailBoilerplate,
   buildBackupPayload,
   categoryContributionBreakdown,
@@ -2645,6 +2649,133 @@ test('IBKR Sheet Parser: parses accounting parentheses negative numbers like ($4
   assertEqual(parsed.unrealizedReturnPct, -3.5);
   assertEqual(parsed.navUsd, 25000);
   assertEqual(parsed.navHkd, 195000);
+});
+
+test('Card Tracking: extractCardLast4 and normalizeAccountLast4 handle EN/ZH labels safely', () => {
+  assertEqual(normalizeAccountLast4('*1111, 2222 / *1111'), '1111, 2222');
+  assertEqual(normalizeAccountLast4('123'), '');
+  assertEqual(extractCardLast4('Credit card number\nEnding with 1111\nAmount\nHKD129.50'), '1111');
+  assertEqual(extractCardLast4('信用卡號碼\n結尾數字 2222\n商戶\nTest Shop'), '2222');
+  assertEqual(extractCardLast4('信用卡還款 (*1111)'), '1111');
+  assertEqual(extractCardLast4('HSBC (*2222)'), '2222');
+  assertEqual(extractCardLast4('2026-12-20 Order #123456 Amount HKD 1500.00'), '');
+});
+
+test('Card Tracking: parseHsbcOrPaymeText extracts card_last4 for card alerts and repayments', () => {
+  const alert = parseHsbcOrPaymeText(
+    'Credit card number\nEnding with 1111\nMerchant\nfp Food Panda\nDate\n20 Dec\nAmount\nHKD129.50',
+    'HSBC Credit Card Transaction Notification / 滙豐信用卡交易通知',
+    'HSBC_CNP@notification.hsbc.com.hk'
+  );
+  assertEqual(alert.card_last4, '1111');
+  assertEqual(alert.payment_method, 'HSBC (*1111)');
+  assertTrue(alert.merchant_raw.includes('*1111'));
+
+  const repay = parseHsbcOrPaymeText(
+    '您已繳付信用卡款項\n信用卡號碼結尾號碼為 2222\n金額：HKD 1,234.56',
+    '您已繳付信用卡款項',
+    'HSBC@notification.hsbc.com.hk'
+  );
+  assertEqual(repay.type, 'transfer');
+  assertEqual(repay.card_last4, '2222');
+  assertEqual(repay.payment_method, 'HSBC 戶口');
+  assertEqual(repay.merchant, '信用卡還款 (*2222)');
+});
+
+test('Card Tracking: matchAccountForTx prefers last4, blocks generic reverse-match, and prevents cross-card misattribution', () => {
+  const accounts = [
+    { id: 'acc_red', name: 'HSBC Red', type: 'credit_card', aliases: 'HSBC Red,Apple Pay (HSBC Red)', last4: '1111', color: '#EF4444', active: true },
+    { id: 'acc_em', name: 'HSBC EveryMile', type: 'credit_card', aliases: 'HSBC EveryMile,Apple Pay (HSBC EveryMile)', last4: '2222', color: '#0EA5E9', active: true },
+    { id: 'acc_cash', name: '現金', type: 'cash', aliases: '現金,Cash', last4: '', color: '#10B981', active: true }
+  ];
+  assertEqual(matchAccountForTx({ payment_method: 'HSBC (*1111)', card_last4: '1111', source: 'email' }, accounts).id, 'acc_red');
+  assertEqual(matchAccountForTx({ payment_method: 'HSBC 信用卡', card_last4: '2222', source: 'email' }, accounts).id, 'acc_em');
+  assertEqual(matchAccountForTx({ payment_method: 'HSBC (*9999)', card_last4: '9999', source: 'email' }, accounts), null);
+  assertEqual(matchAccountForTx({ payment_method: 'HSBC', source: 'apple_pay' }, accounts), null);
+  assertEqual(matchAccountForTx({ payment_method: 'HSBC 滙豐', source: 'apple_pay' }, accounts), null);
+  assertEqual(matchAccountForTx({ payment_method: 'HSBC 信用卡', source: 'email' }, accounts), null);
+  assertTrue(isGenericCardPaymentMethod('HSBC 滙豐'));
+  assertTrue(isGenericCardPaymentMethod('HSBC (*1111)'));
+  assertEqual(isGenericCardPaymentMethod('HSBC EveryMile'), false);
+});
+
+test('Card Tracking: findDuplicateTransaction separates different last4 and mergeTransactions upgrades generic Wallet label', () => {
+  const existingEm = {
+    id: 'tx_em',
+    source: 'email',
+    timestamp: '2026-12-20T12:00:00+08:00',
+    date: '2026-12-20',
+    merchant: 'Coffee Shop',
+    amount_hkd: 45,
+    payment_method: 'HSBC EveryMile',
+    card_last4: '2222'
+  };
+  const incomingRed = {
+    id: 'tx_red',
+    source: 'email',
+    timestamp: '2026-12-20T12:01:00+08:00',
+    date: '2026-12-20',
+    merchant: 'Coffee Shop',
+    amount_hkd: 45,
+    payment_method: 'HSBC Red',
+    card_last4: '1111'
+  };
+  assertEqual(findDuplicateTransaction(incomingRed, [existingEm]), null);
+
+  const walletRow = {
+    id: 'tx_w',
+    source: 'apple_pay',
+    merchant: 'foodpanda',
+    payment_method: 'HSBC 滙豐',
+    card_last4: '',
+    note: '由 Apple Wallet 通知自動記錄'
+  };
+  const merged = mergeTransactions(walletRow, {
+    source: 'email',
+    merchant: 'fp Food Panda',
+    payment_method: 'HSBC Red',
+    card_last4: '1111'
+  });
+  assertEqual(merged.payment_method, 'HSBC Red');
+  assertEqual(merged.card_last4, '1111');
+});
+
+test('parseWalletNotification filters Chinese declined notifications including 被拒收', () => {
+  assertEqual(parseWalletNotification('Crypto.com Singapore', 'foodpanda', '被拒收 • HK$125.10'), null);
+  assertEqual(parseWalletNotification('HSBC 滙豐', 'HK$88.00', '交易被拒'), null);
+  assertEqual(parseWalletNotification('HSBC 滙豐', 'foodpanda', '拒收 • HK$50.00'), null);
+  assertEqual(parseWalletNotification('HSBC 滙豐', 'foodpanda', '拒絕交易'), null);
+  const ok = parseWalletNotification('HSBC 滙豐', 'foodpanda', 'HK$129.50');
+  assertEqual(ok.amount_orig, 129.5);
+  assertEqual(ok.payment_method, 'HSBC 滙豐');
+});
+
+test('Card Tracking: computePeriodAnalytics resolves paymentMethodBreakdown by account and filterTransactions searches last4', () => {
+  const accounts = [
+    { id: 'acc_red', name: 'HSBC Red', type: 'credit_card', aliases: 'HSBC Red,Apple Pay (HSBC Red)', last4: '1111', color: '#EF4444', active: true },
+    { id: 'acc_em', name: 'HSBC EveryMile', type: 'credit_card', aliases: 'HSBC EveryMile', last4: '2222', color: '#0EA5E9', active: true }
+  ];
+  const txs = [
+    { id: 'c1', type: 'expense', source: 'email', date: '2026-12-10', merchant: 'Food', category: '餐飲', amount_hkd: 100, payment_method: 'HSBC (*1111)', card_last4: '1111' },
+    { id: 'c2', type: 'expense', source: 'apple_pay', date: '2026-12-11', merchant: 'Cafe', category: '餐飲', amount_hkd: 50, payment_method: 'Apple Pay (HSBC Red)' },
+    { id: 'c3', type: 'refund', source: 'email', date: '2026-12-12', merchant: 'Food', category: '餐飲', amount_hkd: 20, payment_method: 'HSBC Red', card_last4: '1111' },
+    { id: 'c4', type: 'expense', source: 'email', date: '2026-12-12', merchant: 'Hotel', category: '旅行', amount_hkd: 400, payment_method: 'HSBC EveryMile', card_last4: '2222' }
+  ];
+  const period = resolveAnalyticsPeriod('month', '2026-12', {}, '2026-12-20');
+  const analytics = computePeriodAnalytics(txs, [], period, null, accounts);
+  const red = analytics.stats.paymentMethodBreakdown.find((p) => p.accountId === 'acc_red');
+  const em = analytics.stats.paymentMethodBreakdown.find((p) => p.accountId === 'acc_em');
+  assertEqual(red.method, 'HSBC Red');
+  assertEqual(red.amount, 130);
+  assertEqual(red.txCount, 2);
+  assertEqual(red.accountColor, '#EF4444');
+  assertEqual(em.method, 'HSBC EveryMile');
+  assertEqual(em.amount, 400);
+  assertEqual(em.txCount, 1);
+
+  assertEqual(resolvePaymentMethodDisplay(txs[0], accounts, 'Email').accountId, 'acc_red');
+  assertEqual(filterTransactions(txs, { scope: 'month', search: '2222' }, { yearMonth: '2026-12', accounts }).length, 1);
+  assertEqual(filterTransactions(txs, { scope: 'month', accountId: 'acc_red' }, { yearMonth: '2026-12', accounts }).length, 3);
 });
 
 export function runAllTests() {
