@@ -615,6 +615,69 @@ function matchMerchantRule(merchant, rawText, rules) {
   return best ? best.rule : null;
 }
 
+/* ==================== PayMe third-party expense ==================== */
+
+/**
+ * Automated PayMe payments to a person/business are expenses. PayMe top-ups
+ * and bank withdrawals are parsed as transfers, while incoming PayMe is
+ * income, so source + expense is the deterministic third-party signal. A
+ * parsed flag is also accepted for structured payloads. Manual records are
+ * deliberately excluded so an explicit manual transfer stays a transfer.
+ */
+function isPaymeThirdPartyExpense(tx) {
+  if (!tx) return false;
+  if (tx.payme_third_party_expense === true) return true;
+  return tx.source === 'payme' && tx.type === 'expense';
+}
+
+/**
+ * Keep a PayMe third-party payment as an expense even if a merchant rule or
+ * Gemini suggests transfer/investment/income. The classifier may still pick
+ * a valid expense category and normalized merchant.
+ */
+function resolvePaymeExpenseClassification(incoming, candidate, statusHint) {
+  var tx = incoming || {};
+  var cls = candidate || {};
+  if (!isPaymeThirdPartyExpense(tx)) return cls;
+
+  var invalidCategories = {
+    '': true,
+    '內部轉帳': true,
+    '收入': true,
+    '投資儲蓄': true
+  };
+  var candidateCategory = String(cls.category || '').trim();
+  var incomingCategory = String(tx.category || tx.category_hint || '').trim();
+  var category = !invalidCategories[candidateCategory]
+    ? candidateCategory
+    : (!invalidCategories[incomingCategory] ? incomingCategory : '其他');
+  var confidence = Number(cls.confidence);
+  if (isNaN(confidence)) confidence = Number(tx.classification_confidence);
+  if (isNaN(confidence)) confidence = category === '其他' ? 0.4 : 0.8;
+  confidence = Math.max(0, Math.min(1, confidence));
+
+  var categoryWasRejected = Boolean(invalidCategories[candidateCategory] && invalidCategories[incomingCategory]);
+  var status = statusHint === 'needs_review' || categoryWasRejected || confidence < 0.75
+    ? 'needs_review'
+    : 'auto';
+  var reason = String(cls.classification_reason || cls.reason || tx.classification_reason || '').trim();
+  var paymeReason = 'PayMe 俾第三者固定計支出';
+  if (reason.indexOf(paymeReason) === -1) {
+    reason = reason ? reason + '；' + paymeReason : paymeReason;
+  }
+
+  return {
+    type: 'expense',
+    category: category,
+    normalized_name: cls.normalized_name || '',
+    confidence: confidence,
+    classification_source: cls.classification_source || tx.classification_source || 'fallback',
+    classification_reason: reason,
+    reason: reason,
+    status: status
+  };
+}
+
 /* ==================== Deduplication ==================== */
 
 /**
@@ -644,6 +707,11 @@ function findDuplicateTransaction(incoming, existingList, options) {
 
     if (incoming.source_ref && item.source_ref && incoming.source_ref === item.source_ref) return item;
     if (isDeletedTransaction(item)) continue;
+    // Different transaction types are different ledger legs (e.g. a PayMe
+    // third-party expense and the same-amount PayMe top-up transfer), even
+    // when amount/time/merchant look alike. Exact source_ref above remains
+    // the idempotency exception for a repeated notification.
+    if (incoming.type && item.type && incoming.type !== item.type) continue;
     if (isNaN(incTime) || isNaN(incAmt)) continue;
 
     const itemAmt = Number(item.amount_hkd);
@@ -4647,6 +4715,8 @@ function computeBalanceSheet(options) {
     stripEmailBoilerplate: stripEmailBoilerplate,
     formatEmailMerchantRaw: formatEmailMerchantRaw,
     matchMerchantRule: matchMerchantRule,
+    isPaymeThirdPartyExpense: isPaymeThirdPartyExpense,
+    resolvePaymeExpenseClassification: resolvePaymeExpenseClassification,
     findDuplicateTransaction: findDuplicateTransaction,
     personalNetHkd: personalNetHkd,
     spendContributionHkd: spendContributionHkd,
@@ -5797,6 +5867,30 @@ function classifyIncomingTransaction_(incoming, statusHint) {
   // Check MerchantRules first so user-defined transfer/investment rules override income/expense
   const matchedRule = matchRuleOnly_(incoming.merchant, incoming.merchant_raw + ' ' + incoming.note);
 
+  if (SharedCore.isPaymeThirdPartyExpense(incoming)) {
+    let candidate;
+    const invalidExpenseCategories = { '': true, '內部轉帳': true, '收入': true, '投資儲蓄': true };
+    if (!invalidExpenseCategories[String(incoming.category || '').trim()]) {
+      candidate = {
+        type: 'expense',
+        category: incoming.category,
+        normalized_name: matchedRule && matchedRule.category === incoming.category ? matchedRule.normalized_name : '',
+        confidence: incoming.classification_confidence === '' || incoming.classification_confidence === undefined ? 0.9 : incoming.classification_confidence,
+        classification_source: incoming.classification_source || (matchedRule && matchedRule.category === incoming.category ? 'merchant_rule' : 'fallback'),
+        classification_reason: incoming.classification_reason || (matchedRule && matchedRule.category === incoming.category ? matchedRule.reason : '來源已提供分類提示：' + incoming.category)
+      };
+    } else {
+      candidate = classifyTransaction_(incoming.merchant, incoming.merchant_raw + ' ' + incoming.note, incoming.amount_hkd, matchedRule);
+    }
+    const resolved = SharedCore.resolvePaymeExpenseClassification(incoming, candidate, statusHint);
+    incoming.type = 'expense';
+    incoming.category = resolved.category;
+    if (resolved.normalized_name) incoming.merchant = resolved.normalized_name;
+    incoming.status = resolved.status;
+    setClassification_(incoming, resolved.classification_source, resolved.confidence, resolved.classification_reason);
+    return;
+  }
+
   if (incoming.type === 'transfer' || (matchedRule && matchedRule.type === 'transfer')) {
     incoming.type = 'transfer';
     incoming.category = '內部轉帳';
@@ -5947,18 +6041,22 @@ function processIncomingTransactionInternal_(payload) {
           finalMerchant = normalizeMerchant_(finalMerchant);
         }
 
+        const finalType = payload.type || transferType || 'expense';
+        const isPayme = payload.source === 'payme' || /\bpayme\b/i.test(cardName);
+        const paymeThirdPartyExpense = isPayme && finalType === 'expense' && !transferType;
         parsed = {
-          source: payload.source || (isOctopus ? 'octopus' : 'apple_pay'),
-          type: payload.type || transferType || 'expense',
+          source: payload.source || (isOctopus ? 'octopus' : (isPayme ? 'payme' : 'apple_pay')),
+          type: finalType,
           merchant: finalMerchant,
           merchant_raw: rawMerch || finalMerchant,
           amount_orig: amt,
           currency: String(payload.currency || 'HKD').toUpperCase(),
           payment_method: cardName || (isOctopus ? 'Apple Wallet 八達通' : 'Apple Pay'),
           category_hint: transferType ? '內部轉帳' : payload.category,
+          payme_third_party_expense: paymeThirdPartyExpense,
           classification_source: payload.category ? 'shortcut_hint' : '',
           classification_confidence: payload.category ? 0.9 : '',
-          classification_reason: payload.category ? '捷徑提供分類提示：' + payload.category : '',
+          classification_reason: paymeThirdPartyExpense ? 'PayMe 俾第三者固定計支出' : (payload.category ? '捷徑提供分類提示：' + payload.category : ''),
           status_hint: statusHint,
           source_ref: payload.source_ref || '',
           timestamp: payload.timestamp || new Date().toISOString(),
@@ -6018,6 +6116,7 @@ function processIncomingTransactionInternal_(payload) {
       classification_source: parsed.classification_source || '',
       classification_confidence: parsed.classification_confidence === undefined ? '' : parsed.classification_confidence,
       classification_reason: parsed.classification_reason || '',
+      payme_third_party_expense: parsed.payme_third_party_expense === true,
       created_at: nowHkt_(),
       updated_at: nowHkt_(),
       row_version: 1,
@@ -6675,7 +6774,8 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
         source: 'payme', type: 'expense', merchant: bizName,
         merchant_raw: SharedCore.formatEmailMerchantRaw(bizName, cleanSubj, cleanBody),
         amount_orig: amount, currency: 'HKD',
-        payment_method: 'PayMe', note: noteParts.join(' · ')
+        payment_method: 'PayMe', payme_third_party_expense: true,
+        classification_reason: 'PayMe 俾第三者固定計支出', note: noteParts.join(' · ')
       };
     }
 
@@ -6696,7 +6796,9 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
       return {
         source: 'payme', type: 'expense', merchant: recipient,
         merchant_raw: SharedCore.formatEmailMerchantRaw(recipient + (p2pNote ? ' - ' + p2pNote : ''), cleanSubj, cleanBody),
-        amount_orig: amount, currency: 'HKD', payment_method: 'PayMe', note: p2pNote
+        amount_orig: amount, currency: 'HKD', payment_method: 'PayMe',
+        payme_third_party_expense: true,
+        classification_reason: 'PayMe 俾第三者固定計支出', note: p2pNote
       };
     }
 

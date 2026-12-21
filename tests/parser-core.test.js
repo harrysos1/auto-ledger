@@ -84,7 +84,9 @@ import {
   extractGoogleSheetId,
   parseIbkrSheetData,
   computeNetWorthSeries,
-  computeBalanceSheet
+  computeBalanceSheet,
+  isPaymeThirdPartyExpense,
+  resolvePaymeExpenseClassification
 } from '../assets/js/parser-core.js';
 import {
   DEFAULT_CATEGORIES,
@@ -356,6 +358,9 @@ test('parseHsbcOrPaymeText parses PayMe P2P outgoing with note', () => {
   assertEqual(res.merchant, 'Emily Wong');
   assertEqual(res.amount_orig, 66);
   assertEqual(res.note, 'Lunch');
+  assertEqual(res.payment_method, 'PayMe');
+  assertEqual(res.payme_third_party_expense, true);
+  assertTrue(isPaymeThirdPartyExpense(res));
 });
 
 // 19. PayMe business payment with FX & transaction fee
@@ -369,6 +374,7 @@ test('parseHsbcOrPaymeText parses PayMe business FX payment and preserves HKD bi
   assertEqual(res.currency, 'HKD');
   assertTrue(res.note.includes('JPY 7516'));
   assertTrue(res.note.includes('HK$3.69'));
+  assertEqual(res.payme_third_party_expense, true);
 });
 
 // 20. PayMe withdrawal to bank -> transfer
@@ -2776,6 +2782,72 @@ test('Card Tracking: computePeriodAnalytics resolves paymentMethodBreakdown by a
   assertEqual(resolvePaymentMethodDisplay(txs[0], accounts, 'Email').accountId, 'acc_red');
   assertEqual(filterTransactions(txs, { scope: 'month', search: '2222' }, { yearMonth: '2026-12', accounts }).length, 1);
   assertEqual(filterTransactions(txs, { scope: 'month', accountId: 'acc_red' }, { yearMonth: '2026-12', accounts }).length, 3);
+});
+
+
+test('PayMe third-party expense cannot be reclassified as transfer/investment/income', () => {
+  const incoming = { source: 'payme', type: 'expense', merchant: 'Emily Wong', category: '', payme_third_party_expense: true };
+  const transfer = resolvePaymeExpenseClassification(incoming, {
+    type: 'transfer', category: '內部轉帳', confidence: 1,
+    classification_source: 'merchant_rule', classification_reason: '商戶規則：Emily → 內部轉帳'
+  });
+  assertEqual(transfer.type, 'expense');
+  assertEqual(transfer.category, '其他');
+  assertEqual(transfer.status, 'needs_review');
+  assertTrue(transfer.classification_reason.includes('PayMe 俾第三者固定計支出'));
+
+  const diningRule = resolvePaymeExpenseClassification(incoming, {
+    type: 'transfer', category: '餐飲', normalized_name: 'Emily Wong (Lunch)', confidence: 1,
+    classification_source: 'merchant_rule', classification_reason: '商戶規則：Emily → 餐飲'
+  });
+  assertEqual(diningRule.type, 'expense');
+  assertEqual(diningRule.category, '餐飲');
+  assertEqual(diningRule.normalized_name, 'Emily Wong (Lunch)');
+  assertEqual(diningRule.status, 'auto');
+
+  const investment = resolvePaymeExpenseClassification(incoming, {
+    type: 'investment', category: '投資儲蓄', confidence: 0.95,
+    classification_source: 'gemini', classification_reason: 'Gemini 信心度 95%'
+  });
+  assertEqual(investment.type, 'expense');
+  assertEqual(investment.category, '其他');
+  assertEqual(investment.status, 'needs_review');
+
+  const manualTransfer = { source: 'manual', type: 'transfer', payment_method: 'PayMe', category: '內部轉帳' };
+  assertEqual(isPaymeThirdPartyExpense(manualTransfer), false);
+  assertEqual(resolvePaymeExpenseClassification(manualTransfer, { type: 'transfer', category: '內部轉帳' }).type, 'transfer');
+
+  const structured = parseStructuredShortcutPayload({ source: 'payme', type: 'expense', merchant: 'Emily Wong', amount: 66, card: 'PayMe', category: '內部轉帳' });
+  assertEqual(structured.payme_third_party_expense, true);
+  assertEqual(resolvePaymeExpenseClassification(structured, { type: 'transfer', category: structured.category_hint, confidence: 0.9 }).category, '其他');
+});
+
+test('PayMe top-up remains transfer while third-party payment remains expense', () => {
+  const topup = parseHsbcOrPaymeText('PayMe: You added HK$66.00 to your PayMe wallet (top-up).');
+  assertEqual(topup.type, 'transfer');
+  assertEqual(topup.category_hint, '內部轉帳');
+  assertEqual(isPaymeThirdPartyExpense(topup), false);
+});
+
+test('findDuplicateTransaction never fuzzy-merges different transaction types', () => {
+  const ts = '2026-12-21T12:00:00+08:00';
+  const paymeExpense = { id: 'payme_out', source: 'payme', type: 'expense', merchant: 'Emily Wong', amount_hkd: 66, timestamp: ts, date: '2026-12-21', payment_method: 'PayMe' };
+  const topupTransfer = { id: 'payme_topup', source: 'email', type: 'transfer', merchant: 'PAYME FROM HSBC', amount_hkd: 66, timestamp: ts, date: '2026-12-21', payment_method: 'HSBC (*3985)' };
+  assertEqual(findDuplicateTransaction(paymeExpense, [topupTransfer]), null);
+  assertEqual(findDuplicateTransaction(topupTransfer, [paymeExpense]), null);
+
+  const refund = { ...paymeExpense, id: 'refund', source: 'email', type: 'refund', merchant: 'Emily Wong' };
+  const income = { ...paymeExpense, id: 'income', source: 'payme', type: 'income', merchant: 'PayMe 收款 - Emily Wong' };
+  assertEqual(findDuplicateTransaction(refund, [paymeExpense]), null);
+  assertEqual(findDuplicateTransaction(income, [paymeExpense]), null);
+
+  const applePayExpense = { id: 'apple', source: 'apple_pay', type: 'expense', merchant: "McDonald's", amount_hkd: 42, timestamp: ts, date: '2026-12-21', payment_method: 'Apple Pay' };
+  const emailExpense = { id: 'email', source: 'email', type: 'expense', merchant: 'MCD RESTAURANTS', amount_hkd: 42, timestamp: ts, date: '2026-12-21', payment_method: 'HSBC 信用卡' };
+  assertEqual(findDuplicateTransaction(emailExpense, [applePayExpense]).id, 'apple');
+
+  const exactRefTransfer = { ...topupTransfer, source_ref: 'same-notification' };
+  const exactRefExpense = { ...paymeExpense, source_ref: 'same-notification' };
+  assertEqual(findDuplicateTransaction(exactRefExpense, [exactRefTransfer]).id, 'payme_topup');
 });
 
 export function runAllTests() {

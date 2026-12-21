@@ -11,6 +11,8 @@ import {
   stripEmailBoilerplate,
   formatEmailMerchantRaw,
   matchMerchantRule,
+  isPaymeThirdPartyExpense,
+  resolvePaymeExpenseClassification,
   findDuplicateTransaction,
   personalNetHkd,
   spendContributionHkd,
@@ -96,6 +98,8 @@ export {
   stripEmailBoilerplate,
   formatEmailMerchantRaw,
   matchMerchantRule,
+  isPaymeThirdPartyExpense,
+  resolvePaymeExpenseClassification,
   findDuplicateTransaction,
   personalNetHkd,
   spendContributionHkd,
@@ -361,6 +365,8 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
         amount_orig: amount,
         currency: 'HKD',
         payment_method: 'PayMe',
+        payme_third_party_expense: true,
+        classification_reason: 'PayMe 俾第三者固定計支出',
         note: noteParts.join(' · ')
       };
     }
@@ -392,6 +398,8 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
         amount_orig: amount,
         currency: 'HKD',
         payment_method: 'PayMe',
+        payme_third_party_expense: true,
+        classification_reason: 'PayMe 俾第三者固定計支出',
         note: p2pNote
       };
     }
@@ -785,15 +793,20 @@ export function parseStructuredShortcutPayload(payload = {}) {
     finalMerchant = normalizeMerchant(finalMerchant);
   }
 
+  const finalType = payload.type || transferType || 'expense';
+  const isPayme = payload.source === 'payme' || /\bpayme\b/i.test(cardName);
+  const paymeThirdPartyExpense = isPayme && finalType === 'expense' && !transferType;
   return {
-    source: payload.source || (isOctopus ? 'octopus' : 'apple_pay'),
-    type: payload.type || transferType || 'expense',
+    source: payload.source || (isOctopus ? 'octopus' : (isPayme ? 'payme' : 'apple_pay')),
+    type: finalType,
     merchant: finalMerchant,
     merchant_raw: rawMerch || finalMerchant,
     amount_orig: amt,
     currency: String(payload.currency || 'HKD').toUpperCase(),
     payment_method: cardName || (isOctopus ? 'Apple Wallet 八達通' : 'Apple Pay'),
     category_hint: transferType ? '內部轉帳' : payload.category,
+    payme_third_party_expense: paymeThirdPartyExpense,
+    classification_reason: paymeThirdPartyExpense ? 'PayMe 俾第三者固定計支出' : '',
     status_hint: statusHint,
     source_ref: payload.source_ref || '',
     timestamp: payload.timestamp || new Date().toISOString(),

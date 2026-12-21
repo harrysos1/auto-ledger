@@ -32,7 +32,8 @@ import {
   normalizeTagsString,
   normalizeTaxReserveConfig,
   parseLinkedAllocations,
-  recurringDefinitionSignature
+  recurringDefinitionSignature,
+  resolvePaymeExpenseClassification
 } from './shared-core.js';
 
 function normalizeRecurringItem(item) {
@@ -821,15 +822,24 @@ export const LedgerApi = {
       const { amount_hkd, fx_rate } = convertToHkd(txPayload.amount_orig, txPayload.currency || 'HKD', fxRates);
       const recovered = Math.min(amount_hkd, Math.max(0, Number(txPayload.recovered_hkd) || 0));
       const splitExpected = Math.round(Math.max(0, Number(txPayload.split_expected_hkd) || 0) * 100) / 100;
+      const paymeClassification = resolvePaymeExpenseClassification(txPayload, {
+        type: txPayload.type || 'expense',
+        category: txPayload.category || '',
+        confidence: txPayload.classification_confidence ?? 1,
+        classification_source: txPayload.classification_source || '',
+        classification_reason: txPayload.classification_reason || ''
+      }, txPayload.status || '');
+      const resolvedType = paymeClassification.type || txPayload.type || 'expense';
+      const resolvedCategory = resolvedType === 'income' ? '收入' : (resolvedType === 'transfer' ? '內部轉帳' : (resolvedType === 'investment' ? '投資儲蓄' : (paymeClassification.category || txPayload.category || '其他')));
       const newTx = {
         id: txPayload.id || `demo_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         date: formatHktDate(txPayload.date || new Date()),
         timestamp: txPayload.timestamp || new Date().toISOString(),
         source: txPayload.source || 'manual',
-        type: txPayload.type || 'expense',
+        type: resolvedType,
         merchant: txPayload.merchant || '手動記帳',
         merchant_raw: txPayload.merchant || '',
-        category: txPayload.type === 'income' ? '收入' : (txPayload.type === 'transfer' ? '內部轉帳' : (txPayload.type === 'investment' ? '投資儲蓄' : (txPayload.category || '其他'))),
+        category: resolvedCategory,
         amount_orig: Number(txPayload.amount_orig) || 0,
         currency: txPayload.currency || 'HKD',
         fx_rate,
@@ -837,7 +847,7 @@ export const LedgerApi = {
         recovered_hkd: recovered,
         my_share_hkd: calculateNetShare(amount_hkd, recovered),
         payment_method: txPayload.payment_method || '手動補記',
-        status: 'verified',
+        status: txPayload.payme_third_party_expense || txPayload.source === 'payme' ? (paymeClassification.status || 'verified') : 'verified',
         note: txPayload.note || '',
         split_with: String(txPayload.split_with || '').trim(),
         linked_tx_id: String(txPayload.linked_tx_id || '').trim(),
@@ -846,9 +856,9 @@ export const LedgerApi = {
         source_ref: txPayload.source_ref || '',
         deleted_at: '',
         deleted_by: '',
-        classification_source: txPayload.classification_source || (txPayload.source === 'recurring' ? 'recurring' : (txPayload.source === 'import' ? 'import' : 'manual')),
+        classification_source: paymeClassification.classification_source || txPayload.classification_source || (txPayload.source === 'recurring' ? 'recurring' : (txPayload.source === 'import' ? 'import' : 'manual')),
         classification_confidence: txPayload.classification_confidence ?? 1,
-        classification_reason: txPayload.classification_reason || (txPayload.source === 'recurring' ? '每月固定排程自動入帳' : '用戶手動分類'),
+        classification_reason: paymeClassification.classification_reason || txPayload.classification_reason || (txPayload.source === 'recurring' ? '每月固定排程自動入帳' : '用戶手動分類'),
         created_at: demoNowIso(),
         updated_at: demoNowIso(),
         row_version: 1,

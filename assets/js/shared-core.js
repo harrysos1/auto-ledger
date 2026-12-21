@@ -512,6 +512,69 @@ export function matchMerchantRule(merchant, rawText, rules) {
   return best ? best.rule : null;
 }
 
+/* ==================== PayMe third-party expense ==================== */
+
+/**
+ * Automated PayMe payments to a person/business are expenses. PayMe top-ups
+ * and bank withdrawals are parsed as transfers, while incoming PayMe is
+ * income, so source + expense is the deterministic third-party signal. A
+ * parsed flag is also accepted for structured payloads. Manual records are
+ * deliberately excluded so an explicit manual transfer stays a transfer.
+ */
+export function isPaymeThirdPartyExpense(tx) {
+  if (!tx) return false;
+  if (tx.payme_third_party_expense === true) return true;
+  return tx.source === 'payme' && tx.type === 'expense';
+}
+
+/**
+ * Keep a PayMe third-party payment as an expense even if a merchant rule or
+ * Gemini suggests transfer/investment/income. The classifier may still pick
+ * a valid expense category and normalized merchant.
+ */
+export function resolvePaymeExpenseClassification(incoming, candidate, statusHint) {
+  var tx = incoming || {};
+  var cls = candidate || {};
+  if (!isPaymeThirdPartyExpense(tx)) return cls;
+
+  var invalidCategories = {
+    '': true,
+    '內部轉帳': true,
+    '收入': true,
+    '投資儲蓄': true
+  };
+  var candidateCategory = String(cls.category || '').trim();
+  var incomingCategory = String(tx.category || tx.category_hint || '').trim();
+  var category = !invalidCategories[candidateCategory]
+    ? candidateCategory
+    : (!invalidCategories[incomingCategory] ? incomingCategory : '其他');
+  var confidence = Number(cls.confidence);
+  if (isNaN(confidence)) confidence = Number(tx.classification_confidence);
+  if (isNaN(confidence)) confidence = category === '其他' ? 0.4 : 0.8;
+  confidence = Math.max(0, Math.min(1, confidence));
+
+  var categoryWasRejected = Boolean(invalidCategories[candidateCategory] && invalidCategories[incomingCategory]);
+  var status = statusHint === 'needs_review' || categoryWasRejected || confidence < 0.75
+    ? 'needs_review'
+    : 'auto';
+  var reason = String(cls.classification_reason || cls.reason || tx.classification_reason || '').trim();
+  var paymeReason = 'PayMe 俾第三者固定計支出';
+  if (reason.indexOf(paymeReason) === -1) {
+    reason = reason ? reason + '；' + paymeReason : paymeReason;
+  }
+
+  return {
+    type: 'expense',
+    category: category,
+    normalized_name: cls.normalized_name || '',
+    confidence: confidence,
+    classification_source: cls.classification_source || tx.classification_source || 'fallback',
+    classification_reason: reason,
+    reason: reason,
+    status: status
+  };
+}
+
 /* ==================== Deduplication ==================== */
 
 /**
@@ -541,6 +604,11 @@ export function findDuplicateTransaction(incoming, existingList, options) {
 
     if (incoming.source_ref && item.source_ref && incoming.source_ref === item.source_ref) return item;
     if (isDeletedTransaction(item)) continue;
+    // Different transaction types are different ledger legs (e.g. a PayMe
+    // third-party expense and the same-amount PayMe top-up transfer), even
+    // when amount/time/merchant look alike. Exact source_ref above remains
+    // the idempotency exception for a repeated notification.
+    if (incoming.type && item.type && incoming.type !== item.type) continue;
     if (isNaN(incTime) || isNaN(incAmt)) continue;
 
     const itemAmt = Number(item.amount_hkd);
