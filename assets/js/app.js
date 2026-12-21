@@ -336,6 +336,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('btn-prev-month').addEventListener('click', async () => {
     state.yearMonth = shiftMonth(state.yearMonth, -1);
+    if (state.ledgerSelectedDate && !state.ledgerSelectedDate.startsWith(state.yearMonth)) {
+      state.ledgerSelectedDate = '';
+    }
     state.selectedTxIds.clear();
     updateTopbarChrome();
     await ensureHistoryLoaded(`${shiftMonth(state.yearMonth, -5)}-01`);
@@ -344,6 +347,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('btn-next-month').addEventListener('click', () => {
     state.yearMonth = shiftMonth(state.yearMonth, 1);
+    if (state.ledgerSelectedDate && !state.ledgerSelectedDate.startsWith(state.yearMonth)) {
+      state.ledgerSelectedDate = '';
+    }
     state.selectedTxIds.clear();
     updateTopbarChrome();
     renderCurrentView();

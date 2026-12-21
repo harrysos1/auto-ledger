@@ -592,6 +592,8 @@ export function showUndoToast(message, undo, onAfter = null) {
     onAction: async () => {
       const res = await LedgerApi.revertActionGroup(undo.actionGroupId);
       applyReturnedTransactions(res.transactions || []);
+      if (res.balanceSheetConfig) state.balanceSheetConfig = res.balanceSheetConfig;
+      if (Array.isArray(res.netWorthSnapshots)) state.netWorthSnapshots = res.netWorthSnapshots;
       await refreshAutomationHealthState();
       updateTopbarChrome();
       renderCurrentView();
@@ -934,6 +936,8 @@ export async function openAuditLogModal() {
         try {
           const revertRes = await LedgerApi.revertActionGroup(btn.dataset.auditRevert);
           applyReturnedTransactions(revertRes.transactions || []);
+          if (revertRes.balanceSheetConfig) state.balanceSheetConfig = revertRes.balanceSheetConfig;
+          if (Array.isArray(revertRes.netWorthSnapshots)) state.netWorthSnapshots = revertRes.netWorthSnapshots;
           await refreshAutomationHealthState();
           updateTopbarChrome();
           renderCurrentView();

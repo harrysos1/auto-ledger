@@ -86,7 +86,15 @@ import {
   computeNetWorthSeries,
   computeBalanceSheet,
   isPaymeThirdPartyExpense,
-  resolvePaymeExpenseClassification
+  resolvePaymeExpenseClassification,
+  parseLoanSplit,
+  formatLoanSplitJson,
+  computeLoanInstallmentSplit,
+  loanRepaymentRef,
+  planLoanRepaymentDailyRun,
+  computeSpendingCalendarMonth,
+  computeFinancialWeather,
+  personalNetHkd
 } from '../assets/js/parser-core.js';
 import {
   DEFAULT_CATEGORIES,
@@ -2784,7 +2792,6 @@ test('Card Tracking: computePeriodAnalytics resolves paymentMethodBreakdown by a
   assertEqual(filterTransactions(txs, { scope: 'month', accountId: 'acc_red' }, { yearMonth: '2026-12', accounts }).length, 3);
 });
 
-
 test('PayMe third-party expense cannot be reclassified as transfer/investment/income', () => {
   const incoming = { source: 'payme', type: 'expense', merchant: 'Emily Wong', category: '', payme_third_party_expense: true };
   const transfer = resolvePaymeExpenseClassification(incoming, {
@@ -2848,6 +2855,152 @@ test('findDuplicateTransaction never fuzzy-merges different transaction types', 
   const exactRefTransfer = { ...topupTransfer, source_ref: 'same-notification' };
   const exactRefExpense = { ...paymeExpense, source_ref: 'same-notification' };
   assertEqual(findDuplicateTransaction(exactRefExpense, [exactRefTransfer]).id, 'payme_topup');
+});
+
+test('computeFinancialWeather evaluates sunny, cloudy, and stormy states accurately', () => {
+  const sunny = computeFinancialWeather({
+    stats: {
+      totalIncome: 50000,
+      afterTaxIncome: 50000,
+      netSavings: 20000,
+      savingsRate: 40,
+      categoryBreakdown: [{ category: '餐飲', limit: 6000, budgetPct: 60, alertThreshold: 80 }]
+    },
+    forecast: { safeToSpendTotal: 8000, overdueIncomeHkd: 0 },
+    statements: [{ status: 'paid', due_date: '2026-12-10' }],
+    todayHkt: '2026-12-21',
+    savingsTargetPct: 20
+  });
+  assertEqual(sunny.level, 'sunny');
+  assertEqual(sunny.reasons.length, 3);
+
+  const cloudy = computeFinancialWeather({
+    stats: {
+      totalIncome: 50000,
+      afterTaxIncome: 50000,
+      netSavings: 6000,
+      savingsRate: 12,
+      categoryBreakdown: [{ category: '餐飲', limit: 6000, budgetPct: 85, alertThreshold: 80 }]
+    },
+    forecast: { safeToSpendTotal: 2000, overdueIncomeHkd: 0 },
+    statements: [{ status: 'unpaid', due_date: '2026-12-24' }],
+    todayHkt: '2026-12-21',
+    savingsTargetPct: 20
+  });
+  assertEqual(cloudy.level, 'cloudy');
+
+  const stormy = computeFinancialWeather({
+    stats: {
+      totalIncome: 30000,
+      afterTaxIncome: 30000,
+      netSavings: -2000,
+      savingsRate: -6.7,
+      categoryBreakdown: [{ category: '餐飲', limit: 4000, budgetPct: 120, alertThreshold: 80 }]
+    },
+    forecast: { safeToSpendTotal: -1500, overdueIncomeHkd: 0 },
+    statements: [{ status: 'unpaid', due_date: '2026-12-18' }],
+    todayHkt: '2026-12-21',
+    savingsTargetPct: 20
+  });
+  assertEqual(stormy.level, 'stormy');
+});
+
+test('computeSpendingCalendarMonth aggregates daily net spend, excludes transfers, and assigns heat levels', () => {
+  const txs = [
+    { id: 'c1', date: '2026-12-01', type: 'expense', amount_hkd: 100, my_share_hkd: 100, deleted_at: '' },
+    { id: 'c2', date: '2026-12-05', type: 'expense', amount_hkd: 500, my_share_hkd: 300, deleted_at: '' },
+    { id: 'c3', date: '2026-12-05', type: 'refund', amount_hkd: 100, my_share_hkd: 100, deleted_at: '' },
+    { id: 'c4', date: '2026-12-10', type: 'expense', amount_hkd: 1200, my_share_hkd: 1200, deleted_at: '' },
+    { id: 'c5', date: '2026-12-15', type: 'expense', amount_hkd: 3000, my_share_hkd: 3000, deleted_at: '' },
+    { id: 'c6', date: '2026-12-15', type: 'transfer', amount_hkd: 5000, deleted_at: '' },
+    { id: 'c7', date: '2026-12-20', type: 'income', amount_hkd: 40000, deleted_at: '' },
+    { id: 'c8', date: '2026-12-21', type: 'expense', amount_hkd: 999, deleted_at: '2026-12-21T10:00:00+08:00' }
+  ];
+  const cal = computeSpendingCalendarMonth(txs, '2026-12');
+  assertEqual(cal.daysInMonth, 31);
+  assertEqual(cal.firstWeekdayMon0, 1); // 2026-12-01 is Tuesday (Mon=0, Tue=1)
+  assertEqual(cal.activeDays, 4);
+  assertEqual(cal.totalExpenseHkd, 4500);
+  assertEqual(cal.totalIncomeHkd, 40000);
+  assertEqual(cal.maxDayExpenseHkd, 3000);
+  assertEqual(cal.days[4].netExpenseHkd, 200); // Dec 5: 300 - 100 refund
+  assertEqual(cal.days[14].netExpenseHkd, 3000); // Dec 15 transfer excluded
+  assertEqual(cal.days[14].intensity, 4);
+  assertEqual(cal.days[19].incomeHkd, 40000);
+  assertEqual(cal.days[20].netExpenseHkd, 0); // soft-deleted excluded
+});
+
+test('computeLoanInstallmentSplit, planLoanRepaymentDailyRun, and stats count only interest as expense', () => {
+  const split = computeLoanInstallmentSplit(2400000, 3.5, 15000);
+  assertEqual(split.interestHkd, 7000);
+  assertEqual(split.principalHkd, 8000);
+  assertEqual(split.remainingAfterHkd, 2392000);
+  assertEqual(split.negativeAmortization, false);
+  assertEqual(split.isFinalPayment, false);
+
+  const finalSplit = computeLoanInstallmentSplit(5000, 2.4, 15000);
+  assertEqual(finalSplit.interestHkd, 10);
+  assertEqual(finalSplit.principalHkd, 5000);
+  assertEqual(finalSplit.totalPaymentHkd, 5010);
+  assertEqual(finalSplit.remainingAfterHkd, 0);
+  assertEqual(finalSplit.isFinalPayment, true);
+
+  const negSplit = computeLoanInstallmentSplit(2400000, 6.0, 5000);
+  assertEqual(negSplit.negativeAmortization, true);
+  assertEqual(negSplit.principalHkd, 0);
+  assertEqual(negSplit.interestHkd, 5000);
+
+  const loanTx = {
+    id: 'tx_loan_1',
+    date: '2026-12-15',
+    type: 'expense',
+    category: '居住水電',
+    amount_hkd: 15000,
+    my_share_hkd: 7000,
+    recovered_hkd: 0,
+    split_expected_hkd: 0,
+    loan_split_json: formatLoanSplitJson({
+      loan_id: 'loan_1',
+      loan_name: '住宅按揭',
+      principal_hkd: 8000,
+      interest_hkd: 7000,
+      rate_pct: 3.5,
+      remaining_after_hkd: 2392000,
+      total_payment_hkd: 15000
+    }),
+    deleted_at: ''
+  };
+  assertEqual(personalNetHkd(loanTx), 7000);
+  assertEqual(computePendingSplitHkd(loanTx), 0);
+  const stats = computeMonthlyStats([loanTx], [], '2026-12');
+  assertEqual(stats.totalExpense, 7000);
+  assertEqual(stats.totalGrossExpense, 15000);
+
+  const loans = [
+    {
+      id: 'loan_1',
+      name: '住宅按揭',
+      accountName: '住宅按揭',
+      remainingPrincipalHkd: 2400000,
+      annualRatePct: 3.5,
+      monthlyPaymentHkd: 15000,
+      repaymentDay: 15,
+      autoRun: true,
+      lastRunYm: '2026-11'
+    }
+  ];
+  const duePlan = planLoanRepaymentDailyRun(loans, [], '2026-12-21');
+  assertEqual(duePlan.actions[0].action, 'create');
+  assertEqual(duePlan.actions[0].split.interestHkd, 7000);
+
+  // Soft-deleted occurrence for 2026-12 must prevent resurrection
+  const deletedLoanTx = {
+    ...loanTx,
+    source_ref: loanRepaymentRef('loan_1', '2026-12'),
+    deleted_at: '2026-12-16T09:00:00+08:00'
+  };
+  const skipDeletedPlan = planLoanRepaymentDailyRun(loans, [deletedLoanTx], '2026-12-21');
+  assertEqual(skipDeletedPlan.actions[0].action, 'skip_existing');
 });
 
 export function runAllTests() {

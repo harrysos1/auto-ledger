@@ -1,6 +1,7 @@
 import {
   PAYMENT_SOURCES,
   formatHKD,
+  formatHktDate,
   formatHktTime,
   getActiveCategories,
   getCategoryMeta,
@@ -10,11 +11,13 @@ import {
 import {
   calculateNetShare,
   computePendingSplitHkd,
+  computeSpendingCalendarMonth,
   computeSplitSummary,
   filterTransactions,
   isDeletedTransaction,
   normalizeTagsString,
   parseCategoryAllocations,
+  parseLoanSplit,
   parseTagsList,
   refundSummaryForTransaction,
   resolvePaymentMethodDisplay,
@@ -52,10 +55,18 @@ function getAllDistinctTags(transactions = []) {
   return Array.from(tagsSet).sort((a, b) => a.localeCompare(b));
 }
 
-function getFilteredTransactions() {
+function getBaseFilteredTransactions() {
   return filterTransactions(state.transactions, state.filters, { yearMonth: state.yearMonth, accounts: state.accounts || [] })
     .slice()
     .sort((a, b) => String(b.timestamp || b.date || '').localeCompare(String(a.timestamp || a.date || '')));
+}
+
+function getFilteredTransactions() {
+  const base = getBaseFilteredTransactions();
+  if (state.ledgerViewMode === 'calendar' && state.ledgerSelectedDate) {
+    return base.filter((t) => String(t.date || '').slice(0, 10) === state.ledgerSelectedDate);
+  }
+  return base;
 }
 
 function defaultFilters() {
@@ -192,6 +203,9 @@ function syncFilterBarControls(root) {
   if (chipTransfers) chipTransfers.classList.toggle('active', Boolean(f.showTransfers));
   const chipBatch = root.querySelector('#chip-batch-mode');
   if (chipBatch) chipBatch.classList.toggle('active', Boolean(state.batchMode));
+  const isCal = state.ledgerViewMode === 'calendar';
+  root.querySelector('#btn-ledger-view-list')?.classList.toggle('is-active', !isCal);
+  root.querySelector('#btn-ledger-view-calendar')?.classList.toggle('is-active', isCal);
   const chipReset = root.querySelector('#chip-reset-filters');
   if (chipReset) chipReset.style.display = hasAnyActiveFilterOrMode() ? 'inline-flex' : 'none';
 }
@@ -206,6 +220,10 @@ function mountLedgerShell(root) {
       <div class="card filter-bar">
         <div class="ledger-search-bar">
           <input id="ledger-search" class="input search-input" type="search" placeholder="搜尋商戶、分類、#標籤或備註..." value="${escapeHtml(state.filters.search)}" />
+          <div class="ledger-view-toggle" role="group" aria-label="明細顯示模式">
+            <button id="btn-ledger-view-list" class="ledger-view-btn ${state.ledgerViewMode !== 'calendar' ? 'is-active' : ''}" type="button">列表</button>
+            <button id="btn-ledger-view-calendar" class="ledger-view-btn ${state.ledgerViewMode === 'calendar' ? 'is-active' : ''}" type="button">日曆</button>
+          </div>
           <button id="btn-toggle-filters" class="btn filter-drawer-btn ${drawerOpen ? 'is-open' : ''}" type="button" aria-expanded="${drawerOpen ? 'true' : 'false'}" aria-controls="ledger-filter-drawer">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
             <span>篩選</span>
@@ -250,6 +268,7 @@ function mountLedgerShell(root) {
         <div id="ledger-filter-summary"></div>
       </div>
       <div id="ledger-batch-banner"></div>
+      <div id="ledger-calendar-container"></div>
       <div id="ledger-list-container"></div>
       <div id="ledger-batch-action-bar"></div>
     </div>
@@ -277,6 +296,25 @@ function mountLedgerShell(root) {
     if (isComposing) return;
     clearTimeout(searchDebounce);
     searchDebounce = setTimeout(applySearch, 150);
+  });
+
+  const syncViewToggle = () => {
+    const isCal = state.ledgerViewMode === 'calendar';
+    root.querySelector('#btn-ledger-view-list')?.classList.toggle('is-active', !isCal);
+    root.querySelector('#btn-ledger-view-calendar')?.classList.toggle('is-active', isCal);
+  };
+  root.querySelector('#btn-ledger-view-list')?.addEventListener('click', () => {
+    if (state.ledgerViewMode === 'list') return;
+    state.ledgerViewMode = 'list';
+    state.ledgerSelectedDate = '';
+    syncViewToggle();
+    renderLedgerListOnly(root);
+  });
+  root.querySelector('#btn-ledger-view-calendar')?.addEventListener('click', () => {
+    if (state.ledgerViewMode === 'calendar') return;
+    state.ledgerViewMode = 'calendar';
+    syncViewToggle();
+    renderLedgerListOnly(root);
   });
 
   const toggleBtn = root.querySelector('#btn-toggle-filters');
@@ -397,6 +435,7 @@ function mountLedgerShell(root) {
   root.querySelector('#chip-reset-filters').addEventListener('click', () => {
     clearTimeout(searchDebounce);
     state.filters = defaultFilters();
+    state.ledgerSelectedDate = '';
     exitBatchMode();
     searchEl.value = '';
     syncFilterBarControls(root);
@@ -411,9 +450,93 @@ export function renderLedger(root) {
   ensureFilterHistory().then(() => { if (state.view === 'ledger') renderLedgerListOnly(root); }).catch(() => {});
 }
 
+function formatCompactCalendarAmount(amount) {
+  const n = Math.round(Number(amount) || 0);
+  if (n <= 0) return '';
+  if (n >= 10000) return `$${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  return `$${n.toLocaleString()}`;
+}
+
+function renderLedgerCalendar(root, baseRows) {
+  const calEl = root.querySelector('#ledger-calendar-container');
+  if (!calEl) return;
+  if (state.ledgerViewMode !== 'calendar') {
+    calEl.innerHTML = '';
+    return;
+  }
+  const cal = computeSpendingCalendarMonth(baseRows, state.yearMonth);
+  const todayStr = formatHktDate();
+  if (state.ledgerSelectedDate && !state.ledgerSelectedDate.startsWith(cal.yearMonth)) {
+    state.ledgerSelectedDate = '';
+  }
+
+  const blanks = Array.from({ length: cal.firstWeekdayMon0 }, () => '<div class="cal-day cal-day-empty" aria-hidden="true"></div>').join('');
+  const dayCells = cal.days.map((d) => {
+    const isSelected = state.ledgerSelectedDate === d.date;
+    const isToday = d.date === todayStr;
+    const compactAmt = formatCompactCalendarAmount(d.netExpenseHkd);
+    return `
+      <button
+        type="button"
+        class="cal-day heat-${d.intensity} ${isSelected ? 'is-selected' : ''} ${isToday ? 'is-today' : ''}"
+        data-cal-date="${d.date}"
+        aria-pressed="${isSelected ? 'true' : 'false'}"
+        aria-label="${d.date} 淨支出 ${formatHKD(d.netExpenseHkd, { decimals: 0 })}"
+      >
+        <span class="cal-day-num">${d.day}${d.incomeHkd > 0 ? '<span class="cal-income-dot" title="有收入入帳"></span>' : ''}</span>
+        <span class="cal-day-amt num">${compactAmt || (d.count > 0 ? '·' : '')}</span>
+      </button>
+    `;
+  }).join('');
+
+  calEl.innerHTML = `
+    <div class="card cal-card">
+      <div class="cal-header">
+        <div>
+          <div class="cal-title">${escapeHtml(cal.yearMonth)} 支出日曆熱力圖</div>
+          <div class="cal-subtitle">${cal.activeDays} 天有消費 · 單日最高 <span class="num">${formatHKD(cal.maxDayExpenseHkd, { decimals: 0 })}</span></div>
+        </div>
+        <div class="cal-header-right">
+          ${state.ledgerSelectedDate ? `<button id="btn-cal-clear-date" class="cal-selected-pill" type="button">已篩選 ${escapeHtml(state.ledgerSelectedDate)} ×</button>` : ''}
+          <div class="cal-legend" aria-hidden="true">
+            <span>低</span>
+            <span class="cal-legend-dot heat-1"></span>
+            <span class="cal-legend-dot heat-2"></span>
+            <span class="cal-legend-dot heat-3"></span>
+            <span class="cal-legend-dot heat-4"></span>
+            <span>高</span>
+          </div>
+        </div>
+      </div>
+      <div class="cal-weekdays" aria-hidden="true">
+        <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+      </div>
+      <div class="cal-grid">
+        ${blanks}${dayCells}
+      </div>
+    </div>
+  `;
+
+  calEl.querySelector('#btn-cal-clear-date')?.addEventListener('click', () => {
+    state.ledgerSelectedDate = '';
+    renderLedgerListOnly(root);
+  });
+  calEl.querySelectorAll('[data-cal-date]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const clicked = btn.dataset.calDate;
+      state.ledgerSelectedDate = state.ledgerSelectedDate === clicked ? '' : clicked;
+      renderLedgerListOnly(root);
+    });
+  });
+}
+
 function renderLedgerListOnly(root = document.getElementById('view-root')) {
   if (!root) return;
-  const rows = getFilteredTransactions();
+  const baseRows = getBaseFilteredTransactions();
+  renderLedgerCalendar(root, baseRows);
+  const rows = state.ledgerViewMode === 'calendar' && state.ledgerSelectedDate
+    ? baseRows.filter((t) => String(t.date || '').slice(0, 10) === state.ledgerSelectedDate)
+    : baseRows;
   const f = state.filters;
   const visibleIds = new Set(rows.map((r) => r.id));
 
@@ -579,9 +702,13 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
                   else if (t.type === 'investment') line1Tag = '<span class="tag investment">投資</span>';
                   else if (t.type === 'transfer') line1Tag = '<span class="tag transfer">轉帳</span>';
 
+                  const loanSplit = parseLoanSplit(t);
+
                   // Max 1 concise secondary cue on Line 2
                   let line2Extra = '';
-                  if (isFx) {
+                  if (loanSplit) {
+                    line2Extra = `<span class="tag loan-cue">本金 ${formatHKD(loanSplit.principal_hkd, { decimals: 0 })} · 利息 ${formatHKD(loanSplit.interest_hkd, { decimals: 0 })}</span>`;
+                  } else if (isFx) {
                     line2Extra = `<span class="tag fx">${escapeHtml(t.currency)} ${Number(t.amount_orig).toLocaleString()}</span>`;
                   } else if (rowTags.length > 0) {
                     line2Extra = `<button class="tag trip-tag-btn" data-filter-tag="${escapeHtml(rowTags[0])}" type="button">#${escapeHtml(rowTags[0])}</button>${rowTags.length > 1 ? `<span class="tag">+${rowTags.length - 1}</span>` : ''}`;
@@ -621,11 +748,13 @@ function renderLedgerListOnly(root = document.getElementById('view-root')) {
                     </div>
                     <div class="tx-right-wrap">
                       <div class="tx-right">
-                        <div class="tx-amount num ${amtClass}">${amtStr}</div>
+                        <div class="tx-amount num ${amtClass}">${loanSplit ? `−${formatHKD(loanSplit.total_payment_hkd)}` : amtStr}</div>
                         ${
-                          isSplit
-                            ? `<div class="tx-sub-amount num"><span class="strike">${formatHKD(t.amount_hkd, { decimals: 0 })}</span>實付</div>`
-                            : ''
+                          loanSplit
+                            ? `<div class="tx-sub-amount num">計入支出 ${formatHKD(loanSplit.interest_hkd, { decimals: 0 })}</div>`
+                            : (isSplit
+                              ? `<div class="tx-sub-amount num"><span class="strike">${formatHKD(t.amount_hkd, { decimals: 0 })}</span>實付</div>`
+                              : '')
                         }
                       </div>
                       ${

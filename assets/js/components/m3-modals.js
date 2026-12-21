@@ -11,6 +11,7 @@ import {
 } from '../config.js';
 import {
   BALANCE_SHEET_GROUPS,
+  computeLoanInstallmentSplit,
   computeNetWorthSeries,
   computePendingSplitHkd,
   computeSplitSummary,
@@ -18,7 +19,8 @@ import {
   isLiabilityKind,
   normalizeAccountLast4,
   normalizeBalanceSheetConfig,
-  normalizeBalanceSheetKind
+  normalizeBalanceSheetKind,
+  normalizeLoanProfile
 } from '../parser-core.js';
 import { LedgerApi } from '../api.js';
 import {
@@ -28,7 +30,7 @@ import {
   state,
   updateTopbarChrome
 } from '../state.js';
-import { closeModal, openModal, showUndoToast } from './modals.js';
+import { closeModal, openConfirmModal, openModal, showUndoToast } from './modals.js';
 
 const SWATCH_COLORS = [
   '#EF4444', '#F97316', '#F59E0B', '#10B981', '#14B8A6',
@@ -982,5 +984,280 @@ export function openBalanceSheetSettingsModal() {
 
   document.getElementById('btn-bs-save')?.addEventListener('click', () => handleSave(false));
   document.getElementById('btn-bs-save-sync')?.addEventListener('click', () => handleSave(true));
+}
+
+export function openLoanProfileModal(existingLoan = null) {
+  const isEdit = Boolean(existingLoan && existingLoan.id);
+  const cfg = normalizeBalanceSheetConfig(state.balanceSheetConfig);
+  const series = computeNetWorthSeries(state.netWorthSnapshots || [], state.fxRates);
+  const existingLoanAccounts = series.latestEntries
+    .filter((entry) => normalizeBalanceSheetKind(entry.kind) === 'loan')
+    .map((entry) => entry.account_name);
+  const accountOptions = (state.accounts || []).map((a) => a.name).filter(Boolean);
+  const defaultCats = getAllCategories().filter((c) => c.id !== '收入' && c.id !== '內部轉帳');
+
+  const loan = existingLoan || {
+    id: `loan_${Date.now().toString(36)}`,
+    name: '',
+    accountName: existingLoanAccounts[0] || '',
+    remainingPrincipalHkd: '',
+    annualRatePct: 3.5,
+    monthlyPaymentHkd: '',
+    repaymentDay: 15,
+    paymentAccount: accountOptions[0] || '銀行自動轉帳',
+    category: '居住水電',
+    autoRun: false
+  };
+
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">${isEdit ? '編輯按揭／貸款檔案' : '新增按揭／貸款檔案'}</h3>
+      <button id="modal-close" class="icon-btn" type="button" aria-label="關閉">✕</button>
+    </div>
+    <div class="modal-body-stack">
+      <label class="field">
+        <span>貸款名稱</span>
+        <input id="loan-name" class="input" type="text" placeholder="例如：住宅按揭 (HSBC)" value="${escapeHtml(loan.name)}" />
+      </label>
+      <label class="field">
+        <span>連動資產負債表項目名稱</span>
+        <input id="loan-account-name" class="input" type="text" list="loan-nw-datalist" placeholder="供款後自動扣減此負債餘額" value="${escapeHtml(loan.accountName || loan.name)}" />
+        <datalist id="loan-nw-datalist">
+          ${existingLoanAccounts.map((n) => `<option value="${escapeHtml(n)}"></option>`).join('')}
+        </datalist>
+      </label>
+      <div class="grid-2">
+        <label class="field">
+          <span>剩餘本金 (HKD)</span>
+          <input id="loan-principal" class="input num" type="number" min="0" step="100" value="${escapeHtml(loan.remainingPrincipalHkd)}" />
+        </label>
+        <label class="field">
+          <span>年利率 (%)</span>
+          <input id="loan-rate" class="input num" type="number" min="0" max="50" step="0.01" value="${escapeHtml(loan.annualRatePct)}" />
+        </label>
+      </div>
+      <div class="grid-2">
+        <label class="field">
+          <span>每月供款 (HKD)</span>
+          <input id="loan-payment" class="input num" type="number" min="0" step="10" value="${escapeHtml(loan.monthlyPaymentHkd)}" />
+        </label>
+        <label class="field">
+          <span>每月扣數日 (1-28)</span>
+          <input id="loan-day" class="input num" type="number" min="1" max="28" value="${escapeHtml(loan.repaymentDay || 15)}" />
+        </label>
+      </div>
+      <div class="grid-2">
+        <label class="field">
+          <span>付款帳戶</span>
+          <input id="loan-pay-account" class="input" type="text" list="loan-pay-acc-list" value="${escapeHtml(loan.paymentAccount || '')}" />
+          <datalist id="loan-pay-acc-list">
+            ${accountOptions.map((n) => `<option value="${escapeHtml(n)}"></option>`).join('')}
+            <option value="銀行自動轉帳"></option>
+          </datalist>
+        </label>
+        <label class="field">
+          <span>利息支出分類</span>
+          <select id="loan-category" class="input">
+            ${defaultCats.map((c) => `<option value="${escapeHtml(c.id)}" ${loan.category === c.id ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}
+          </select>
+        </label>
+      </div>
+      <label class="wealth-linkage-chip" style="justify-content:flex-start;">
+        <input id="loan-auto-run" type="checkbox" ${loan.autoRun ? 'checked' : ''} />
+        <span>每月扣數日自動記帳並扣減貸款餘額</span>
+      </label>
+      <div id="loan-profile-preview" class="loan-split-preview"></div>
+    </div>
+    <div class="modal-footer" style="justify-content:${isEdit ? 'space-between' : 'flex-end'};">
+      ${isEdit ? '<button id="btn-loan-delete" class="btn btn-danger" type="button">刪除貸款</button>' : ''}
+      <div style="display:flex;gap:8px;">
+        <button id="btn-loan-cancel" class="btn" type="button">取消</button>
+        <button id="btn-loan-save" class="btn btn-primary" type="button">儲存貸款檔案</button>
+      </div>
+    </div>
+  `);
+
+  const updatePreview = () => {
+    const p = Number(document.getElementById('loan-principal')?.value) || 0;
+    const r = Number(document.getElementById('loan-rate')?.value) || 0;
+    const m = Number(document.getElementById('loan-payment')?.value) || 0;
+    const split = computeLoanInstallmentSplit(p, r, m);
+    const previewEl = document.getElementById('loan-profile-preview');
+    if (!previewEl) return;
+    previewEl.innerHTML = `
+      <div class="loan-preview-row num">
+        <span>預估下期本金：<strong>${formatHKD(split.principalHkd, { decimals: 0 })}</strong></span>
+        <span>預估下期利息（計入支出）：<strong>${formatHKD(split.interestHkd, { decimals: 0 })}</strong></span>
+      </div>
+      ${split.negativeAmortization ? '<div class="loan-preview-warn">提醒：每月供款少於當期利息，無法扣減本金。</div>' : ''}
+    `;
+  };
+  ['loan-principal', 'loan-rate', 'loan-payment'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('input', updatePreview);
+  });
+  updatePreview();
+
+  document.getElementById('modal-close')?.addEventListener('click', closeModal);
+  document.getElementById('btn-loan-cancel')?.addEventListener('click', closeModal);
+
+  document.getElementById('btn-loan-save')?.addEventListener('click', async () => {
+    const name = String(document.getElementById('loan-name')?.value || '').trim();
+    if (!name) {
+      showToast('請填寫貸款名稱', 'error');
+      return;
+    }
+    const nextLoan = normalizeLoanProfile({
+      id: loan.id,
+      name,
+      accountName: String(document.getElementById('loan-account-name')?.value || '').trim() || name,
+      remainingPrincipalHkd: Number(document.getElementById('loan-principal')?.value) || 0,
+      annualRatePct: Number(document.getElementById('loan-rate')?.value) || 0,
+      monthlyPaymentHkd: Number(document.getElementById('loan-payment')?.value) || 0,
+      repaymentDay: Number(document.getElementById('loan-day')?.value) || 15,
+      paymentAccount: String(document.getElementById('loan-pay-account')?.value || '').trim() || '銀行自動轉帳',
+      category: document.getElementById('loan-category')?.value || '居住水電',
+      autoRun: Boolean(document.getElementById('loan-auto-run')?.checked),
+      lastRunYm: loan.lastRunYm || '',
+      updatedAt: new Date().toISOString()
+    });
+    const loans = (cfg.loans || []).slice();
+    const idx = loans.findIndex((item) => item.id === nextLoan.id);
+    if (idx !== -1) loans[idx] = nextLoan;
+    else loans.push(nextLoan);
+
+    const nextCfg = normalizeBalanceSheetConfig({ ...cfg, loans });
+    const btn = document.getElementById('btn-loan-save');
+    if (btn) { btn.disabled = true; btn.textContent = '儲存中...'; }
+    try {
+      const res = await LedgerApi.saveBalanceSheetConfig({ balanceSheetConfig: nextCfg });
+      state.balanceSheetConfig = normalizeBalanceSheetConfig(res.balanceSheetConfig || nextCfg);
+      closeModal();
+      showToast(isEdit ? '已更新貸款檔案' : '已新增貸款檔案');
+      renderCurrentView();
+    } catch (err) {
+      if (btn) { btn.disabled = false; btn.textContent = '儲存貸款檔案'; }
+      showToast(err.message || '儲存失敗', 'error');
+    }
+  });
+
+  document.getElementById('btn-loan-delete')?.addEventListener('click', () => {
+    openConfirmModal({
+      title: '刪除貸款檔案',
+      message: `確定要刪除「${loan.name}」？已入帳的供款交易和資產負債表歷史紀錄不會受影響。`,
+      confirmText: '確認刪除',
+      onConfirm: async () => {
+        const nextLoans = (cfg.loans || []).filter((item) => item.id !== loan.id);
+        const nextCfg = normalizeBalanceSheetConfig({ ...cfg, loans: nextLoans });
+        const res = await LedgerApi.saveBalanceSheetConfig({ balanceSheetConfig: nextCfg });
+        state.balanceSheetConfig = normalizeBalanceSheetConfig(res.balanceSheetConfig || nextCfg);
+        closeModal();
+        showToast('已刪除貸款檔案');
+        renderCurrentView();
+      }
+    });
+  });
+}
+
+export function openRecordLoanPaymentModal(loan) {
+  if (!loan) return;
+  const defaultYm = state.yearMonth || getCurrentHktYearMonth();
+  const padDay = String(Math.min(28, Math.max(1, Number(loan.repaymentDay) || 15))).padStart(2, '0');
+  const defaultDate = `${defaultYm}-${padDay}`;
+
+  openModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">記錄貸款供款 · ${escapeHtml(loan.name)}</h3>
+      <button id="modal-close" class="icon-btn" type="button" aria-label="關閉">✕</button>
+    </div>
+    <div class="modal-body-stack">
+      <div class="grid-2">
+        <label class="field">
+          <span>期數月份</span>
+          <input id="pay-loan-ym" class="input" type="month" value="${escapeHtml(defaultYm)}" />
+        </label>
+        <label class="field">
+          <span>扣款日期</span>
+          <input id="pay-loan-date" class="input" type="date" value="${escapeHtml(defaultDate)}" />
+        </label>
+      </div>
+      <div class="grid-2">
+        <label class="field">
+          <span>本期年利率 (%)</span>
+          <input id="pay-loan-rate" class="input num" type="number" min="0" max="50" step="0.01" value="${escapeHtml(loan.annualRatePct)}" />
+        </label>
+        <label class="field">
+          <span>本期供款總額 (HKD)</span>
+          <input id="pay-loan-amount" class="input num" type="number" min="0" step="1" value="${escapeHtml(loan.monthlyPaymentHkd)}" />
+        </label>
+      </div>
+      <label class="field">
+        <span>備註（選填）</span>
+        <input id="pay-loan-note" class="input" type="text" placeholder="留空會自動填寫本息明細" />
+      </label>
+      <div id="pay-loan-preview" class="loan-split-preview"></div>
+    </div>
+    <div class="modal-footer">
+      <button id="btn-pay-loan-cancel" class="btn" type="button">取消</button>
+      <button id="btn-pay-loan-submit" class="btn btn-primary" type="button">確認入帳並扣減負債</button>
+    </div>
+  `);
+
+  const updatePreview = () => {
+    const r = Number(document.getElementById('pay-loan-rate')?.value) || 0;
+    const m = Number(document.getElementById('pay-loan-amount')?.value) || 0;
+    const split = computeLoanInstallmentSplit(loan.remainingPrincipalHkd, r, m);
+    const previewEl = document.getElementById('pay-loan-preview');
+    if (!previewEl) return;
+    previewEl.innerHTML = `
+      <div class="loan-preview-row num">
+        <span>計入本月支出（利息）：<strong style="color:var(--text-rose);">${formatHKD(split.interestHkd, { decimals: 2 })}</strong></span>
+        <span>扣減貸款負債（本金）：<strong style="color:var(--text-emerald);">${formatHKD(split.principalHkd, { decimals: 2 })}</strong></span>
+      </div>
+      <div class="loan-preview-sub num">
+        供款後剩餘本金：${formatHKD(loan.remainingPrincipalHkd, { decimals: 0 })} → <strong>${formatHKD(split.remainingAfterHkd, { decimals: 0 })}</strong>
+      </div>
+      ${split.negativeAmortization ? '<div class="loan-preview-warn">提醒：本期供款低於利息，本金不會減少。</div>' : ''}
+      ${split.isFinalPayment ? '<div class="loan-preview-ok">此期供款後將全數清還貸款本金！</div>' : ''}
+    `;
+  };
+  ['pay-loan-rate', 'pay-loan-amount'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('input', updatePreview);
+  });
+  updatePreview();
+
+  document.getElementById('modal-close')?.addEventListener('click', closeModal);
+  document.getElementById('btn-pay-loan-cancel')?.addEventListener('click', closeModal);
+  document.getElementById('btn-pay-loan-submit')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btn-pay-loan-submit');
+    if (btn) { btn.disabled = true; btn.textContent = '入帳中...'; }
+    try {
+      const res = await LedgerApi.recordLoanRepayment({
+        loanId: loan.id,
+        ym: document.getElementById('pay-loan-ym')?.value || defaultYm,
+        date: document.getElementById('pay-loan-date')?.value || defaultDate,
+        annualRatePct: Number(document.getElementById('pay-loan-rate')?.value),
+        monthlyPaymentHkd: Number(document.getElementById('pay-loan-amount')?.value),
+        note: document.getElementById('pay-loan-note')?.value || ''
+      });
+      if (res.transaction && !res.idempotent) {
+        const existsIdx = state.transactions.findIndex((t) => t.id === res.transaction.id);
+        if (existsIdx === -1) state.transactions.unshift(res.transaction);
+        else state.transactions[existsIdx] = res.transaction;
+      }
+      if (res.balanceSheetConfig) state.balanceSheetConfig = normalizeBalanceSheetConfig(res.balanceSheetConfig);
+      if (Array.isArray(res.netWorthSnapshots)) state.netWorthSnapshots = res.netWorthSnapshots;
+      closeModal();
+      updateTopbarChrome();
+      renderCurrentView();
+      if (res.idempotent) {
+        showToast('該期供款已經入帳，已自動略過重複建立');
+      } else {
+        showUndoToast(`已記錄「${loan.name}」供款並扣減負債餘額`, res.undo);
+      }
+    } catch (err) {
+      if (btn) { btn.disabled = false; btn.textContent = '確認入帳並扣減負債'; }
+      showToast(err.message || '記錄貸款供款失敗', 'error');
+    }
+  });
 }
 

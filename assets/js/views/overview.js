@@ -1,10 +1,10 @@
 import { formatHKD, formatHktDate, getActiveCategories, getCategoryMeta, renderCategoryIcon } from '../config.js';
-import { computeBalanceSheet, computeBudgetPace, computeCashFlowForecast, computeMonthlyStats, computeSplitSummary, detectRecurringCandidates, detectSubscriptionPriceChanges, generateLocalInsights } from '../parser-core.js';
+import { computeBalanceSheet, computeBudgetPace, computeCashFlowForecast, computeFinancialWeather, computeMonthlyStats, computeSplitSummary, detectRecurringCandidates, detectSubscriptionPriceChanges, generateLocalInsights } from '../parser-core.js';
 import { LedgerApi } from '../api.js';
 import { renderCategoryDonut, renderDailyTrendChart } from '../charts.js';
 import { escapeHtml, renderCurrentView, setView, shiftMonth, showToast, state } from '../state.js';
 import { openAutomationHealthModal, openRecurringModal, openTriageModal } from '../components/modals.js';
-import { bindCollapsibles, collapsibleBodyId, collapsibleSection, collapsibleToggleHtml, isCollapsibleOpen } from '../collapsible.js';
+import { bindCollapsibles, collapsibleBodyId, collapsibleSection, collapsibleToggleHtml, isCollapsibleOpen, setCollapsibleOpen } from '../collapsible.js';
 
 function renderSavingsRing(savingsRate) {
   const clamped = Math.max(0, Math.min(100, savingsRate));
@@ -57,6 +57,15 @@ export function renderOverview(root) {
   });
   const budgetPace = computeBudgetPace(state.transactions, state.budgets, todayStr);
   const paceByCategory = new Map(budgetPace.map((item) => [item.category, item]));
+  const weather = computeFinancialWeather({
+    stats,
+    forecast,
+    statements: state.statements || [],
+    budgets: state.budgets || [],
+    todayHkt: todayStr,
+    savingsTargetPct: 20
+  });
+  const weatherOpen = isCollapsibleOpen('overview.health-weather', false);
 
   let momHtml = `<span class="mom-badge neutral">暫無上月對比</span>`;
   if (prevStats.totalExpense > 0) {
@@ -221,12 +230,17 @@ export function renderOverview(root) {
   root.innerHTML = `
     ${healthStrip}
 
-    <section class="card hero-card">
+    <section class="card hero-card hero-weather-${escapeHtml(weather.level)}">
       <div class="hero-top">
         <div>
           <div class="hero-label">本月個人淨支出 (${escapeHtml(state.yearMonth)})</div>
           <div class="hero-amount num">${formatHKD(stats.totalExpense)}</div>
           <div class="hero-badges">
+            <button id="btn-hero-weather" class="weather-pill weather-${escapeHtml(weather.level)}" type="button" aria-expanded="${weatherOpen ? 'true' : 'false'}" aria-controls="overview-weather-panel" title="${escapeHtml(weather.summary)}">
+              <span aria-hidden="true">${weather.icon}</span>
+              <span>${escapeHtml(weather.label)}</span>
+              <svg class="weather-pill-chevron ${weatherOpen ? 'is-open' : ''}" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
             ${momHtml}
             ${
               stats.totalInvestment > 0
@@ -246,6 +260,21 @@ export function renderOverview(root) {
           </div>
         </div>
         ${renderSavingsRing(stats.savingsRate)}
+      </div>
+
+      <div id="overview-weather-panel" class="hero-weather-panel" ${weatherOpen ? '' : 'hidden'}>
+        <div class="hero-weather-summary">${escapeHtml(weather.summary)}</div>
+        <div class="hero-weather-reasons">
+          ${weather.reasons.map((r) => `
+            <div class="weather-reason-row">
+              <span class="weather-dot weather-dot-${escapeHtml(r.status)}" aria-hidden="true"></span>
+              <div class="weather-reason-text">
+                <strong>${escapeHtml(r.title)}</strong>
+                <span>${escapeHtml(r.detail)}</span>
+              </div>
+            </div>
+          `).join('')}
+        </div>
       </div>
 
       <div class="hero-stats-row">
@@ -440,6 +469,17 @@ export function renderOverview(root) {
   document.getElementById('btn-goto-review')?.addEventListener('click', () => {
     state.filters.onlyReview = true;
     setView('ledger');
+  });
+
+  document.getElementById('btn-hero-weather')?.addEventListener('click', (e) => {
+    const btn = e.currentTarget;
+    const panel = document.getElementById('overview-weather-panel');
+    if (!panel) return;
+    const nextOpen = panel.hidden;
+    panel.hidden = !nextOpen;
+    btn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+    btn.querySelector('.weather-pill-chevron')?.classList.toggle('is-open', nextOpen);
+    setCollapsibleOpen('overview.health-weather', nextOpen);
   });
 
   document.getElementById('btn-hero-pending-aa')?.addEventListener('click', () => {

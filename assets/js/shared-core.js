@@ -655,9 +655,54 @@ export function findDuplicateTransaction(incoming, existingList, options) {
 
 /* ==================== Spend Aggregation ==================== */
 
-/** Personal net amount of a row (my_share_hkd, or amount_hkd - recovered_hkd). */
+/** Parse loan_split_json from a transaction or raw JSON string/object. */
+export function parseLoanSplit(txOrJson) {
+  if (!txOrJson) return null;
+  var raw = typeof txOrJson === 'object' && !Array.isArray(txOrJson) && (txOrJson.loan_split_json !== undefined || txOrJson.loan_split !== undefined)
+    ? (txOrJson.loan_split_json !== undefined && txOrJson.loan_split_json !== '' ? txOrJson.loan_split_json : txOrJson.loan_split)
+    : txOrJson;
+  if (!raw) return null;
+  var obj = null;
+  if (typeof raw === 'string') {
+    var trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch (_e) {
+      return null;
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw;
+  }
+  if (!obj || typeof obj !== 'object') return null;
+  var principal = Math.max(0, roundMoney_(Number(obj.principal_hkd) || 0));
+  var interest = Math.max(0, roundMoney_(Number(obj.interest_hkd) || 0));
+  if (!obj.loan_id && principal <= 0 && interest <= 0) return null;
+  var totalPayment = obj.total_payment_hkd !== undefined && obj.total_payment_hkd !== ''
+    ? Math.max(0, roundMoney_(Number(obj.total_payment_hkd) || 0))
+    : roundMoney_(principal + interest);
+  return {
+    loan_id: String(obj.loan_id || '').trim(),
+    loan_name: String(obj.loan_name || '').trim(),
+    principal_hkd: principal,
+    interest_hkd: interest,
+    rate_pct: Math.max(0, Math.round((Number(obj.rate_pct) || 0) * 1000) / 1000),
+    remaining_after_hkd: Math.max(0, roundMoney_(Number(obj.remaining_after_hkd) || 0)),
+    total_payment_hkd: totalPayment
+  };
+}
+
+export function formatLoanSplitJson(split) {
+  var parsed = parseLoanSplit(split);
+  if (!parsed) return '';
+  return JSON.stringify(parsed);
+}
+
+/** Personal net amount of a row (loan interest if loan_split_json, else my_share_hkd, or amount_hkd - recovered_hkd). */
 export function personalNetHkd(t) {
   if (!t) return 0;
+  var loanSplit = parseLoanSplit(t);
+  if (loanSplit) return loanSplit.interest_hkd;
   const share = t.my_share_hkd;
   if (share !== undefined && share !== null && share !== '') return Number(share) || 0;
   const gross = Number(t.amount_hkd) || 0;
@@ -995,6 +1040,7 @@ export function resolvePaymentMethodDisplay(tx, accounts, fallbackLabel) {
 
 export function computePendingSplitHkd(tx) {
   if (!tx) return 0;
+  if (parseLoanSplit(tx)) return 0;
   const expected = Math.max(0, Number(tx.split_expected_hkd) || 0);
   const recovered = Math.max(0, Number(tx.recovered_hkd) || 0);
   return Math.round(Math.max(0, expected - recovered) * 100) / 100;
@@ -3839,9 +3885,45 @@ function clampAllocPct_(val) {
   return Math.min(100, Math.round(num * 10) / 10);
 }
 
+export function normalizeLoanProfile(raw, idx) {
+  var src = raw && typeof raw === 'object' ? raw : null;
+  if (!src) return null;
+  var name = String(src.name || src.loan_name || '').trim();
+  if (!name) return null;
+  var id = String(src.id || '').trim() || ('loan_' + ((Number(idx) || 0) + 1));
+  var dayNum = Math.round(Number(src.repaymentDay !== undefined ? src.repaymentDay : src.repayment_day) || 1);
+  if (dayNum < 1) dayNum = 1;
+  if (dayNum > 28) dayNum = 28;
+  var lastRun = normalizeRecurringYearMonth(src.lastRunYm !== undefined ? src.lastRunYm : src.last_run_ym);
+  return {
+    id: id,
+    name: name,
+    accountName: String(src.accountName !== undefined ? src.accountName : (src.account_name || name)).trim() || name,
+    remainingPrincipalHkd: Math.max(0, roundMoney_(Number(src.remainingPrincipalHkd !== undefined ? src.remainingPrincipalHkd : src.remaining_principal_hkd) || 0)),
+    annualRatePct: Math.max(0, Math.min(100, Math.round((Number(src.annualRatePct !== undefined ? src.annualRatePct : src.annual_rate_pct) || 0) * 1000) / 1000)),
+    monthlyPaymentHkd: Math.max(0, roundMoney_(Number(src.monthlyPaymentHkd !== undefined ? src.monthlyPaymentHkd : src.monthly_payment_hkd) || 0)),
+    repaymentDay: dayNum,
+    paymentAccount: String(src.paymentAccount !== undefined ? src.paymentAccount : (src.payment_account || '銀行自動轉帳')).trim() || '銀行自動轉帳',
+    category: String(src.category || '居住水電').trim() || '居住水電',
+    autoRun: Boolean(src.autoRun !== undefined ? src.autoRun : src.auto_run),
+    lastRunYm: lastRun,
+    updatedAt: String(src.updatedAt !== undefined ? src.updatedAt : (src.updated_at || '')).trim()
+  };
+}
+
 export function normalizeBalanceSheetConfig(raw) {
   var src = raw && typeof raw === 'object' ? raw : {};
   var target = src.targetAllocation && typeof src.targetAllocation === 'object' ? src.targetAllocation : {};
+  var rawLoans = Array.isArray(src.loans) ? src.loans : [];
+  var loans = [];
+  var seenLoanIds = {};
+  for (var i = 0; i < rawLoans.length; i++) {
+    var normLoan = normalizeLoanProfile(rawLoans[i], i);
+    if (!normLoan) continue;
+    if (seenLoanIds[normLoan.id]) continue;
+    seenLoanIds[normLoan.id] = true;
+    loans.push(normLoan);
+  }
   return {
     includePendingAA: Boolean(src.includePendingAA),
     includeUnpaidStatements: Boolean(src.includeUnpaidStatements),
@@ -3851,7 +3933,8 @@ export function normalizeBalanceSheetConfig(raw) {
       investment: clampAllocPct_(target.investment),
       fixed: clampAllocPct_(target.fixed),
       receivable: clampAllocPct_(target.receivable)
-    }
+    },
+    loans: loans
   };
 }
 
@@ -4589,6 +4672,357 @@ export function computeBalanceSheet(options) {
     pendingAaPreviewHkd: pendingAaPreviewHkd,
     unpaidStatementsPreviewHkd: unpaidStatementsPreviewHkd,
     hasData: items.length > 0 || combinedSeries.length > 0
+  };
+}
+
+export function computeLoanInstallmentSplit(remainingPrincipalHkd, annualRatePct, monthlyPaymentHkd) {
+  var principalBefore = Math.max(0, roundMoney_(Number(remainingPrincipalHkd) || 0));
+  var rate = Math.max(0, Number(annualRatePct) || 0);
+  var payment = Math.max(0, roundMoney_(Number(monthlyPaymentHkd) || 0));
+  if (principalBefore <= 0) {
+    return {
+      principalBeforeHkd: 0,
+      monthlyInterestAccruedHkd: 0,
+      interestHkd: 0,
+      principalHkd: 0,
+      totalPaymentHkd: 0,
+      remainingAfterHkd: 0,
+      unpaidInterestHkd: 0,
+      ratePct: Math.round(rate * 1000) / 1000,
+      isFinalPayment: true,
+      negativeAmortization: false
+    };
+  }
+  var monthlyInterest = roundMoney_(principalBefore * (rate / 100) / 12);
+  var negativeAmortization = payment > 0 && payment < monthlyInterest;
+  var interestHkd = roundMoney_(Math.min(payment, monthlyInterest));
+  var unpaidInterestHkd = roundMoney_(Math.max(0, monthlyInterest - payment));
+  var rawPrincipal = roundMoney_(Math.max(0, payment - monthlyInterest));
+  var principalHkd = roundMoney_(Math.min(principalBefore, rawPrincipal));
+  var totalPaymentHkd = roundMoney_(interestHkd + principalHkd);
+  var remainingAfterHkd = roundMoney_(Math.max(0, principalBefore - principalHkd));
+  return {
+    principalBeforeHkd: principalBefore,
+    monthlyInterestAccruedHkd: monthlyInterest,
+    interestHkd: interestHkd,
+    principalHkd: principalHkd,
+    totalPaymentHkd: totalPaymentHkd,
+    remainingAfterHkd: remainingAfterHkd,
+    unpaidInterestHkd: unpaidInterestHkd,
+    ratePct: Math.round(rate * 1000) / 1000,
+    isFinalPayment: remainingAfterHkd <= 0.01,
+    negativeAmortization: negativeAmortization
+  };
+}
+
+export function loanRepaymentRef(loanId, yearMonth) {
+  var id = String(loanId || '').trim();
+  var ym = normalizeRecurringYearMonth(yearMonth);
+  if (!id || !ym) return '';
+  return 'loan:' + id + ':' + ym;
+}
+
+function pad2_(n) {
+  var num = Math.max(0, Math.floor(Number(n) || 0));
+  return num < 10 ? ('0' + num) : String(num);
+}
+
+export function planLoanRepaymentDailyRun(loans, transactions, referenceDate) {
+  var refParts = parseYmdParts_(referenceDate);
+  var ymd = refParts
+    ? (String(refParts.year) + '-' + pad2_(refParts.month) + '-' + pad2_(refParts.day))
+    : currentHktYmd_();
+  var ym = ymd.slice(0, 7);
+  var dayOfMonth = Number(ymd.slice(8, 10)) || 1;
+  var list = Array.isArray(loans) ? loans : [];
+  var txList = Array.isArray(transactions) ? transactions : [];
+  var actions = [];
+
+  for (var i = 0; i < list.length; i++) {
+    var loan = normalizeLoanProfile(list[i], i);
+    if (!loan || !loan.autoRun || loan.remainingPrincipalHkd <= 0 || loan.monthlyPaymentHkd <= 0) continue;
+    var sourceRef = loanRepaymentRef(loan.id, ym);
+    var clientMutationId = sourceRef;
+    var existing = null;
+    for (var j = 0; j < txList.length; j++) {
+      var tx = txList[j];
+      if (!tx) continue;
+      if (String(tx.source_ref || '') === sourceRef || String(tx.client_mutation_id || '') === clientMutationId) {
+        existing = tx;
+        break;
+      }
+    }
+    if (existing) {
+      actions.push({
+        action: 'skip_existing',
+        index: i,
+        loan: loan,
+        ym: ym,
+        sourceRef: sourceRef,
+        repairLastRunYm: ym
+      });
+      continue;
+    }
+    if (loan.lastRunYm && loan.lastRunYm >= ym) {
+      actions.push({
+        action: 'skip_already_run',
+        index: i,
+        loan: loan,
+        ym: ym,
+        sourceRef: sourceRef
+      });
+      continue;
+    }
+    if (dayOfMonth < loan.repaymentDay) {
+      actions.push({
+        action: 'skip_not_due',
+        index: i,
+        loan: loan,
+        ym: ym,
+        sourceRef: sourceRef
+      });
+      continue;
+    }
+    var occurrenceDate = recurringOccurrenceDate(ym, loan.repaymentDay);
+    var split = computeLoanInstallmentSplit(loan.remainingPrincipalHkd, loan.annualRatePct, loan.monthlyPaymentHkd);
+    actions.push({
+      action: 'create',
+      index: i,
+      loan: loan,
+      ym: ym,
+      occurrenceDate: occurrenceDate,
+      timestamp: occurrenceDate + 'T08:00:00+08:00',
+      sourceRef: sourceRef,
+      clientMutationId: clientMutationId,
+      split: split
+    });
+  }
+  return {
+    referenceDate: ymd,
+    yearMonth: ym,
+    actions: actions
+  };
+}
+
+export function computeSpendingCalendarMonth(transactions, yearMonth) {
+  var ym = normalizeRecurringYearMonth(yearMonth) || currentHktYmd_().slice(0, 7);
+  var year = Number(ym.slice(0, 4));
+  var month = Number(ym.slice(5, 7));
+  var totalDays = daysInMonthUtc_(year, month);
+  var firstJsDow = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
+  var firstWeekdayMon0 = (firstJsDow + 6) % 7;
+
+  var dayBuckets = {};
+  for (var d = 1; d <= totalDays; d++) {
+    var dateStr = ym + '-' + pad2_(d);
+    dayBuckets[dateStr] = {
+      date: dateStr,
+      day: d,
+      rawNetHkd: 0,
+      netExpenseHkd: 0,
+      incomeHkd: 0,
+      investmentHkd: 0,
+      count: 0,
+      intensity: 0
+    };
+  }
+
+  var active = activeTransactions(transactions || []);
+  for (var i = 0; i < active.length; i++) {
+    var tx = active[i];
+    if (!tx || tx.type === 'transfer') continue;
+    var txDate = String(tx.date || '').slice(0, 10);
+    if (txDate.indexOf(ym) !== 0 || !dayBuckets[txDate]) continue;
+    var bucket = dayBuckets[txDate];
+    if (tx.type === 'income') {
+      bucket.incomeHkd = roundMoney_(bucket.incomeHkd + (Number(tx.amount_hkd) || 0));
+      bucket.count += 1;
+    } else if (tx.type === 'investment') {
+      bucket.investmentHkd = roundMoney_(bucket.investmentHkd + personalNetHkd(tx));
+      bucket.count += 1;
+    } else if (tx.type === 'expense' || tx.type === 'refund') {
+      bucket.rawNetHkd += spendContributionHkd(tx);
+      bucket.count += 1;
+    }
+  }
+
+  var nonZero = [];
+  var totalExpenseHkd = 0;
+  var totalIncomeHkd = 0;
+  var maxDayExpenseHkd = 0;
+  var activeDays = 0;
+  var days = [];
+
+  for (var dayNum = 1; dayNum <= totalDays; dayNum++) {
+    var key = ym + '-' + pad2_(dayNum);
+    var item = dayBuckets[key];
+    item.netExpenseHkd = Math.max(0, roundMoney_(item.rawNetHkd));
+    delete item.rawNetHkd;
+    totalExpenseHkd = roundMoney_(totalExpenseHkd + item.netExpenseHkd);
+    totalIncomeHkd = roundMoney_(totalIncomeHkd + item.incomeHkd);
+    if (item.netExpenseHkd > 0) {
+      nonZero.push(item.netExpenseHkd);
+      activeDays += 1;
+      if (item.netExpenseHkd > maxDayExpenseHkd) maxDayExpenseHkd = item.netExpenseHkd;
+    }
+    days.push(item);
+  }
+
+  if (nonZero.length === 1) {
+    for (var j = 0; j < days.length; j++) {
+      if (days[j].netExpenseHkd > 0) days[j].intensity = 3;
+    }
+  } else if (nonZero.length > 1) {
+    var sorted = nonZero.slice().sort(function (a, b) { return a - b; });
+    var q1 = sorted[Math.floor((sorted.length - 1) * 0.25)];
+    var q2 = sorted[Math.floor((sorted.length - 1) * 0.50)];
+    var q3 = sorted[Math.floor((sorted.length - 1) * 0.75)];
+    for (var k = 0; k < days.length; k++) {
+      var val = days[k].netExpenseHkd;
+      if (val <= 0) {
+        days[k].intensity = 0;
+      } else if (val <= q1 && q1 < q3) {
+        days[k].intensity = 1;
+      } else if (val <= q2 && q2 < q3) {
+        days[k].intensity = 2;
+      } else if (val <= q3 && q3 < maxDayExpenseHkd) {
+        days[k].intensity = 3;
+      } else {
+        days[k].intensity = 4;
+      }
+    }
+  }
+
+  return {
+    yearMonth: ym,
+    daysInMonth: totalDays,
+    firstWeekdayMon0: firstWeekdayMon0,
+    totalExpenseHkd: totalExpenseHkd,
+    totalIncomeHkd: totalIncomeHkd,
+    activeDays: activeDays,
+    maxDayExpenseHkd: maxDayExpenseHkd,
+    days: days
+  };
+}
+
+export function computeFinancialWeather(options) {
+  var opts = options || {};
+  var stats = opts.stats || {};
+  var forecast = opts.forecast || {};
+  var statements = Array.isArray(opts.statements) ? opts.statements : [];
+  var todayHkt = parseYmdParts_(opts.todayHkt) ? String(opts.todayHkt).slice(0, 10) : currentHktYmd_();
+  var targetSavingsPct = Number(opts.savingsTargetPct) > 0 ? Number(opts.savingsTargetPct) : 20;
+
+  var breakdown = Array.isArray(stats.categoryBreakdown) ? stats.categoryBreakdown : [];
+  var overBudget = [];
+  var nearBudget = [];
+  for (var i = 0; i < breakdown.length; i++) {
+    var b = breakdown[i];
+    if (!b || !(Number(b.limit) > 0)) continue;
+    var threshold = Number(b.alertThreshold) || 80;
+    if (Number(b.budgetPct) >= 100) overBudget.push(b);
+    else if (Number(b.budgetPct) >= threshold) nearBudget.push(b);
+  }
+
+  var safeToSpend = Number(forecast.safeToSpendTotal);
+  var hasSafeToSpend = forecast.safeToSpendTotal !== undefined && forecast.safeToSpendTotal !== null && isFinite(safeToSpend);
+  var budgetStatus = 'sunny';
+  var budgetDetail = '所有分類均在預算範圍內';
+  if ((hasSafeToSpend && safeToSpend < 0) || overBudget.length >= 2) {
+    budgetStatus = 'stormy';
+    if (hasSafeToSpend && safeToSpend < 0) {
+      budgetDetail = '安全可使已透支 HK$' + Math.round(Math.abs(safeToSpend)).toLocaleString() + (overBudget.length ? '，且有 ' + overBudget.length + ' 個分類超支' : '');
+    } else {
+      budgetDetail = overBudget.length + ' 個分類已超出本月預算上限';
+    }
+  } else if (overBudget.length === 1 || nearBudget.length > 0) {
+    budgetStatus = 'cloudy';
+    if (overBudget.length === 1) {
+      budgetDetail = '「' + overBudget[0].category + '」已達預算 ' + overBudget[0].budgetPct + '%';
+    } else {
+      budgetDetail = nearBudget.length + ' 個分類接近預算上限（' + nearBudget[0].category + ' ' + nearBudget[0].budgetPct + '%）';
+    }
+  } else if (hasSafeToSpend) {
+    budgetDetail = '安全可使空間尚餘 HK$' + Math.round(safeToSpend).toLocaleString();
+  }
+
+  var afterTaxIncome = Number(stats.hasTaxReserve ? stats.afterTaxIncome : stats.totalIncome) || 0;
+  var savingsRate = Number(stats.savingsRate) || 0;
+  var netSavings = Number(stats.netSavings) || 0;
+  var savingsStatus = 'neutral';
+  var savingsDetail = '本月暫未錄得收入，待入帳後自動評估';
+  if (afterTaxIncome > 0) {
+    if (netSavings < 0) {
+      savingsStatus = 'stormy';
+      savingsDetail = '本月淨支出已高於稅後收入（赤字 HK$' + Math.round(Math.abs(netSavings)).toLocaleString() + '）';
+    } else if (savingsRate < targetSavingsPct) {
+      savingsStatus = 'cloudy';
+      savingsDetail = '儲蓄率 ' + savingsRate + '%，低於目標 ' + targetSavingsPct + '%';
+    } else {
+      savingsStatus = 'sunny';
+      savingsDetail = '儲蓄率 ' + savingsRate + '%，穩步高於目標 ' + targetSavingsPct + '%';
+    }
+  }
+
+  var overdueStatements = [];
+  var dueSoonStatements = [];
+  var todayParts = parseYmdParts_(todayHkt);
+  var todayUtcMs = todayParts ? Date.UTC(todayParts.year, todayParts.month - 1, todayParts.day) : 0;
+  for (var s = 0; s < statements.length; s++) {
+    var st = statements[s];
+    if (!st || st.status === 'paid') continue;
+    var dueStr = String(st.due_date || '').slice(0, 10);
+    var dueParts = parseYmdParts_(dueStr);
+    if (!dueParts || !todayUtcMs) continue;
+    var dueUtcMs = Date.UTC(dueParts.year, dueParts.month - 1, dueParts.day);
+    var diffDays = Math.round((dueUtcMs - todayUtcMs) / 86400000);
+    if (diffDays < 0) overdueStatements.push(st);
+    else if (diffDays <= 5) dueSoonStatements.push({ statement: st, diffDays: diffDays });
+  }
+  var overdueIncomeHkd = Number(forecast.overdueIncomeHkd) || 0;
+  var billsStatus = 'sunny';
+  var billsDetail = '沒有逾期帳單或卡數';
+  if (overdueStatements.length > 0) {
+    billsStatus = 'stormy';
+    billsDetail = '有 ' + overdueStatements.length + ' 張信用卡結單已過期未繳';
+  } else if (dueSoonStatements.length > 0 || overdueIncomeHkd > 0) {
+    billsStatus = 'cloudy';
+    if (dueSoonStatements.length > 0) {
+      billsDetail = dueSoonStatements.length + ' 張卡數將於 ' + dueSoonStatements[0].diffDays + ' 日內到期';
+    } else {
+      billsDetail = '有 HK$' + Math.round(overdueIncomeHkd).toLocaleString() + ' 固定收入已過預計日期未入帳';
+    }
+  }
+
+  var reasons = [
+    { key: 'budget', status: budgetStatus, title: '預算與安全可使', detail: budgetDetail },
+    { key: 'savings', status: savingsStatus, title: '本月儲蓄進度', detail: savingsDetail },
+    { key: 'bills', status: billsStatus, title: '卡數與現金流', detail: billsDetail }
+  ];
+
+  var level = 'sunny';
+  for (var r = 0; r < reasons.length; r++) {
+    if (reasons[r].status === 'stormy') {
+      level = 'stormy';
+      break;
+    }
+    if (reasons[r].status === 'cloudy') {
+      level = 'cloudy';
+    }
+  }
+
+  var label = level === 'stormy' ? '留意警示' : (level === 'cloudy' ? '預算偏緊' : '財務穩健');
+  var icon = level === 'stormy' ? '🌧️' : (level === 'cloudy' ? '⛅' : '☀️');
+  var summary = level === 'stormy'
+    ? '部分指標出現警示，建議檢視預算或到期帳單'
+    : (level === 'cloudy' ? '整體尚算可控，有個別項目接近上限' : '預算、儲蓄與帳單節奏保持良好');
+
+  return {
+    level: level,
+    label: label,
+    icon: icon,
+    summary: summary,
+    reasons: reasons
   };
 }
 

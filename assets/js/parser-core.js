@@ -83,7 +83,15 @@ import {
   extractGoogleSheetId,
   parseIbkrSheetData,
   computeNetWorthSeries,
-  computeBalanceSheet
+  computeBalanceSheet,
+  parseLoanSplit,
+  formatLoanSplitJson,
+  normalizeLoanProfile,
+  computeLoanInstallmentSplit,
+  loanRepaymentRef,
+  planLoanRepaymentDailyRun,
+  computeSpendingCalendarMonth,
+  computeFinancialWeather
 } from './shared-core.js';
 
 export {
@@ -170,7 +178,15 @@ export {
   extractGoogleSheetId,
   parseIbkrSheetData,
   computeNetWorthSeries,
-  computeBalanceSheet
+  computeBalanceSheet,
+  parseLoanSplit,
+  formatLoanSplitJson,
+  normalizeLoanProfile,
+  computeLoanInstallmentSplit,
+  loanRepaymentRef,
+  planLoanRepaymentDailyRun,
+  computeSpendingCalendarMonth,
+  computeFinancialWeather
 };
 
 /**

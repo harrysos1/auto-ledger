@@ -21,18 +21,24 @@ import {
   validateBackupPayload
 } from './parser-core.js';
 import {
+  computeLoanInstallmentSplit,
+  computeNetWorthSeries,
   extractGoogleSheetId,
   formatLinkedAllocations,
+  formatLoanSplitJson,
   isGenericPlaceholderMerchant,
+  loanRepaymentRef,
   maxRecurringYearMonth,
   mergeRecurringDefinitions,
   normalizeAccountLast4,
   normalizeBalanceSheetConfig,
   normalizeBalanceSheetKind,
+  normalizeRecurringYearMonth,
   normalizeTagsString,
   normalizeTaxReserveConfig,
   parseLinkedAllocations,
   recurringDefinitionSignature,
+  recurringOccurrenceDate,
   resolvePaymeExpenseClassification
 } from './shared-core.js';
 
@@ -177,6 +183,7 @@ function normalizeDemoTx(tx) {
     category_allocations_json: '',
     attachment_refs_json: '',
     client_mutation_id: '',
+    loan_split_json: '',
     ...tx,
     row_version: Math.max(1, Number(tx.row_version) || 1)
   };
@@ -211,7 +218,7 @@ function recordDemoAutomationEvent(state, event) {
   }
 }
 
-function recordDemoAuditPairs(state, pairs, { actor = 'user', action = 'update_transaction', label = '復原修改' } = {}) {
+function recordDemoAuditPairs(state, pairs, { actor = 'user', action = 'update_transaction', label = '復原修改', details = null } = {}) {
   state.auditLog = Array.isArray(state.auditLog) ? state.auditLog : [];
   const actionGroupId = demoId('demo_act');
   const expiresAt = new Date(Date.now() + 30 * 86400000).toISOString();
@@ -231,7 +238,7 @@ function recordDemoAuditPairs(state, pairs, { actor = 'user', action = 'update_t
       after_json: JSON.stringify(diff.after),
       undo_expires_at: expiresAt,
       reverted_at: '',
-      details_json: '{}'
+      details_json: details ? JSON.stringify(details) : '{}'
     });
     count += 1;
   }
@@ -322,7 +329,12 @@ function loadDemoState() {
         statements: Array.isArray(parsed.statements) ? parsed.statements : freshForMigration.statements,
         netWorthSnapshots: Array.isArray(parsed.netWorthSnapshots) ? parsed.netWorthSnapshots : freshForMigration.netWorthSnapshots,
         balanceSheetConfig: parsed.balanceSheetConfig && typeof parsed.balanceSheetConfig === 'object'
-          ? normalizeBalanceSheetConfig(parsed.balanceSheetConfig)
+          ? normalizeBalanceSheetConfig({
+              ...parsed.balanceSheetConfig,
+              loans: parsed.balanceSheetConfig.loans !== undefined
+                ? parsed.balanceSheetConfig.loans
+                : freshForMigration.balanceSheetConfig.loans
+            })
           : freshForMigration.balanceSheetConfig,
         ibkrPortfolio: parsed.ibkrPortfolio !== undefined ? parsed.ibkrPortfolio : freshForMigration.ibkrPortfolio,
         ibkrSheetId: String(parsed.ibkrSheetId || freshForMigration.ibkrSheetId || ''),
@@ -1294,6 +1306,8 @@ export const LedgerApi = {
       }
       const pairs = [];
       const transactions = [];
+      let revertedBalanceSheetConfig = null;
+      let revertedSnapshots = null;
       for (const entry of entries.slice().reverse()) {
         const idx = state.transactions.findIndex((tx) => tx.id === entry.entity_id);
         if (idx === -1) throw new Error(`找不到要復原的帳目：${entry.entity_id}`);
@@ -1307,13 +1321,31 @@ export const LedgerApi = {
             (currentValue !== '' && afterValue !== '' && Number(currentValue) === Number(afterValue));
           if (!equal) throw new Error(`帳目已有後續修改，未能安全復原：${current.merchant || entry.entity_id}`);
         }
-        const restoredRaw = ['create_transaction', 'import_transactions', 'statement_adjustment'].includes(entry.action) && Object.values(before).every((value) => value === '' || value === null || value === undefined)
+        const restoredRaw = ['create_transaction', 'import_transactions', 'statement_adjustment', 'record_loan_repayment'].includes(entry.action) && Object.values(before).every((value) => value === '' || value === null || value === undefined)
           ? { ...current, deleted_at: demoNowIso(), deleted_by: 'undo_create' }
           : { ...current, ...before };
         const restored = touchDemoTx(current, restoredRaw);
         state.transactions[idx] = restored;
         pairs.push({ before: current, after: restored });
         transactions.push(restored);
+
+        if (entry.action === 'record_loan_repayment') {
+          const details = parseDemoJson(entry.details_json);
+          if (details && details.loanRevert) {
+            const lr = details.loanRevert;
+            const cfgObj = normalizeBalanceSheetConfig(state.balanceSheetConfig);
+            cfgObj.loans = (cfgObj.loans || []).map((loanItem) => {
+              if (loanItem.id !== lr.loanId || !lr.prevLoan) return loanItem;
+              return { ...loanItem, ...lr.prevLoan, updatedAt: demoNowIso() };
+            });
+            state.balanceSheetConfig = normalizeBalanceSheetConfig(cfgObj);
+            revertedBalanceSheetConfig = state.balanceSheetConfig;
+            if (Array.isArray(lr.prevSnapshots)) {
+              state.netWorthSnapshots = lr.prevSnapshots;
+              revertedSnapshots = state.netWorthSnapshots;
+            }
+          }
+        }
       }
       const revertedAt = demoNowIso();
       for (const entry of entries) entry.reverted_at = revertedAt;
@@ -1322,7 +1354,15 @@ export const LedgerApi = {
         label: '再次套用'
       });
       saveDemoState(state);
-      return { ok: true, revertedCount: entries.length, transactions, undo: audit.undo, actionGroupId: audit.actionGroupId };
+      return {
+        ok: true,
+        revertedCount: entries.length,
+        transactions,
+        undo: audit.undo,
+        actionGroupId: audit.actionGroupId,
+        ...(revertedBalanceSheetConfig ? { balanceSheetConfig: revertedBalanceSheetConfig } : {}),
+        ...(revertedSnapshots ? { netWorthSnapshots: revertedSnapshots } : {})
+      };
     }
     const res = await callGasApi('revertActionGroup', { actionGroupId });
     if (res && Array.isArray(res.transactions)) res.transactions = res.transactions.map(normalizeTransactionDateTime);
@@ -2285,6 +2325,197 @@ export const LedgerApi = {
       cache.balanceSheetConfig = normalizeBalanceSheetConfig(res.balanceSheetConfig);
       if (res.ibkrSheetId !== undefined) cache.ibkrSheetId = String(res.ibkrSheetId || '');
       if (res.ibkrPortfolio !== undefined) cache.ibkrPortfolio = res.ibkrPortfolio || null;
+    });
+    return res;
+  },
+
+  async recordLoanRepayment(payload = {}) {
+    const cfg = getStoredConfig();
+    if (cfg.mode !== 'live') {
+      const demo = loadDemoState();
+      const bsCfg = normalizeBalanceSheetConfig(demo.balanceSheetConfig);
+      const loans = Array.isArray(bsCfg.loans) ? bsCfg.loans : [];
+      const loanId = String(payload.loanId || '').trim();
+      const loanIdx = loans.findIndex((item) => item.id === loanId);
+      if (loanIdx === -1) throw new Error('找不到指定的按揭／貸款檔案');
+      const loan = loans[loanIdx];
+
+      const hktToday = formatHktDate(new Date());
+      const ym = normalizeRecurringYearMonth(payload.ym || hktToday.slice(0, 7)) || hktToday.slice(0, 7);
+      const payDate = String(payload.date || recurringOccurrenceDate(ym, loan.repaymentDay)).slice(0, 10);
+      const ratePct = payload.annualRatePct !== undefined && payload.annualRatePct !== ''
+        ? Math.max(0, Number(payload.annualRatePct) || 0)
+        : loan.annualRatePct;
+      const paymentHkd = payload.monthlyPaymentHkd !== undefined && payload.monthlyPaymentHkd !== ''
+        ? Math.max(0, Number(payload.monthlyPaymentHkd) || 0)
+        : loan.monthlyPaymentHkd;
+
+      const sourceRef = loanRepaymentRef(loan.id, ym);
+      const clientMutationId = String(payload.client_mutation_id || sourceRef);
+      const existing = (demo.transactions || []).find((tx) =>
+        String(tx.source_ref || '') === sourceRef || String(tx.client_mutation_id || '') === clientMutationId
+      );
+      if (existing && !payload.force) {
+        return {
+          ok: true,
+          idempotent: true,
+          transaction: normalizeDemoTx(existing),
+          balanceSheetConfig: bsCfg,
+          netWorthSnapshots: demo.netWorthSnapshots || []
+        };
+      }
+
+      const split = computeLoanInstallmentSplit(loan.remainingPrincipalHkd, ratePct, paymentHkd);
+      if (split.totalPaymentHkd <= 0) {
+        throw new Error('貸款餘額或每月供款為 0，無需入帳');
+      }
+
+      const prevLoan = {
+        remainingPrincipalHkd: loan.remainingPrincipalHkd,
+        annualRatePct: loan.annualRatePct,
+        monthlyPaymentHkd: loan.monthlyPaymentHkd,
+        lastRunYm: loan.lastRunYm
+      };
+      const prevSnapshots = structuredClone(demo.netWorthSnapshots || []);
+      const nowIso = demoNowIso();
+
+      const updatedLoan = {
+        ...loan,
+        remainingPrincipalHkd: split.remainingAfterHkd,
+        annualRatePct: split.ratePct,
+        monthlyPaymentHkd: paymentHkd,
+        lastRunYm: maxRecurringYearMonth(loan.lastRunYm, ym),
+        updatedAt: nowIso
+      };
+      const nextLoans = loans.slice();
+      nextLoans[loanIdx] = updatedLoan;
+      const nextCfg = normalizeBalanceSheetConfig({ ...bsCfg, loans: nextLoans });
+
+      const accName = String(loan.accountName || loan.name).trim();
+      const hasTargetYm = prevSnapshots.some((item) => item && item.ym === ym);
+      let baseSnaps = structuredClone(prevSnapshots);
+      if (!hasTargetYm && prevSnapshots.length > 0) {
+        const series = computeNetWorthSeries(prevSnapshots, demo.fxRates);
+        const latestYm = series.latest ? series.latest.ym : '';
+        if (latestYm) {
+          const cloned = prevSnapshots
+            .filter((item) => item && item.ym === latestYm)
+            .map((item, idx) => ({
+              ...item,
+              id: `nw_${ym}_clone_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+              ym,
+              date: payDate,
+              updated_at: nowIso
+            }));
+          baseSnaps = baseSnaps.concat(cloned);
+        }
+      }
+      let snapUpdated = false;
+      const nextSnapshots = baseSnaps.map((item) => {
+        if (item && item.ym === ym && normalizeBalanceSheetKind(item.kind) === 'loan' && String(item.account_name || '').trim() === accName) {
+          snapUpdated = true;
+          return {
+            ...item,
+            date: payDate,
+            currency: 'HKD',
+            fx_rate: 1,
+            amount_orig: split.remainingAfterHkd,
+            balance_hkd: split.remainingAfterHkd,
+            updated_at: nowIso
+          };
+        }
+        return item;
+      });
+      if (!snapUpdated && accName) {
+        nextSnapshots.push({
+          id: `nw_${ym}_loan_${Math.random().toString(36).slice(2, 7)}`,
+          ym,
+          date: payDate,
+          account_name: accName,
+          kind: 'loan',
+          currency: 'HKD',
+          amount_orig: split.remainingAfterHkd,
+          fx_rate: 1,
+          balance_hkd: split.remainingAfterHkd,
+          source: 'loan_schedule',
+          note: '按揭／貸款餘額自動更新',
+          updated_at: nowIso
+        });
+      }
+
+      const splitPayload = {
+        loan_id: loan.id,
+        loan_name: loan.name,
+        principal_hkd: split.principalHkd,
+        interest_hkd: split.interestHkd,
+        rate_pct: split.ratePct,
+        remaining_after_hkd: split.remainingAfterHkd,
+        total_payment_hkd: split.totalPaymentHkd
+      };
+      const noteText = String(payload.note || '').trim() || `本金 HK$${split.principalHkd.toLocaleString()} · 利息 HK$${split.interestHkd.toLocaleString()}（年利率 ${split.ratePct}%）`;
+      const tx = normalizeDemoTx({
+        id: demoId('demo_loan'),
+        timestamp: `${payDate}T08:00:00+08:00`,
+        date: payDate,
+        source: payload.source || 'loan',
+        type: 'expense',
+        merchant: `${loan.name} 供款`,
+        merchant_raw: `${loan.name} 供款`,
+        category: loan.category || '居住水電',
+        amount_orig: split.totalPaymentHkd,
+        currency: 'HKD',
+        fx_rate: 1,
+        amount_hkd: split.totalPaymentHkd,
+        my_share_hkd: split.interestHkd,
+        recovered_hkd: 0,
+        split_expected_hkd: 0,
+        split_with: '',
+        payment_method: loan.paymentAccount || '銀行自動轉帳',
+        status: 'verified',
+        note: noteText,
+        source_ref: payload.force ? `${sourceRef}:${Date.now()}` : sourceRef,
+        client_mutation_id: payload.force ? `${clientMutationId}:${Date.now()}` : clientMutationId,
+        classification_source: 'loan_schedule',
+        classification_confidence: 1,
+        classification_reason: '按揭／貸款本息自動分拆',
+        loan_split_json: formatLoanSplitJson(splitPayload),
+        created_at: nowIso,
+        updated_at: nowIso
+      });
+
+      demo.transactions.unshift(tx);
+      demo.balanceSheetConfig = nextCfg;
+      demo.netWorthSnapshots = nextSnapshots;
+      const audit = recordDemoAuditPairs(demo, [{ before: {}, after: tx }], {
+        actor: 'user',
+        action: 'record_loan_repayment',
+        label: '撤銷貸款供款',
+        details: {
+          message: `記錄貸款供款：${loan.name}（本金 HK$${split.principalHkd}、利息 HK$${split.interestHkd}）`,
+          loanRevert: {
+            loanId: loan.id,
+            prevLoan,
+            prevSnapshots
+          }
+        }
+      });
+      saveDemoState(demo);
+      return {
+        ok: true,
+        idempotent: false,
+        transaction: tx,
+        balanceSheetConfig: nextCfg,
+        netWorthSnapshots: nextSnapshots,
+        actionGroupId: audit.actionGroupId,
+        undo: audit.undo
+      };
+    }
+
+    const res = await callGasApi('recordLoanRepayment', payload);
+    if (res && res.transaction) res.transaction = normalizeTransactionDateTime(res.transaction);
+    patchLiveCache((cache) => {
+      if (res.balanceSheetConfig) cache.balanceSheetConfig = normalizeBalanceSheetConfig(res.balanceSheetConfig);
+      if (Array.isArray(res.netWorthSnapshots)) cache.netWorthSnapshots = res.netWorthSnapshots;
     });
     return res;
   },

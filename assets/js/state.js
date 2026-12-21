@@ -58,7 +58,8 @@ export const state = {
     includePendingAA: false,
     includeUnpaidStatements: false,
     includeIbkrPortfolio: true,
-    targetAllocation: { cash: 0, investment: 0, fixed: 0, receivable: 0 }
+    targetAllocation: { cash: 0, investment: 0, fixed: 0, receivable: 0 },
+    loans: []
   },
   ibkrPortfolio: null,
   ibkrSheetId: '',
@@ -73,6 +74,8 @@ export const state = {
   settingsGroup: 'finance',
   settingsFocusId: '',
   analyticsSubTab: 'charts',
+  ledgerViewMode: 'list',
+  ledgerSelectedDate: '',
   lastSync: '',
   liveInsights: null,
   paymentChartMode: 'method',

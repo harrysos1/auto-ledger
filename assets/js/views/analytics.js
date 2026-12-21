@@ -2,6 +2,7 @@ import { formatCurrencyAmount, formatHKD, formatHktDate, getActiveCategories, ge
 import {
   computeAccountCycles,
   computeBalanceSheet,
+  computeLoanInstallmentSplit,
   computeNetWorthSeries,
   computePeriodAnalytics,
   computeRangeStats,
@@ -22,7 +23,7 @@ import { LedgerApi } from '../api.js';
 import { destroyAllCharts, renderAssetAllocationDonut, renderCategoryTrendChart, renderNetWorthChart, renderPaymentMethodChart, renderSixMonthChart } from '../charts.js';
 import { ensureHistoryLoaded, escapeHtml, renderCurrentView, setView, showToast, state } from '../state.js';
 import { openConfirmModal, openInputModal, openRecurringModal } from '../components/modals.js';
-import { openAccountModal, openBalanceSheetSettingsModal, openNetWorthModal, openSettleSplitModal } from '../components/m3-modals.js';
+import { openAccountModal, openBalanceSheetSettingsModal, openLoanProfileModal, openNetWorthModal, openRecordLoanPaymentModal, openSettleSplitModal } from '../components/m3-modals.js';
 import { bindCollapsibles, collapsibleBodyId, collapsibleSection, collapsibleToggleHtml, enhanceCollapsibleCards, isCollapsibleOpen, openCollapsible } from '../collapsible.js';
 
 export function renderAnalytics(root) {
@@ -1027,6 +1028,48 @@ export function renderAnalytics(root) {
       </div>
     </div>
 
+    <div class="card" id="wealth-loans-card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">按揭與貸款本息分拆</h3>
+          <span class="card-subtitle">只將利息計入支出，本金自動扣減資產負債表貸款餘額</span>
+        </div>
+        <button id="btn-add-loan-profile" class="btn btn-sm btn-primary" type="button">+ 新增貸款</button>
+      </div>
+      ${(balanceSheet.config.loans || []).length ? `
+        <div class="loan-card-list">
+          ${(balanceSheet.config.loans || []).map((loan) => {
+            const nextSplit = computeLoanInstallmentSplit(loan.remainingPrincipalHkd, loan.annualRatePct, loan.monthlyPaymentHkd);
+            return `
+              <div class="loan-item-card">
+                <div class="loan-item-main">
+                  <div class="loan-item-title-row">
+                    <strong>${escapeHtml(loan.name)}</strong>
+                    ${loan.autoRun ? '<span class="tag aa">每月 ' + loan.repaymentDay + ' 日自動記帳</span>' : '<span class="tag">手動記帳</span>'}
+                    ${loan.lastRunYm ? `<span class="loan-last-run">已記 ${escapeHtml(loan.lastRunYm)}</span>` : ''}
+                  </div>
+                  <div class="loan-item-metrics num">
+                    <span>剩餘本金 <strong>${formatHKD(loan.remainingPrincipalHkd, { decimals: 0 })}</strong></span>
+                    <span>·</span>
+                    <span>年利率 ${loan.annualRatePct}%</span>
+                    <span>·</span>
+                    <span>月供 ${formatHKD(loan.monthlyPaymentHkd, { decimals: 0 })}</span>
+                  </div>
+                  <div class="loan-item-preview num">
+                    下期預估：本金 ${formatHKD(nextSplit.principalHkd, { decimals: 0 })} ＋ 利息 ${formatHKD(nextSplit.interestHkd, { decimals: 0 })}
+                  </div>
+                </div>
+                <div class="loan-item-actions">
+                  <button class="btn btn-sm btn-primary" data-record-loan="${escapeHtml(loan.id)}" type="button" ${loan.remainingPrincipalHkd <= 0 ? 'disabled' : ''}>記錄今期供款</button>
+                  <button class="btn btn-sm" data-edit-loan="${escapeHtml(loan.id)}" type="button">編輯</button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      ` : '<div class="empty-state" style="padding:18px 0;">未設定按揭或貸款檔案，點擊右上角「+ 新增貸款」即可開始自動分拆本息。</div>'}
+    </div>
+
     <div class="card" id="wealth-ibkr-card">
       <div class="card-header">
         <div>
@@ -1152,6 +1195,19 @@ export function renderAnalytics(root) {
     });
 
     document.getElementById('btn-wealth-edit-balances')?.addEventListener('click', () => openNetWorthModal(anchorYm));
+    document.getElementById('btn-add-loan-profile')?.addEventListener('click', () => openLoanProfileModal());
+    root.querySelectorAll('[data-edit-loan]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const loan = (balanceSheet.config.loans || []).find((l) => l.id === btn.dataset.editLoan);
+        if (loan) openLoanProfileModal(loan);
+      });
+    });
+    root.querySelectorAll('[data-record-loan]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const loan = (balanceSheet.config.loans || []).find((l) => l.id === btn.dataset.recordLoan);
+        if (loan) openRecordLoanPaymentModal(loan);
+      });
+    });
     document.getElementById('btn-wealth-statement-add')?.addEventListener('click', () => openNetWorthModal(anchorYm));
     document.getElementById('btn-wealth-settings')?.addEventListener('click', () => openBalanceSheetSettingsModal());
     document.getElementById('btn-ibkr-config')?.addEventListener('click', () => openBalanceSheetSettingsModal());

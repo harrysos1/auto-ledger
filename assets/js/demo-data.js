@@ -362,7 +362,23 @@ export function buildDemoLedger(referenceDate = new Date()) {
       investment: 50,
       fixed: 15,
       receivable: 0
-    }
+    },
+    loans: [
+      {
+        id: 'loan_demo_personal',
+        name: '低息私人分期',
+        accountName: '低息私人分期',
+        remainingPrincipalHkd: 17000,
+        annualRatePct: 2.8,
+        monthlyPaymentHkd: 3040,
+        repaymentDay: 15,
+        paymentAccount: 'HSBC 儲蓄戶口',
+        category: '其他',
+        autoRun: false,
+        lastRunYm: ym1,
+        updatedAt: `${ym0}-01T09:00:00+08:00`
+      }
+    ]
   };
 
   return {

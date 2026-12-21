@@ -3921,4 +3921,333 @@ html[data-theme="light"] .wealth-linkage-chip {
   }
 }
 
+/* Financial Health Weather */
+.hero-card.hero-weather-sunny {
+  background: radial-gradient(circle at top right, rgba(16, 185, 129, 0.12), transparent 55%), var(--surface);
+  border-color: rgba(16, 185, 129, 0.25);
+}
+.hero-card.hero-weather-cloudy {
+  background: radial-gradient(circle at top right, rgba(245, 158, 11, 0.12), transparent 55%), var(--surface);
+  border-color: rgba(245, 158, 11, 0.28);
+}
+.hero-card.hero-weather-stormy {
+  background: radial-gradient(circle at top right, rgba(244, 63, 94, 0.14), transparent 55%), var(--surface);
+  border-color: rgba(244, 63, 94, 0.32);
+}
+.weather-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: transform 0.12s ease, opacity 0.15s ease;
+}
+.weather-pill:active { transform: scale(0.97); }
+.weather-pill.weather-sunny {
+  background: rgba(16, 185, 129, 0.15);
+  color: var(--text-emerald, #34D399);
+  border-color: rgba(16, 185, 129, 0.3);
+}
+.weather-pill.weather-cloudy {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--text-amber, #FBBF24);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+.weather-pill.weather-stormy {
+  background: rgba(244, 63, 94, 0.16);
+  color: var(--text-rose, #FB7185);
+  border-color: rgba(244, 63, 94, 0.35);
+}
+.weather-pill-chevron { transition: transform 0.18s ease; }
+.weather-pill-chevron.is-open { transform: rotate(180deg); }
+.hero-weather-panel {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border-subtle);
+}
+.hero-weather-summary {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 8px;
+}
+.hero-weather-reasons {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.weather-reason-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+}
+.weather-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  margin-top: 5px;
+  flex-shrink: 0;
+}
+.weather-dot-sunny { background: #10B981; }
+.weather-dot-cloudy { background: #F59E0B; }
+.weather-dot-stormy { background: #F43F5E; }
+.weather-dot-neutral { background: #94A3B8; }
+.weather-reason-text {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  line-height: 1.4;
+}
+.weather-reason-text strong { color: var(--text-primary); }
+.weather-reason-text span { color: var(--text-secondary); }
+
+html[data-theme="light"] .weather-pill.weather-sunny { color: #047857; background: rgba(16, 185, 129, 0.14); }
+html[data-theme="light"] .weather-pill.weather-cloudy { color: #b45309; background: rgba(245, 158, 11, 0.16); }
+html[data-theme="light"] .weather-pill.weather-stormy { color: #be123c; background: rgba(244, 63, 94, 0.14); }
+html[data-theme="light"] .hero-weather-panel { background: #f8fafc; }
+
+/* Ledger View Toggle & Spending Calendar Heatmap */
+.ledger-view-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated, rgba(255, 255, 255, 0.03));
+  flex-shrink: 0;
+}
+.ledger-view-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 700;
+  padding: 6px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ledger-view-btn.is-active {
+  background: var(--accent, #6366F1);
+  color: #fff;
+}
+.cal-card {
+  margin-bottom: 14px;
+  padding: 14px;
+}
+.cal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.cal-title { font-size: 14px; font-weight: 800; color: var(--text-primary); }
+.cal-subtitle { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+.cal-header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.cal-selected-pill {
+  border: 1px solid rgba(99, 102, 241, 0.45);
+  background: rgba(99, 102, 241, 0.16);
+  color: var(--text-primary);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.cal-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.cal-legend-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  display: inline-block;
+}
+.cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+  margin-bottom: 4px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+}
+.cal-day {
+  min-height: 48px;
+  padding: 5px 3px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(148, 163, 184, 0.04);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
+  transition: border-color 0.15s ease, transform 0.1s ease;
+}
+.cal-day:active { transform: scale(0.96); }
+.cal-day-empty {
+  border: none;
+  background: transparent;
+  cursor: default;
+  pointer-events: none;
+}
+.cal-day-num {
+  position: relative;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.1;
+}
+.cal-income-dot {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: #10B981;
+  margin-left: 3px;
+  vertical-align: super;
+}
+.cal-day-amt {
+  font-size: 10px;
+  line-height: 1.1;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.cal-day.heat-0 { background: rgba(148, 163, 184, 0.04); }
+.cal-day.heat-1, .cal-legend-dot.heat-1 { background: rgba(244, 63, 94, 0.12); border-color: rgba(244, 63, 94, 0.22); }
+.cal-day.heat-2, .cal-legend-dot.heat-2 { background: rgba(244, 63, 94, 0.24); border-color: rgba(244, 63, 94, 0.36); }
+.cal-day.heat-3, .cal-legend-dot.heat-3 { background: rgba(244, 63, 94, 0.38); border-color: rgba(244, 63, 94, 0.5); }
+.cal-day.heat-4, .cal-legend-dot.heat-4 { background: rgba(225, 29, 72, 0.56); border-color: rgba(244, 63, 94, 0.72); }
+.cal-day.heat-4 .cal-day-num, .cal-day.heat-4 .cal-day-amt { color: #fff; }
+.cal-day.is-today { box-shadow: inset 0 0 0 1.5px var(--text-sky, #38BDF8); }
+.cal-day.is-selected {
+  border-color: var(--accent, #6366F1);
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.35);
+}
+
+html[data-theme="light"] .ledger-view-toggle { background: #f1f5f9; }
+html[data-theme="light"] .cal-day.heat-0 { background: #f8fafc; }
+html[data-theme="light"] .cal-day.heat-1, html[data-theme="light"] .cal-legend-dot.heat-1 { background: #ffe4e6; border-color: #fecdd3; }
+html[data-theme="light"] .cal-day.heat-2, html[data-theme="light"] .cal-legend-dot.heat-2 { background: #fecdd3; border-color: #fda4af; }
+html[data-theme="light"] .cal-day.heat-3, html[data-theme="light"] .cal-legend-dot.heat-3 { background: #fda4af; border-color: #fb7185; }
+html[data-theme="light"] .cal-day.heat-4, html[data-theme="light"] .cal-legend-dot.heat-4 { background: #e11d48; border-color: #be123c; }
+html[data-theme="light"] .cal-day.heat-3 .cal-day-amt { color: #881337; }
+html[data-theme="light"] .cal-day.heat-4 .cal-day-num, html[data-theme="light"] .cal-day.heat-4 .cal-day-amt { color: #fff; }
+
+/* Mortgage / Loan Split UI */
+.loan-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.loan-item-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated, rgba(255, 255, 255, 0.02));
+}
+.loan-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.loan-item-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.loan-last-run { font-size: 11.5px; color: var(--text-muted); }
+.loan-item-metrics {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.loan-item-preview {
+  font-size: 12px;
+  color: var(--text-sky, #38BDF8);
+}
+.loan-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.loan-split-preview {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(148, 163, 184, 0.08);
+  font-size: 12.5px;
+}
+.loan-preview-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.loan-preview-sub {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.loan-preview-warn {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-amber, #FBBF24);
+}
+.loan-preview-ok {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-emerald, #34D399);
+}
+.tag.loan-cue {
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--text-sky, #38BDF8);
+}
+html[data-theme="light"] .loan-item-card,
+html[data-theme="light"] .loan-split-preview { background: #f8fafc; }
+html[data-theme="light"] .loan-item-preview { color: #0284c7; }
+html[data-theme="light"] .tag.loan-cue { color: #0369a1; background: rgba(14, 165, 233, 0.14); }
+
+
 
