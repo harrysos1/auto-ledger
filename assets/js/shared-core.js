@@ -34,9 +34,9 @@ export const SUPPORTED_CURRENCY_CODES = Object.keys(FALLBACK_FX_RATES);
 // RMB is accepted as an alias of CNY when parsing notification text.
 const CURRENCY_TOKEN_PATTERN = SUPPORTED_CURRENCY_CODES.concat(['RMB']).join('|');
 const CURRENCY_AMOUNT_RE = new RegExp('(' + CURRENCY_TOKEN_PATTERN + ')\\s*([\\d,]+(?:\\.\\d{1,2})?)', 'i');
-const DOLLAR_AMOUNT_RE = /(?:HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i;
+const DOLLAR_AMOUNT_RE = /(?:HK\$|港幣|港元|\$)\s*([\d,]+(?:\.\d{1,2})?)/i;
 const AMOUNT_ONLY_RE = new RegExp(
-  '^[+\\-]?\\s*(?:HK\\$|\\$|' + CURRENCY_TOKEN_PATTERN + ')?\\s*[\\d,]+(?:\\.\\d{1,2})?(?:\\s*(?:' + CURRENCY_TOKEN_PATTERN + '))?$',
+  '^[+\\-]?\\s*(?:HK\\$|港幣|港元|\\$|' + CURRENCY_TOKEN_PATTERN + ')?\\s*[\\d,]+(?:\\.\\d{1,2})?(?:\\s*(?:港幣|港元|' + CURRENCY_TOKEN_PATTERN + '))?$',
   'i'
 );
 
@@ -572,6 +572,128 @@ export function resolvePaymeExpenseClassification(incoming, candidate, statusHin
     classification_reason: reason,
     reason: reason,
     status: status
+  };
+}
+
+
+function normalizePaymeBackfillMerchant_(value) {
+  return String(value || '')
+    .replace(/^PayMe\s*收款\s*[-–—:：]?\s*/i, '')
+    .replace(/^商戶\s*/i, '')
+    .replace(/[\s\-–—_·.,，。:：()（）]/g, '')
+    .toLowerCase();
+}
+
+function paymeBackfillAmountHkd_(tx) {
+  var amount = Math.abs(Number(tx && tx.amount_hkd) || 0);
+  if (!amount && String((tx && tx.currency) || 'HKD').toUpperCase() === 'HKD') {
+    amount = Math.abs(Number(tx && tx.amount_orig) || 0);
+  }
+  return amount;
+}
+
+/**
+ * Plan the one-time Chinese PayMe reprocess. Candidates are parsed official
+ * PayMe third-party expenses with Gmail source_ref/timestamp. Exact source_ref
+ * wins; otherwise a same-date/amount/recipient row with PayMe evidence (or a
+ * close timestamp) is treated as the same payment. Existing expenses are
+ * skipped, wrong-type rows are corrected in place, and missing rows created.
+ * Deleted exact-source rows are never resurrected.
+ */
+export function planPaymeChineseReprocess(transactions, candidates) {
+  var working = (Array.isArray(transactions) ? transactions : []).map(function (tx) {
+    return Object.assign({}, tx || {});
+  });
+  var decisions = [];
+
+  (Array.isArray(candidates) ? candidates : []).forEach(function (candidate) {
+    var parsed = (candidate && candidate.parsed) || candidate || {};
+    if (!isPaymeThirdPartyExpense(parsed)) {
+      decisions.push({ action: 'skip', reason: 'not_payme_third_party_expense', sourceRef: String((candidate && candidate.sourceRef) || parsed.source_ref || '') });
+      return;
+    }
+    var sourceRef = String((candidate && candidate.sourceRef) || parsed.source_ref || '');
+    var timestamp = String((candidate && candidate.timestamp) || parsed.timestamp || '');
+    var date = String((candidate && candidate.date) || parsed.date || timestamp || '').slice(0, 10);
+    var merchant = String(parsed.merchant || '').trim();
+    var amount = Math.abs(Number(parsed.amount_hkd) || Number(parsed.amount_orig) || 0);
+    var merchantKey = normalizePaymeBackfillMerchant_(merchant);
+    var candidateMs = timestamp ? new Date(timestamp).getTime() : NaN;
+
+    var exact = null;
+    if (sourceRef) {
+      for (var i = 0; i < working.length; i++) {
+        if (String(working[i].source_ref || '') === sourceRef) exact = working[i];
+      }
+    }
+    if (exact) {
+      if (isDeletedTransaction(exact)) {
+        decisions.push({ action: 'skip', reason: 'exact_source_deleted', id: String(exact.id || ''), sourceRef: sourceRef });
+      } else if (String(exact.type || '') === 'expense') {
+        decisions.push({ action: 'skip', reason: 'exact_source_existing_expense', id: String(exact.id || ''), sourceRef: sourceRef });
+      } else {
+        decisions.push({ action: 'correct', id: String(exact.id || ''), sourceRef: sourceRef, candidate: candidate });
+        exact.type = 'expense';
+        exact.merchant = merchant;
+        exact.payment_method = 'PayMe';
+      }
+      return;
+    }
+
+    var fuzzy = null;
+    for (var j = working.length - 1; j >= 0; j--) {
+      var tx = working[j];
+      if (!tx || isDeletedTransaction(tx)) continue;
+      if (String(tx.date || tx.timestamp || '').slice(0, 10) !== date) continue;
+      if (Math.abs(paymeBackfillAmountHkd_(tx) - amount) > 0.01) continue;
+      var txMerchantKey = normalizePaymeBackfillMerchant_(tx.merchant);
+      var rawKey = normalizePaymeBackfillMerchant_(tx.merchant_raw);
+      if (!merchantKey || (txMerchantKey !== merchantKey && rawKey.indexOf(merchantKey) === -1)) continue;
+      var paymeEvidence = String(tx.source || '').toLowerCase() === 'payme' ||
+        /payme/i.test(String(tx.payment_method || '')) ||
+        /payme/i.test(String(tx.merchant_raw || ''));
+      var txMs = tx.timestamp ? new Date(tx.timestamp).getTime() : NaN;
+      var closeTime = !isNaN(candidateMs) && !isNaN(txMs) && Math.abs(candidateMs - txMs) <= 2 * 60 * 60 * 1000;
+      if (!paymeEvidence && !closeTime) continue;
+      fuzzy = tx;
+      break;
+    }
+
+    if (fuzzy) {
+      if (String(fuzzy.type || '') === 'expense') {
+        decisions.push({ action: 'skip', reason: 'existing_expense', id: String(fuzzy.id || ''), sourceRef: sourceRef });
+      } else {
+        decisions.push({ action: 'correct', id: String(fuzzy.id || ''), sourceRef: sourceRef, candidate: candidate });
+        fuzzy.type = 'expense';
+        fuzzy.merchant = merchant;
+        fuzzy.payment_method = 'PayMe';
+        if (!fuzzy.source_ref) fuzzy.source_ref = sourceRef;
+      }
+      return;
+    }
+
+    decisions.push({ action: 'create', sourceRef: sourceRef, candidate: candidate });
+    working.push({
+      id: '__planned_' + decisions.length,
+      source: 'payme',
+      type: 'expense',
+      merchant: merchant,
+      merchant_raw: parsed.merchant_raw || merchant,
+      amount_hkd: amount,
+      amount_orig: amount,
+      currency: 'HKD',
+      payment_method: 'PayMe',
+      date: date,
+      timestamp: timestamp,
+      source_ref: sourceRef
+    });
+  });
+
+  return {
+    decisions: decisions,
+    createCount: decisions.filter(function (d) { return d.action === 'create'; }).length,
+    correctCount: decisions.filter(function (d) { return d.action === 'correct'; }).length,
+    skipCount: decisions.filter(function (d) { return d.action === 'skip'; }).length
   };
 }
 

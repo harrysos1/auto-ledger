@@ -87,6 +87,7 @@ import {
   computeBalanceSheet,
   isPaymeThirdPartyExpense,
   resolvePaymeExpenseClassification,
+  planPaymeChineseReprocess,
   parseLoanSplit,
   formatLoanSplitJson,
   computeLoanInstallmentSplit,
@@ -2088,6 +2089,7 @@ test('cached Live bootstrap normalizes defaults, zeroes cleanup counts and rejec
     assertTrue(normalized.categories.length > 0);
     assertEqual(normalized.recurringDuplicateCleanup.count, 0);
     assertEqual(normalized.octopusAccessTapCleanup.count, 0);
+  assertEqual(normalized.paymeChineseReprocess.count, 0);
     assertEqual(normalizeCachedLiveBootstrapData(null), null);
     assertEqual(normalizeCachedLiveBootstrapData([]), null);
     assertEqual(normalizeCachedLiveBootstrapData({ transactions: 'bad' }), null);
@@ -2834,6 +2836,116 @@ test('PayMe top-up remains transfer while third-party payment remains expense', 
   assertEqual(topup.type, 'transfer');
   assertEqual(topup.category_hint, '內部轉帳');
   assertEqual(isPaymeThirdPartyExpense(topup), false);
+});
+
+
+test('Chinese PayMe outgoing to Angus Li parses as third-party expense', () => {
+  const sender = 'PayMe by HSBC <no-reply-payme@notification.hsbc.com.hk>';
+  const res = parseHsbcOrPaymeText(
+    '交易\n你已向Angus Li過數\n- 港幣 74.00\nLunch\n13:32 23/12/2026',
+    '你已向Angus Li過數',
+    sender
+  );
+  assertTrue(res !== null);
+  assertEqual(res.source, 'payme');
+  assertEqual(res.type, 'expense');
+  assertEqual(res.merchant, 'Angus Li');
+  assertEqual(res.amount_orig, 74);
+  assertEqual(res.currency, 'HKD');
+  assertEqual(res.payment_method, 'PayMe');
+  assertEqual(res.note, 'Lunch');
+  assertEqual(res.payme_third_party_expense, true);
+  assertEqual(res.classification_reason, 'PayMe 俾第三者固定計支出');
+
+  const spaced = parseHsbcOrPaymeText('交易\n你已向 Angus Li 過數\n- HK$74\nLunch', '你已向 Angus Li 過數', sender);
+  assertEqual(spaced.merchant, 'Angus Li');
+  assertEqual(spaced.amount_orig, 74);
+  const paidTo = parseHsbcOrPaymeText('交易\n你已付款俾 Angus Li\n- HKD 74.00\nLunch', '你已付款俾Angus Li', sender);
+  assertEqual(paidTo.type, 'expense');
+  assertEqual(paidTo.merchant, 'Angus Li');
+});
+
+test('Chinese PayMe incoming, business, top-up, withdrawal and failed variants', () => {
+  const sender = 'PayMe by HSBC <no-reply-payme@notification.hsbc.com.hk>';
+  const incoming = parseHsbcOrPaymeText('交易\nAngus Li已向你過數\n+ 港幣 85.00\nDinner split\n14:20 23/12/2026', 'Angus Li已向你過數', sender);
+  assertEqual(incoming.type, 'income');
+  assertEqual(incoming.merchant, 'PayMe 收款 - Angus Li');
+  assertEqual(incoming.amount_orig, 85);
+  assertEqual(incoming.status_hint, 'needs_review');
+  assertEqual(incoming.note, 'Dinner split');
+
+  const received = parseHsbcOrPaymeText('交易\n你已收到Angus Li過數\n+ 港元 85.00\nDinner', '你已收到Angus Li過數', sender);
+  assertEqual(received.type, 'income');
+  assertEqual(received.merchant, 'PayMe 收款 - Angus Li');
+
+  const business = parseHsbcOrPaymeText('交易\n你已向商戶Suica Charge付款\n- 港幣 372.28\n(- JPY 7516)\n手續費\n港幣 3.69', '你已向商戶Suica Charge付款', sender);
+  assertEqual(business.type, 'expense');
+  assertEqual(business.merchant, 'Suica Charge');
+  assertEqual(business.amount_orig, 372.28);
+  assertTrue(business.note.includes('JPY 7516'));
+  assertTrue(business.note.includes('HK$3.69'));
+  assertEqual(business.payme_third_party_expense, true);
+
+  const topup = parseHsbcOrPaymeText('交易\n你已增值PayMe賬戶\n+ 港幣 500.00', '你已增值PayMe賬戶', sender);
+  assertEqual(topup.type, 'transfer');
+  assertEqual(topup.merchant, 'PayMe 增值');
+  assertEqual(topup.amount_orig, 500);
+  assertEqual(parseHsbcOrPaymeText('交易\n你已增值PayMe賬戶', '你已增值PayMe賬戶', sender), null);
+
+  const withdrawal = parseHsbcOrPaymeText('交易\n你已轉賬至銀行賬戶\n- 港幣 5000.00', '銀行轉賬成功', sender);
+  assertEqual(withdrawal.type, 'transfer');
+  assertEqual(withdrawal.merchant, 'PayMe 提現至銀行');
+  assertEqual(withdrawal.amount_orig, 5000);
+
+  assertEqual(parseHsbcOrPaymeText('交易\n你已向Angus Li過數\n- 港幣 74.00\n未能付款', '你已向Angus Li過數', sender), null);
+  assertEqual(parseHsbcOrPaymeText('交易\nAngus Li已向你過數\n+ 港幣 85.00\n被拒收', 'Angus Li已向你過數', sender), null);
+});
+
+test('planPaymeChineseReprocess creates, skips existing expense, corrects wrong type, and is idempotent', () => {
+  const parsed = parseHsbcOrPaymeText(
+    '交易\n你已向Angus Li過數\n- 港幣 74.00\nLunch\n13:32 23/12/2026',
+    '你已向Angus Li過數',
+    'PayMe by HSBC <no-reply-payme@notification.hsbc.com.hk>'
+  );
+  const candidate = {
+    sourceRef: 'gmail_angus_20261223',
+    timestamp: '2026-12-23T13:32:00+08:00',
+    date: '2026-12-23',
+    parsed
+  };
+
+  const missing = planPaymeChineseReprocess([], [candidate, candidate]);
+  assertEqual(missing.createCount, 1);
+  assertEqual(missing.skipCount, 1);
+
+  const existingExpense = [{
+    id: 'manual_angus', source: 'manual', type: 'expense', merchant: 'Angus Li',
+    amount_hkd: 74, date: '2026-12-23', timestamp: '2026-12-23T13:35:00+08:00',
+    payment_method: 'PayMe', source_ref: ''
+  }];
+  const skip = planPaymeChineseReprocess(existingExpense, [candidate]);
+  assertEqual(skip.createCount, 0);
+  assertEqual(skip.correctCount, 0);
+  assertEqual(skip.decisions[0].action, 'skip');
+  assertEqual(skip.decisions[0].id, 'manual_angus');
+
+  const wrongType = [{ ...existingExpense[0], id: 'wrong_angus', type: 'transfer', category: '內部轉帳' }];
+  const correct = planPaymeChineseReprocess(wrongType, [candidate]);
+  assertEqual(correct.correctCount, 1);
+  assertEqual(correct.decisions[0].id, 'wrong_angus');
+
+  const exactWrongType = [{ ...wrongType[0], source_ref: 'gmail_angus_20261223' }];
+  assertEqual(planPaymeChineseReprocess(exactWrongType, [candidate]).decisions[0].action, 'correct');
+
+  const afterCreate = [{
+    id: 'created_angus', source: 'payme', type: 'expense', merchant: 'Angus Li',
+    amount_hkd: 74, date: '2026-12-23', timestamp: candidate.timestamp,
+    payment_method: 'PayMe', source_ref: candidate.sourceRef
+  }];
+  const secondRun = planPaymeChineseReprocess(afterCreate, [candidate]);
+  assertEqual(secondRun.createCount, 0);
+  assertEqual(secondRun.correctCount, 0);
+  assertEqual(secondRun.skipCount, 1);
 });
 
 test('findDuplicateTransaction never fuzzy-merges different transaction types', () => {

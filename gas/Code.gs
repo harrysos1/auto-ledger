@@ -137,9 +137,9 @@ const SUPPORTED_CURRENCY_CODES = Object.keys(FALLBACK_FX_RATES);
 // RMB is accepted as an alias of CNY when parsing notification text.
 const CURRENCY_TOKEN_PATTERN = SUPPORTED_CURRENCY_CODES.concat(['RMB']).join('|');
 const CURRENCY_AMOUNT_RE = new RegExp('(' + CURRENCY_TOKEN_PATTERN + ')\\s*([\\d,]+(?:\\.\\d{1,2})?)', 'i');
-const DOLLAR_AMOUNT_RE = /(?:HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i;
+const DOLLAR_AMOUNT_RE = /(?:HK\$|港幣|港元|\$)\s*([\d,]+(?:\.\d{1,2})?)/i;
 const AMOUNT_ONLY_RE = new RegExp(
-  '^[+\\-]?\\s*(?:HK\\$|\\$|' + CURRENCY_TOKEN_PATTERN + ')?\\s*[\\d,]+(?:\\.\\d{1,2})?(?:\\s*(?:' + CURRENCY_TOKEN_PATTERN + '))?$',
+  '^[+\\-]?\\s*(?:HK\\$|港幣|港元|\\$|' + CURRENCY_TOKEN_PATTERN + ')?\\s*[\\d,]+(?:\\.\\d{1,2})?(?:\\s*(?:港幣|港元|' + CURRENCY_TOKEN_PATTERN + '))?$',
   'i'
 );
 
@@ -675,6 +675,128 @@ function resolvePaymeExpenseClassification(incoming, candidate, statusHint) {
     classification_reason: reason,
     reason: reason,
     status: status
+  };
+}
+
+
+function normalizePaymeBackfillMerchant_(value) {
+  return String(value || '')
+    .replace(/^PayMe\s*收款\s*[-–—:：]?\s*/i, '')
+    .replace(/^商戶\s*/i, '')
+    .replace(/[\s\-–—_·.,，。:：()（）]/g, '')
+    .toLowerCase();
+}
+
+function paymeBackfillAmountHkd_(tx) {
+  var amount = Math.abs(Number(tx && tx.amount_hkd) || 0);
+  if (!amount && String((tx && tx.currency) || 'HKD').toUpperCase() === 'HKD') {
+    amount = Math.abs(Number(tx && tx.amount_orig) || 0);
+  }
+  return amount;
+}
+
+/**
+ * Plan the one-time Chinese PayMe reprocess. Candidates are parsed official
+ * PayMe third-party expenses with Gmail source_ref/timestamp. Exact source_ref
+ * wins; otherwise a same-date/amount/recipient row with PayMe evidence (or a
+ * close timestamp) is treated as the same payment. Existing expenses are
+ * skipped, wrong-type rows are corrected in place, and missing rows created.
+ * Deleted exact-source rows are never resurrected.
+ */
+function planPaymeChineseReprocess(transactions, candidates) {
+  var working = (Array.isArray(transactions) ? transactions : []).map(function (tx) {
+    return Object.assign({}, tx || {});
+  });
+  var decisions = [];
+
+  (Array.isArray(candidates) ? candidates : []).forEach(function (candidate) {
+    var parsed = (candidate && candidate.parsed) || candidate || {};
+    if (!isPaymeThirdPartyExpense(parsed)) {
+      decisions.push({ action: 'skip', reason: 'not_payme_third_party_expense', sourceRef: String((candidate && candidate.sourceRef) || parsed.source_ref || '') });
+      return;
+    }
+    var sourceRef = String((candidate && candidate.sourceRef) || parsed.source_ref || '');
+    var timestamp = String((candidate && candidate.timestamp) || parsed.timestamp || '');
+    var date = String((candidate && candidate.date) || parsed.date || timestamp || '').slice(0, 10);
+    var merchant = String(parsed.merchant || '').trim();
+    var amount = Math.abs(Number(parsed.amount_hkd) || Number(parsed.amount_orig) || 0);
+    var merchantKey = normalizePaymeBackfillMerchant_(merchant);
+    var candidateMs = timestamp ? new Date(timestamp).getTime() : NaN;
+
+    var exact = null;
+    if (sourceRef) {
+      for (var i = 0; i < working.length; i++) {
+        if (String(working[i].source_ref || '') === sourceRef) exact = working[i];
+      }
+    }
+    if (exact) {
+      if (isDeletedTransaction(exact)) {
+        decisions.push({ action: 'skip', reason: 'exact_source_deleted', id: String(exact.id || ''), sourceRef: sourceRef });
+      } else if (String(exact.type || '') === 'expense') {
+        decisions.push({ action: 'skip', reason: 'exact_source_existing_expense', id: String(exact.id || ''), sourceRef: sourceRef });
+      } else {
+        decisions.push({ action: 'correct', id: String(exact.id || ''), sourceRef: sourceRef, candidate: candidate });
+        exact.type = 'expense';
+        exact.merchant = merchant;
+        exact.payment_method = 'PayMe';
+      }
+      return;
+    }
+
+    var fuzzy = null;
+    for (var j = working.length - 1; j >= 0; j--) {
+      var tx = working[j];
+      if (!tx || isDeletedTransaction(tx)) continue;
+      if (String(tx.date || tx.timestamp || '').slice(0, 10) !== date) continue;
+      if (Math.abs(paymeBackfillAmountHkd_(tx) - amount) > 0.01) continue;
+      var txMerchantKey = normalizePaymeBackfillMerchant_(tx.merchant);
+      var rawKey = normalizePaymeBackfillMerchant_(tx.merchant_raw);
+      if (!merchantKey || (txMerchantKey !== merchantKey && rawKey.indexOf(merchantKey) === -1)) continue;
+      var paymeEvidence = String(tx.source || '').toLowerCase() === 'payme' ||
+        /payme/i.test(String(tx.payment_method || '')) ||
+        /payme/i.test(String(tx.merchant_raw || ''));
+      var txMs = tx.timestamp ? new Date(tx.timestamp).getTime() : NaN;
+      var closeTime = !isNaN(candidateMs) && !isNaN(txMs) && Math.abs(candidateMs - txMs) <= 2 * 60 * 60 * 1000;
+      if (!paymeEvidence && !closeTime) continue;
+      fuzzy = tx;
+      break;
+    }
+
+    if (fuzzy) {
+      if (String(fuzzy.type || '') === 'expense') {
+        decisions.push({ action: 'skip', reason: 'existing_expense', id: String(fuzzy.id || ''), sourceRef: sourceRef });
+      } else {
+        decisions.push({ action: 'correct', id: String(fuzzy.id || ''), sourceRef: sourceRef, candidate: candidate });
+        fuzzy.type = 'expense';
+        fuzzy.merchant = merchant;
+        fuzzy.payment_method = 'PayMe';
+        if (!fuzzy.source_ref) fuzzy.source_ref = sourceRef;
+      }
+      return;
+    }
+
+    decisions.push({ action: 'create', sourceRef: sourceRef, candidate: candidate });
+    working.push({
+      id: '__planned_' + decisions.length,
+      source: 'payme',
+      type: 'expense',
+      merchant: merchant,
+      merchant_raw: parsed.merchant_raw || merchant,
+      amount_hkd: amount,
+      amount_orig: amount,
+      currency: 'HKD',
+      payment_method: 'PayMe',
+      date: date,
+      timestamp: timestamp,
+      source_ref: sourceRef
+    });
+  });
+
+  return {
+    decisions: decisions,
+    createCount: decisions.filter(function (d) { return d.action === 'create'; }).length,
+    correctCount: decisions.filter(function (d) { return d.action === 'correct'; }).length,
+    skipCount: decisions.filter(function (d) { return d.action === 'skip'; }).length
   };
 }
 
@@ -5151,6 +5273,7 @@ function computeFinancialWeather(options) {
     matchMerchantRule: matchMerchantRule,
     isPaymeThirdPartyExpense: isPaymeThirdPartyExpense,
     resolvePaymeExpenseClassification: resolvePaymeExpenseClassification,
+    planPaymeChineseReprocess: planPaymeChineseReprocess,
     findDuplicateTransaction: findDuplicateTransaction,
     parseLoanSplit: parseLoanSplit,
     formatLoanSplitJson: formatLoanSplitJson,
@@ -6084,11 +6207,13 @@ function buildBootstrapPayload_(payload) {
   const octopusJourneyEntryCleanup = runOctopusJourneyEntryCleanup20261216_('bootstrap', settingsMap);
   const octopusExitBalanceCorrection = runOctopusExitBalanceCorrection20261216_('bootstrap', settingsMap);
   const octopusAccessTapCleanup = runOctopusAccessTapCleanup20261217_('bootstrap', settingsMap);
+  const paymeChineseReprocess = runPaymeChineseReprocess20261223_('bootstrap', settingsMap);
   if (
     !recurringDuplicateCleanup.alreadyDone ||
     !octopusJourneyEntryCleanup.alreadyDone ||
     !octopusExitBalanceCorrection.alreadyDone ||
-    !octopusAccessTapCleanup.alreadyDone
+    !octopusAccessTapCleanup.alreadyDone ||
+    !paymeChineseReprocess.alreadyDone
   ) {
     settingsMap = readSettingsMap_();
   }
@@ -6107,6 +6232,7 @@ function buildBootstrapPayload_(payload) {
     cached.octopusJourneyEntryCleanup = octopusJourneyEntryCleanup;
     cached.octopusExitBalanceCorrection = octopusExitBalanceCorrection;
     cached.octopusAccessTapCleanup = octopusAccessTapCleanup;
+    cached.paymeChineseReprocess = paymeChineseReprocess;
     return cached;
   }
 
@@ -6148,7 +6274,8 @@ function buildBootstrapPayload_(payload) {
     recurringDuplicateCleanup: recurringDuplicateCleanup,
     octopusJourneyEntryCleanup: octopusJourneyEntryCleanup,
     octopusExitBalanceCorrection: octopusExitBalanceCorrection,
-    octopusAccessTapCleanup: octopusAccessTapCleanup
+    octopusAccessTapCleanup: octopusAccessTapCleanup,
+    paymeChineseReprocess: paymeChineseReprocess
   };
   setBootstrapCache_(cacheKey, result, cacheVer);
   return result;
@@ -7141,6 +7268,29 @@ function extractCurrencyAmount_(str) {
   return SharedCore.extractCurrencyAmount(str);
 }
 
+
+const PAYME_AMOUNT_TOKEN_ = '(?:HKD|HK\\$|港幣|港元|\\$)';
+function paymeSignedAmount_(body, sign) {
+  const re = new RegExp((sign === '+' ? '\\+' : '-') + '\\s*' + PAYME_AMOUNT_TOKEN_ + '\\s*([\\d,]+(?:\\.\\d{1,2})?)', 'i');
+  const m = String(body || '').match(re);
+  return m ? parseAmount_(m[1]) : 0;
+}
+function paymeNoteAfterSignedAmount_(body, sign) {
+  const re = new RegExp((sign === '+' ? '\\+' : '-') + '\\s*' + PAYME_AMOUNT_TOKEN_ + '\\s*[\\d,]+(?:\\.\\d{1,2})?\\s*\\n+([^\\n]+)', 'i');
+  const m = String(body || '').match(re);
+  if (!m) return '';
+  const note = m[1].trim();
+  if (/^\d{2}:\d{2}\s+\d{2}\/\d{2}\/\d{4}$/.test(note)) return '';
+  if (/^(?:交易|transaction|付款狀態|payment status|交易編號|transaction id)$/i.test(note)) return '';
+  return note;
+}
+function cleanPaymePartyName_(value) {
+  return normalizeMerchant_(String(value || '')
+    .replace(/^商戶\s*/i, '')
+    .replace(/[。.!！]+$/g, '')
+    .trim());
+}
+
 function parseHsbcOrPaymeText_(text, subject, sender) {
   if (isNonTransactionEmail_(text, subject, sender)) return null;
 
@@ -7155,10 +7305,10 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
     senderLower.indexOf('hsbc_cnp@notification.hsbc.com.hk') !== -1 ||
     /credit\s+card\s+transaction\s+notification|滙豐信用卡交易通知|card-not-present/i.test(full);
   const isPaymeSender = senderLower.indexOf('no-reply-payme@notification.hsbc.com.hk') !== -1;
-  const isPaymeText = /\bpayme\b/i.test(full) || /\bpaid\s+you\b/i.test(cleanSubj) || /^you(?:'ve)?\s+paid\b/i.test(cleanSubj);
+  const isPaymeText = /\bpayme\b/i.test(full) || /\bpaid\s+you\b/i.test(cleanSubj) || /^you(?:'ve)?\s+paid\b/i.test(cleanSubj) || /^(?:你已向.+?(?:過數|付款|轉賬|轉帳)|你已付款(?:俾|給|予).+|你已收到.+?(?:過數|付款|轉賬|轉帳)|.+?(?:已)?向你(?:過數|付款|轉賬|轉帳)|你已增值|成功增值|銀行轉賬成功|你已轉賬至銀行)/.test(cleanSubj);
 
   if (!isCardNotice && (isPaymeSender || isPaymeText)) {
-    if (/your\s+bank\s+transfer\s+was\s+successful|from\s+your\s+payme\s+wallet\s+to\s+your\s+bank\s+account/i.test(full)) {
+    if (/your\s+bank\s+transfer\s+was\s+successful|from\s+your\s+payme\s+wallet\s+to\s+your\s+bank\s+account|銀行轉賬成功|你已轉賬至銀行(?:賬戶|帳戶)?|已轉賬至銀行(?:賬戶|帳戶)?|從\s*PayMe\s*錢包轉至銀行|PayMe\s*錢包.*轉至銀行/i.test(full)) {
       const amt = extractCurrencyAmount_(cleanBody) || extractCurrencyAmount_(full);
       if (!amt) return null;
       return {
@@ -7169,7 +7319,7 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
       };
     }
 
-    if (/you\s+topped\s+up\s+your\s+payme\s+wallet|top[- ]?up|增值|added\s+.*to\s+your\s+payme/i.test(full)) {
+    if (/you\s+topped\s+up\s+your\s+payme\s+wallet|top[- ]?up|added\s+.*to\s+your\s+payme|你已增值\s*PayMe|成功增值.*PayMe|已為\s*PayMe\s*增值|增值\s*PayMe\s*(?:賬戶|帳戶|錢包)|PayMe\s*(?:賬戶|帳戶|錢包).*增值成功/i.test(full)) {
       const amt = extractCurrencyAmount_(cleanBody) || extractCurrencyAmount_(full);
       if (!amt) return null;
       return {
@@ -7182,18 +7332,18 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
 
     const subjPaidYou = cleanSubj.match(/^(.+?)\s+paid\s+you\.?$/i);
     const bodyPaidYou = cleanBody.match(/(?:^|\n)([^\n]{1,60}?)\s*\n+\s*paid\s+you\.?/i);
-    const legacyRec = full.match(/(?:received|收到)\s*(?:HK\$|HKD|\$)\s*[\d,.]+\s*(?:from|來自)\s*([^\n.,]+)/i);
-    if (subjPaidYou || bodyPaidYou || legacyRec) {
-      const payer = normalizeMerchant_((subjPaidYou && subjPaidYou[1]) || (bodyPaidYou && bodyPaidYou[1]) || (legacyRec && legacyRec[1]));
-      const signedAmt = cleanBody.match(/\+\s*(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i) || extractCurrencyAmount_(full);
-      const amount = signedAmt ? (typeof signedAmt.amount === 'number' ? signedAmt.amount : parseAmount_(signedAmt[1])) : 0;
+    const legacyRec = full.match(/(?:received|收到)\s*(?:HK\$|HKD|港幣|港元|\$)\s*[\d,.]+\s*(?:from|來自)\s*([^\n.,]+)/i);
+    const subjPaidYouZh = cleanSubj.match(/^(.+?)(?:已)?向你(?:過數|付款|轉賬|轉帳)[。.]?$/);
+    const bodyPaidYouZh = cleanBody.match(/(?:^|\n)([^\n]{1,60}?)(?:已)?向你(?:過數|付款|轉賬|轉帳)[。.]?(?:\n|$)/);
+    const subjReceivedZh = cleanSubj.match(/^你已收到\s*(.+?)(?:嘅|的)?(?:過數|付款|轉賬|轉帳)[。.]?$/);
+    const bodyReceivedZh = cleanBody.match(/(?:^|\n)你已收到\s*([^\n]+?)(?:嘅|的)?(?:過數|付款|轉賬|轉帳)[。.]?(?:\n|$)/);
+    if (subjPaidYou || bodyPaidYou || legacyRec || subjPaidYouZh || bodyPaidYouZh || subjReceivedZh || bodyReceivedZh) {
+      const payer = cleanPaymePartyName_((subjPaidYou && subjPaidYou[1]) || (bodyPaidYou && bodyPaidYou[1]) || (legacyRec && legacyRec[1]) || (subjPaidYouZh && subjPaidYouZh[1]) || (bodyPaidYouZh && bodyPaidYouZh[1]) || (subjReceivedZh && subjReceivedZh[1]) || (bodyReceivedZh && bodyReceivedZh[1]));
+      const signedAmt = paymeSignedAmount_(cleanBody, '+') || extractCurrencyAmount_(full);
+      const amount = signedAmt ? (typeof signedAmt === 'number' ? signedAmt : signedAmt.amount) : 0;
       if (!amount || amount <= 0) return null;
 
-      let p2pNote = '';
-      const noteAfterAmt = cleanBody.match(/\+\s*(?:HKD|HK\$|\$)\s*[\d,]+(?:\.\d{1,2})?\s*\n+([^\n]+)/i);
-      if (noteAfterAmt && !/^\d{2}:\d{2}\s+\d{2}\/\d{2}\/\d{4}$/.test(noteAfterAmt[1].trim())) {
-        p2pNote = noteAfterAmt[1].trim();
-      }
+      const p2pNote = paymeNoteAfterSignedAmount_(cleanBody, '+');
       const merchName = 'PayMe 收款 - ' + payer;
       return {
         source: 'payme', type: 'income', merchant: merchName,
@@ -7205,17 +7355,19 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
 
     const subjBiz = cleanSubj.match(/^you(?:'ve)?\s+paid\s+the\s+business\s+(.+)$/i);
     const bodyBiz = cleanBody.match(/you(?:'ve)?\s+paid\s+the\s+business\s*\n+\s*([^\n]+)/i);
-    if (subjBiz || bodyBiz) {
-      if (/payment\s+status\s*\n?\s*(?:declined|failed|cancelled|rejected|unsuccessful)/i.test(cleanBody)) return null;
-      const bizName = normalizeMerchant_((subjBiz && subjBiz[1]) || (bodyBiz && bodyBiz[1]));
-      const billedMatch = cleanBody.match(/-\s*(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i) || extractCurrencyAmount_(cleanBody);
-      const amount = billedMatch ? (typeof billedMatch.amount === 'number' ? billedMatch.amount : parseAmount_(billedMatch[1])) : 0;
+    const subjBizZh = cleanSubj.match(/^你已向商戶\s*(.+?)(?:付款|過數|轉賬|轉帳)[。.]?$/) || cleanSubj.match(/^你已付款(?:俾|給|予)商戶\s*(.+?)[。.]?$/);
+    const bodyBizZh = cleanBody.match(/(?:^|\n)你已向商戶\s*([^\n]+?)(?:付款|過數|轉賬|轉帳)[。.]?(?:\n|$)/) || cleanBody.match(/(?:^|\n)你已付款(?:俾|給|予)商戶\s*([^\n]+?)[。.]?(?:\n|$)/);
+    if (subjBiz || bodyBiz || subjBizZh || bodyBizZh) {
+      if (/payment\s+status\s*\n?\s*(?:declined|failed|cancelled|rejected|unsuccessful)|付款狀態\s*\n?\s*(?:失敗|被拒|取消|拒絕)/i.test(cleanBody)) return null;
+      const bizName = cleanPaymePartyName_((subjBiz && subjBiz[1]) || (bodyBiz && bodyBiz[1]) || (subjBizZh && subjBizZh[1]) || (bodyBizZh && bodyBizZh[1]));
+      const billedMatch = paymeSignedAmount_(cleanBody, '-') || extractCurrencyAmount_(cleanBody);
+      const amount = billedMatch ? (typeof billedMatch === 'number' ? billedMatch : billedMatch.amount) : 0;
       if (!amount || amount <= 0) return null;
 
       const noteParts = [];
       const fxMatch = cleanBody.match(/\(-\s*(USD|JPY|GBP|EUR|TWD|CNY|RMB)\s*([\d,]+(?:\.\d{1,2})?)\)/i);
       if (fxMatch) noteParts.push('原幣 ' + fxMatch[1].toUpperCase() + ' ' + fxMatch[2]);
-      const feeMatch = cleanBody.match(/transaction\s+fee\s*\n?\s*(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
+      const feeMatch = cleanBody.match(/(?:transaction\s+fee|手續費)\s*\n?\s*(?:HKD|HK\$|港幣|港元|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
       if (feeMatch) noteParts.push('手續費 HK$' + feeMatch[1]);
 
       return {
@@ -7229,18 +7381,16 @@ function parseHsbcOrPaymeText_(text, subject, sender) {
 
     const subjP2pOut = cleanSubj.match(/^you(?:'ve)?\s+paid\s+(?!the\s+business\b)(.+)$/i);
     const bodyP2pOut = cleanBody.match(/(?:^|\n)you(?:'ve)?\s+paid\s*\n+\s*(?!the\s+business\b)([^\n]+)/i);
-    const legacyPaid = full.match(/(?:paid|sent|付款|轉帳)\s*(?:HK\$|HKD|\$)?\s*[\d,.]*\s*(?:to|給|予)\s*([^\n.,(]+)/i);
-    if (subjP2pOut || bodyP2pOut || legacyPaid) {
-      const recipient = normalizeMerchant_((subjP2pOut && subjP2pOut[1]) || (bodyP2pOut && bodyP2pOut[1]) || (legacyPaid && legacyPaid[1]));
-      const amtMatch = cleanBody.match(/-\s*(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i) || extractCurrencyAmount_(full);
-      const amount = amtMatch ? (typeof amtMatch.amount === 'number' ? amtMatch.amount : parseAmount_(amtMatch[1])) : 0;
+    const legacyPaid = full.match(/(?:paid|sent|付款|轉帳)\s*(?:HK\$|HKD|港幣|港元|\$)?\s*[\d,.]*\s*(?:to|給|予)\s*([^\n.,(]+)/i);
+    const subjP2pOutZh = cleanSubj.match(/^你已向\s*(.+?)\s*(?:過數|付款|轉賬|轉帳)[。.]?$/) || cleanSubj.match(/^你已付款(?:俾|給|予)\s*(.+?)[。.]?$/) || cleanSubj.match(/^已向\s*(.+?)\s*(?:過數|付款|轉賬|轉帳)[。.]?$/);
+    const bodyP2pOutZh = cleanBody.match(/(?:^|\n)你已向\s*([^\n]+?)\s*(?:過數|付款|轉賬|轉帳)[。.]?(?:\n|$)/) || cleanBody.match(/(?:^|\n)你已付款(?:俾|給|予)\s*([^\n]+?)[。.]?(?:\n|$)/) || cleanBody.match(/(?:^|\n)已向\s*([^\n]+?)\s*(?:過數|付款|轉賬|轉帳)[。.]?(?:\n|$)/);
+    if (subjP2pOut || bodyP2pOut || legacyPaid || subjP2pOutZh || bodyP2pOutZh) {
+      const recipient = cleanPaymePartyName_((subjP2pOut && subjP2pOut[1]) || (bodyP2pOut && bodyP2pOut[1]) || (subjP2pOutZh && subjP2pOutZh[1]) || (bodyP2pOutZh && bodyP2pOutZh[1]) || (legacyPaid && legacyPaid[1]));
+      const amtMatch = paymeSignedAmount_(cleanBody, '-') || extractCurrencyAmount_(full);
+      const amount = amtMatch ? (typeof amtMatch === 'number' ? amtMatch : amtMatch.amount) : 0;
       if (!amount || amount <= 0) return null;
 
-      let p2pNote = '';
-      const noteAfterAmt = cleanBody.match(/-\s*(?:HKD|HK\$|\$)\s*[\d,]+(?:\.\d{1,2})?\s*\n+([^\n]+)/i);
-      if (noteAfterAmt && !/^\d{2}:\d{2}\s+\d{2}\/\d{2}\/\d{4}$/.test(noteAfterAmt[1].trim())) {
-        p2pNote = noteAfterAmt[1].trim();
-      }
+      const p2pNote = paymeNoteAfterSignedAmount_(cleanBody, '-');
       return {
         source: 'payme', type: 'expense', merchant: recipient,
         merchant_raw: SharedCore.formatEmailMerchantRaw(recipient + (p2pNote ? ' - ' + p2pNote : ''), cleanSubj, cleanBody),
@@ -7468,11 +7618,13 @@ function runDailyRecurringCheck() {
     const octopusJourneyEntryCleanup = runOctopusJourneyEntryCleanup20261216_('daily_recurring_trigger');
     const octopusExitBalanceCorrection = runOctopusExitBalanceCorrection20261216_('daily_recurring_trigger');
     const octopusAccessTapCleanup = runOctopusAccessTapCleanup20261217_('daily_recurring_trigger');
+    const paymeChineseReprocess = runPaymeChineseReprocess20261223_('daily_recurring_trigger');
     const result = runDailyRecurringCheckInternal_() || { added: 0, skipped: 0 };
     result.recurringDuplicateCleanup = recurringDuplicateCleanup;
     result.octopusJourneyEntryCleanup = octopusJourneyEntryCleanup;
     result.octopusExitBalanceCorrection = octopusExitBalanceCorrection;
     result.octopusAccessTapCleanup = octopusAccessTapCleanup;
+    result.paymeChineseReprocess = paymeChineseReprocess;
     try { checkAndNotifyStatementReminders_(); } catch (reminderErr) { console.error('Statement reminder error:', redactSecrets_(reminderErr && reminderErr.message)); }
     try {
       if (getSetting_('ibkr_sheet_id')) {
@@ -8347,6 +8499,217 @@ function deleteTransaction_(id, payload) {
   });
 }
 
+
+
+const PAYME_CHINESE_REPROCESS_20261223_KEY_ = 'payme_chinese_reprocess_20261223_done';
+
+function paymeChineseReprocessGateDone_(settingsMap) {
+  const raw = settingsMap ? settingsMap[PAYME_CHINESE_REPROCESS_20261223_KEY_] : getSetting_(PAYME_CHINESE_REPROCESS_20261223_KEY_);
+  return parseCleanupDoneFlag_(raw);
+}
+
+function isChinesePaymeTemplate_(subject, body) {
+  const text = String(subject || '') + '\n' + String(body || '');
+  return /(?:你已向.+?(?:過數|付款|轉賬|轉帳)|你已付款(?:俾|給|予).+|你已收到.+?(?:過數|付款|轉賬|轉帳)|.+?(?:已)?向你(?:過數|付款|轉賬|轉帳)|你已增值\s*PayMe|成功增值.*PayMe|已為\s*PayMe\s*增值|銀行轉賬成功|你已轉賬至銀行|從\s*PayMe\s*錢包轉至銀行)/.test(text);
+}
+
+/**
+ * One-time reprocess for Chinese PayMe mail that the English-only parser
+ * skipped and Gmail sync may already have labelled AutoLedger/Processed.
+ * Scope is deliberately narrow: official PayMe sender, last 7 days, Chinese
+ * transaction templates only. Exact gmail_<id> source_ref and the shared
+ * planner prevent duplicates; wrong-type Angus-style rows are corrected in
+ * place with audit instead of creating a second row.
+ */
+function runPaymeChineseReprocess20261223_(trigger, settingsMap) {
+  const emptyResult = {
+    count: 0,
+    createdCount: 0,
+    correctedCount: 0,
+    skippedCount: 0,
+    alreadyDone: false,
+    trigger: trigger || ''
+  };
+  try {
+    ensureTrustFoundation_();
+    if (paymeChineseReprocessGateDone_(settingsMap)) {
+      emptyResult.alreadyDone = true;
+      return emptyResult;
+    }
+    return withScriptLock_(function () {
+      if (paymeChineseReprocessGateDone_()) {
+        emptyResult.alreadyDone = true;
+        return emptyResult;
+      }
+
+      const query = 'from:no-reply-payme@notification.hsbc.com.hk newer_than:7d';
+      const threads = GmailApp.search(query, 0, 50);
+      const messages = [];
+      for (let i = 0; i < threads.length; i++) {
+        const threadMessages = threads[i].getMessages();
+        for (let j = 0; j < threadMessages.length; j++) {
+          const msg = threadMessages[j];
+          const subject = msg.getSubject() || '';
+          const sender = msg.getFrom() || '';
+          if (String(sender).toLowerCase().indexOf('no-reply-payme@notification.hsbc.com.hk') === -1) continue;
+          const body = extractCleanEmailText_(msg);
+          if (!isChinesePaymeTemplate_(subject, body)) continue;
+          const parsed = parseHsbcOrPaymeText_(body, subject, sender);
+          if (!parsed) continue;
+          const timestamp = formatTimestampHkt_(msg.getDate());
+          messages.push({
+            body: body,
+            subject: subject,
+            sender: sender,
+            timestamp: timestamp,
+            date: timestamp.slice(0, 10),
+            sourceRef: 'gmail_' + msg.getId(),
+            parsed: parsed
+          });
+        }
+      }
+      messages.sort(function (a, b) { return String(a.timestamp).localeCompare(String(b.timestamp)); });
+
+      const transactions = readObjects_(SHEETS.TX).map(normalizeTransactionForOutput_);
+      const expenseCandidates = messages.filter(function (m) {
+        return SharedCore.isPaymeThirdPartyExpense(m.parsed);
+      });
+      const plan = SharedCore.planPaymeChineseReprocess(transactions, expenseCandidates);
+      const decisionByRef = {};
+      plan.decisions.forEach(function (decision) {
+        if (decision.sourceRef) decisionByRef[decision.sourceRef] = decision;
+      });
+      const txById = {};
+      transactions.forEach(function (tx) { if (tx && tx.id) txById[String(tx.id)] = tx; });
+
+      let createdCount = 0;
+      let correctedCount = 0;
+      let skippedCount = 0;
+
+      messages.forEach(function (message) {
+        const parsed = message.parsed;
+        const isExpense = SharedCore.isPaymeThirdPartyExpense(parsed);
+        const decision = isExpense ? decisionByRef[message.sourceRef] : null;
+
+        if (decision && decision.action === 'skip') {
+          skippedCount++;
+          return;
+        }
+
+        if (decision && decision.action === 'correct') {
+          const existing = txById[String(decision.id || '')] || {};
+          const classifyCandidate = {
+            source: 'payme',
+            type: 'expense',
+            merchant: parsed.merchant,
+            merchant_raw: parsed.merchant_raw || parsed.merchant,
+            note: parsed.note || '',
+            amount_hkd: Number(parsed.amount_orig) || 0,
+            category: '',
+            classification_source: parsed.classification_source || '',
+            classification_confidence: parsed.classification_confidence === undefined ? '' : parsed.classification_confidence,
+            classification_reason: parsed.classification_reason || 'PayMe 俾第三者固定計支出',
+            payme_third_party_expense: true
+          };
+          classifyIncomingTransaction_(classifyCandidate, parsed.status_hint || '');
+          updateTransactionById_(decision.id, {
+            source: 'payme',
+            type: 'expense',
+            merchant: classifyCandidate.merchant || parsed.merchant,
+            merchant_raw: parsed.merchant_raw || existing.merchant_raw || parsed.merchant,
+            category: classifyCandidate.category || '其他',
+            category_allocations_json: '',
+            amount_orig: Number(parsed.amount_orig) || Number(existing.amount_orig) || 0,
+            currency: 'HKD',
+            fx_rate: 1,
+            amount_hkd: Number(parsed.amount_orig) || Number(existing.amount_hkd) || 0,
+            payment_method: 'PayMe',
+            status: classifyCandidate.status || 'needs_review',
+            note: parsed.note || existing.note || '',
+            source_ref: existing.source_ref || message.sourceRef,
+            timestamp: existing.timestamp || message.timestamp,
+            date: existing.date || message.date,
+            classification_source: classifyCandidate.classification_source || 'fallback',
+            classification_confidence: classifyCandidate.classification_confidence,
+            classification_reason: classifyCandidate.classification_reason || 'PayMe 俾第三者固定計支出；中文通知補帳更正'
+          }, false, {
+            actor: 'system',
+            action: 'backfill_payme_chinese_20261223',
+            label: '復原 PayMe 中文補帳更正'
+          });
+          correctedCount++;
+          return;
+        }
+
+        const result = processIncomingTransaction_({
+          raw_text: message.body,
+          subject: message.subject,
+          sender: message.sender,
+          timestamp: message.timestamp,
+          source_ref: message.sourceRef,
+          automation_source: 'gmail'
+        });
+        if (result && result.action === 'created') {
+          if (isExpense) createdCount++;
+        } else {
+          skippedCount++;
+        }
+      });
+
+      const count = createdCount + correctedCount;
+      const completedAt = nowHkt_();
+      setSetting_(PAYME_CHINESE_REPROCESS_20261223_KEY_, JSON.stringify({
+        done: true,
+        completed_at: completedAt,
+        count: count,
+        created_count: createdCount,
+        corrected_count: correctedCount,
+        skipped_count: skippedCount,
+        trigger: trigger || ''
+      }));
+      invalidateBootstrapCache_();
+      recordAutomationEvent_({
+        source: 'gmail',
+        event_type: 'sync_completed',
+        status: 'success',
+        added_count: createdCount,
+        skipped_count: skippedCount,
+        details: {
+          stage: 'payme_chinese_reprocess_20261223_completed',
+          count: count,
+          created_count: createdCount,
+          corrected_count: correctedCount,
+          skipped_count: skippedCount,
+          message: 'One-time Chinese PayMe reprocess completed for official PayMe mail from the last 7 days.'
+        }
+      });
+      return {
+        count: count,
+        createdCount: createdCount,
+        correctedCount: correctedCount,
+        skippedCount: skippedCount,
+        completedAt: completedAt,
+        alreadyDone: false,
+        trigger: trigger || ''
+      };
+    }, 30000);
+  } catch (err) {
+    try {
+      recordAutomationEvent_({
+        source: 'gmail',
+        event_type: 'sync_failed',
+        status: 'failed',
+        error_code: err && err.message ? err.message : 'payme_chinese_reprocess_failed',
+        details: {
+          stage: 'payme_chinese_reprocess_20261223_failed',
+          message: 'One-time Chinese PayMe reprocess failed; gate left unset for retry.'
+        }
+      });
+    } catch (logErr) {}
+    try { console.error('Chinese PayMe reprocess failed:', redactSecrets_(err && err.message)); } catch (e) {}
+    return Object.assign({}, emptyResult, { error: redactSecrets_((err && err.message) || err || 'payme_chinese_reprocess_failed').slice(0, 200) });
+  }
+}
 
 const RECURRING_DUPLICATE_CLEANUP_20261213_KEY_ = 'recurring_duplicate_cleanup_20261213_done';
 

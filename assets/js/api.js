@@ -618,6 +618,7 @@ export function normalizeCachedLiveBootstrapData(parsed) {
       octopusJourneyEntryCleanup: { count: 0, deletedCount: 0, deletions: [] },
       octopusExitBalanceCorrection: { count: 0, correctedCount: 0, corrections: [] },
       octopusAccessTapCleanup: { count: 0, deletedCount: 0, deletions: [] },
+      paymeChineseReprocess: { count: 0, createdCount: 0, correctedCount: 0, skippedCount: 0 },
       mode: 'live',
       cachedStartup: true,
       offlineFallback: false
@@ -761,6 +762,7 @@ export const LedgerApi = {
         octopusJourneyEntryCleanup: { count: 0, deletedCount: 0, deletions: [] },
         octopusExitBalanceCorrection: { count: 0, correctedCount: 0, corrections: [] },
         octopusAccessTapCleanup: { count: 0, deletedCount: 0, deletions: [] },
+        paymeChineseReprocess: { count: 0, createdCount: 0, correctedCount: 0, skippedCount: 0 },
         outbox: loadOutbox(),
         loadedSince: since || 'all',
         hasOlderTransactions: false,
@@ -783,6 +785,7 @@ export const LedgerApi = {
         octopusJourneyEntryCleanup: data.octopusJourneyEntryCleanup || { count: 0, deletedCount: 0, deletions: [] },
         octopusExitBalanceCorrection: data.octopusExitBalanceCorrection || { count: 0, correctedCount: 0, corrections: [] },
         octopusAccessTapCleanup: data.octopusAccessTapCleanup || { count: 0, deletedCount: 0, deletions: [] },
+        paymeChineseReprocess: data.paymeChineseReprocess || { count: 0, createdCount: 0, correctedCount: 0, skippedCount: 0 },
         mode: 'live'
       };
     } catch (err) {

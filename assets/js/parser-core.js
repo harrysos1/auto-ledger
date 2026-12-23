@@ -13,6 +13,7 @@ import {
   matchMerchantRule,
   isPaymeThirdPartyExpense,
   resolvePaymeExpenseClassification,
+  planPaymeChineseReprocess,
   findDuplicateTransaction,
   personalNetHkd,
   spendContributionHkd,
@@ -108,6 +109,7 @@ export {
   matchMerchantRule,
   isPaymeThirdPartyExpense,
   resolvePaymeExpenseClassification,
+  planPaymeChineseReprocess,
   findDuplicateTransaction,
   personalNetHkd,
   spendContributionHkd,
@@ -261,6 +263,29 @@ export function isNonTransactionEmail(text, subject = '', sender = '') {
   return false;
 }
 
+
+const PAYME_AMOUNT_TOKEN = '(?:HKD|HK\\$|港幣|港元|\\$)';
+function paymeSignedAmount(body, sign) {
+  const re = new RegExp((sign === '+' ? '\\+' : '-') + '\\s*' + PAYME_AMOUNT_TOKEN + '\\s*([\\d,]+(?:\\.\\d{1,2})?)', 'i');
+  const m = String(body || '').match(re);
+  return m ? parseFloat(m[1].replace(/,/g, '')) : 0;
+}
+function paymeNoteAfterSignedAmount(body, sign) {
+  const re = new RegExp((sign === '+' ? '\\+' : '-') + '\\s*' + PAYME_AMOUNT_TOKEN + '\\s*[\\d,]+(?:\\.\\d{1,2})?\\s*\\n+([^\\n]+)', 'i');
+  const m = String(body || '').match(re);
+  if (!m) return '';
+  const note = m[1].trim();
+  if (/^\d{2}:\d{2}\s+\d{2}\/\d{2}\/\d{4}$/.test(note)) return '';
+  if (/^(?:交易|transaction|付款狀態|payment status|交易編號|transaction id)$/i.test(note)) return '';
+  return note;
+}
+function cleanPaymePartyName(value) {
+  return normalizeMerchant(String(value || '')
+    .replace(/^商戶\s*/i, '')
+    .replace(/[。.!！]+$/g, '')
+    .trim());
+}
+
 /**
  * Parse HSBC HK Email / SMS or PayMe notification text into a structured transaction object.
  * Uses strict sender/template matching so promotional or non-transaction emails return null.
@@ -281,11 +306,11 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
     senderLower.includes('hsbc_cnp@notification.hsbc.com.hk') ||
     /credit\s+card\s+transaction\s+notification|滙豐信用卡交易通知|card-not-present/i.test(full);
   const isPaymeSender = senderLower.includes('no-reply-payme@notification.hsbc.com.hk');
-  const isPaymeText = /\bpayme\b/i.test(full) || /\bpaid\s+you\b/i.test(cleanSubj) || /^you(?:'ve)?\s+paid\b/i.test(cleanSubj);
+  const isPaymeText = /\bpayme\b/i.test(full) || /\bpaid\s+you\b/i.test(cleanSubj) || /^you(?:'ve)?\s+paid\b/i.test(cleanSubj) || /^(?:你已向.+?(?:過數|付款|轉賬|轉帳)|你已付款(?:俾|給|予).+|你已收到.+?(?:過數|付款|轉賬|轉帳)|.+?(?:已)?向你(?:過數|付款|轉賬|轉帳)|你已增值|成功增值|銀行轉賬成功|你已轉賬至銀行)/.test(cleanSubj);
 
   if (!isCardNotice && (isPaymeSender || isPaymeText)) {
     // 1a. PayMe bank withdrawal -> internal transfer
-    if (/your\s+bank\s+transfer\s+was\s+successful|from\s+your\s+payme\s+wallet\s+to\s+your\s+bank\s+account/i.test(full)) {
+    if (/your\s+bank\s+transfer\s+was\s+successful|from\s+your\s+payme\s+wallet\s+to\s+your\s+bank\s+account|銀行轉賬成功|你已轉賬至銀行(?:賬戶|帳戶)?|已轉賬至銀行(?:賬戶|帳戶)?|從\s*PayMe\s*錢包轉至銀行|PayMe\s*錢包.*轉至銀行/i.test(full)) {
       const amt = extractCurrencyAmount(cleanBody) || extractCurrencyAmount(full);
       if (!amt) return null;
       return {
@@ -302,7 +327,7 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
     }
 
     // 1b. PayMe wallet top-up
-    if (/you\s+topped\s+up\s+your\s+payme\s+wallet|top[- ]?up|增值|added\s+.*to\s+your\s+payme/i.test(full)) {
+    if (/you\s+topped\s+up\s+your\s+payme\s+wallet|top[- ]?up|added\s+.*to\s+your\s+payme|你已增值\s*PayMe|成功增值.*PayMe|已為\s*PayMe\s*增值|增值\s*PayMe\s*(?:賬戶|帳戶|錢包)|PayMe\s*(?:賬戶|帳戶|錢包).*增值成功/i.test(full)) {
       const amt = extractCurrencyAmount(cleanBody) || extractCurrencyAmount(full);
       // Real "You topped up your PayMe wallet" email has no amount; skip it because HSBC card alert records PAYME FROM HSBC
       if (!amt) return null;
@@ -322,21 +347,21 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
     // 1c. PayMe P2P incoming ("Jason Chan paid you" + "+ HKD 85.00" + optional note)
     const subjPaidYou = cleanSubj.match(/^(.+?)\s+paid\s+you\.?$/i);
     const bodyPaidYou = cleanBody.match(/(?:^|\n)([^\n]{1,60}?)\s*\n+\s*paid\s+you\.?/i);
-    const legacyReceived = full.match(/(?:received|收到)\s*(?:HK\$|HKD|\$)\s*[\d,.]+\s*(?:from|來自)\s*([^\n.,]+)/i);
+    const legacyReceived = full.match(/(?:received|收到)\s*(?:HK\$|HKD|港幣|港元|\$)\s*[\d,.]+\s*(?:from|來自)\s*([^\n.,]+)/i);
+    const subjPaidYouZh = cleanSubj.match(/^(.+?)(?:已)?向你(?:過數|付款|轉賬|轉帳)[。.]?$/);
+    const bodyPaidYouZh = cleanBody.match(/(?:^|\n)([^\n]{1,60}?)(?:已)?向你(?:過數|付款|轉賬|轉帳)[。.]?(?:\n|$)/);
+    const subjReceivedZh = cleanSubj.match(/^你已收到\s*(.+?)(?:嘅|的)?(?:過數|付款|轉賬|轉帳)[。.]?$/);
+    const bodyReceivedZh = cleanBody.match(/(?:^|\n)你已收到\s*([^\n]+?)(?:嘅|的)?(?:過數|付款|轉賬|轉帳)[。.]?(?:\n|$)/);
 
-    if (subjPaidYou || bodyPaidYou || legacyReceived) {
-      const payer = normalizeMerchant((subjPaidYou && subjPaidYou[1]) || (bodyPaidYou && bodyPaidYou[1]) || (legacyReceived && legacyReceived[1]));
-      const signedAmt = cleanBody.match(/\+\s*(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i) || extractCurrencyAmount(full);
+    if (subjPaidYou || bodyPaidYou || legacyReceived || subjPaidYouZh || bodyPaidYouZh || subjReceivedZh || bodyReceivedZh) {
+      const payer = cleanPaymePartyName((subjPaidYou && subjPaidYou[1]) || (bodyPaidYou && bodyPaidYou[1]) || (legacyReceived && legacyReceived[1]) || (subjPaidYouZh && subjPaidYouZh[1]) || (bodyPaidYouZh && bodyPaidYouZh[1]) || (subjReceivedZh && subjReceivedZh[1]) || (bodyReceivedZh && bodyReceivedZh[1]));
+      const signedAmt = paymeSignedAmount(cleanBody, '+') || extractCurrencyAmount(full);
       const amount = signedAmt
-        ? (typeof signedAmt.amount === 'number' ? signedAmt.amount : parseFloat(signedAmt[1].replace(/,/g, '')))
+        ? (typeof signedAmt === 'number' ? signedAmt : signedAmt.amount)
         : 0;
       if (!amount || amount <= 0) return null;
 
-      let p2pNote = '';
-      const noteAfterAmt = cleanBody.match(/\+\s*(?:HKD|HK\$|\$)\s*[\d,]+(?:\.\d{1,2})?\s*\n+([^\n]+)/i);
-      if (noteAfterAmt && !/^\d{2}:\d{2}\s+\d{2}\/\d{2}\/\d{4}$/.test(noteAfterAmt[1].trim())) {
-        p2pNote = noteAfterAmt[1].trim();
-      }
+      const p2pNote = paymeNoteAfterSignedAmount(cleanBody, '+');
 
       const merchName = `PayMe 收款 - ${payer}`;
       return {
@@ -356,21 +381,23 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
     // 1d. PayMe business payment ("You've paid the business Suica Charge" + "- HKD 372.28")
     const subjBiz = cleanSubj.match(/^you(?:'ve)?\s+paid\s+the\s+business\s+(.+)$/i);
     const bodyBiz = cleanBody.match(/you(?:'ve)?\s+paid\s+the\s+business\s*\n+\s*([^\n]+)/i);
-    if (subjBiz || bodyBiz) {
-      if (/payment\s+status\s*\n?\s*(?:declined|failed|cancelled|rejected|unsuccessful)/i.test(cleanBody)) {
+    const subjBizZh = cleanSubj.match(/^你已向商戶\s*(.+?)(?:付款|過數|轉賬|轉帳)[。.]?$/) || cleanSubj.match(/^你已付款(?:俾|給|予)商戶\s*(.+?)[。.]?$/);
+    const bodyBizZh = cleanBody.match(/(?:^|\n)你已向商戶\s*([^\n]+?)(?:付款|過數|轉賬|轉帳)[。.]?(?:\n|$)/) || cleanBody.match(/(?:^|\n)你已付款(?:俾|給|予)商戶\s*([^\n]+?)[。.]?(?:\n|$)/);
+    if (subjBiz || bodyBiz || subjBizZh || bodyBizZh) {
+      if (/payment\s+status\s*\n?\s*(?:declined|failed|cancelled|rejected|unsuccessful)|付款狀態\s*\n?\s*(?:失敗|被拒|取消|拒絕)/i.test(cleanBody)) {
         return null;
       }
-      const bizName = normalizeMerchant((subjBiz && subjBiz[1]) || (bodyBiz && bodyBiz[1]));
-      const billedMatch = cleanBody.match(/-\s*(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i) || extractCurrencyAmount(cleanBody);
+      const bizName = cleanPaymePartyName((subjBiz && subjBiz[1]) || (bodyBiz && bodyBiz[1]) || (subjBizZh && subjBizZh[1]) || (bodyBizZh && bodyBizZh[1]));
+      const billedMatch = paymeSignedAmount(cleanBody, '-') || extractCurrencyAmount(cleanBody);
       const amount = billedMatch
-        ? (typeof billedMatch.amount === 'number' ? billedMatch.amount : parseFloat(billedMatch[1].replace(/,/g, '')))
+        ? (typeof billedMatch === 'number' ? billedMatch : billedMatch.amount)
         : 0;
       if (!amount || amount <= 0) return null;
 
       const noteParts = [];
       const fxMatch = cleanBody.match(/\(-\s*(USD|JPY|GBP|EUR|TWD|CNY|RMB)\s*([\d,]+(?:\.\d{1,2})?)\)/i);
       if (fxMatch) noteParts.push(`原幣 ${fxMatch[1].toUpperCase()} ${fxMatch[2]}`);
-      const feeMatch = cleanBody.match(/transaction\s+fee\s*\n?\s*(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
+      const feeMatch = cleanBody.match(/(?:transaction\s+fee|手續費)\s*\n?\s*(?:HKD|HK\$|港幣|港元|\$)\s*([\d,]+(?:\.\d{1,2})?)/i);
       if (feeMatch) noteParts.push(`手續費 HK$${feeMatch[1]}`);
 
       return {
@@ -390,21 +417,19 @@ export function parseHsbcOrPaymeText(text, subject = '', sender = '') {
     // 1e. PayMe P2P outgoing ("You paid Lily Yiu" + "- HKD 66.00" + optional note)
     const subjP2pOut = cleanSubj.match(/^you(?:'ve)?\s+paid\s+(?!the\s+business\b)(.+)$/i);
     const bodyP2pOut = cleanBody.match(/(?:^|\n)you(?:'ve)?\s+paid\s*\n+\s*(?!the\s+business\b)([^\n]+)/i);
-    const legacyPaid = full.match(/(?:paid|sent|付款|轉帳)\s*(?:HK\$|HKD|\$)?\s*[\d,.]*\s*(?:to|給|予)\s*([^\n.,(]+)/i);
+    const legacyPaid = full.match(/(?:paid|sent|付款|轉帳)\s*(?:HK\$|HKD|港幣|港元|\$)?\s*[\d,.]*\s*(?:to|給|予)\s*([^\n.,(]+)/i);
+    const subjP2pOutZh = cleanSubj.match(/^你已向\s*(.+?)\s*(?:過數|付款|轉賬|轉帳)[。.]?$/) || cleanSubj.match(/^你已付款(?:俾|給|予)\s*(.+?)[。.]?$/) || cleanSubj.match(/^已向\s*(.+?)\s*(?:過數|付款|轉賬|轉帳)[。.]?$/);
+    const bodyP2pOutZh = cleanBody.match(/(?:^|\n)你已向\s*([^\n]+?)\s*(?:過數|付款|轉賬|轉帳)[。.]?(?:\n|$)/) || cleanBody.match(/(?:^|\n)你已付款(?:俾|給|予)\s*([^\n]+?)[。.]?(?:\n|$)/) || cleanBody.match(/(?:^|\n)已向\s*([^\n]+?)\s*(?:過數|付款|轉賬|轉帳)[。.]?(?:\n|$)/);
 
-    if (subjP2pOut || bodyP2pOut || legacyPaid) {
-      const recipient = normalizeMerchant((subjP2pOut && subjP2pOut[1]) || (bodyP2pOut && bodyP2pOut[1]) || (legacyPaid && legacyPaid[1]));
-      const amtMatch = cleanBody.match(/-\s*(?:HKD|HK\$|\$)\s*([\d,]+(?:\.\d{1,2})?)/i) || extractCurrencyAmount(full);
+    if (subjP2pOut || bodyP2pOut || legacyPaid || subjP2pOutZh || bodyP2pOutZh) {
+      const recipient = cleanPaymePartyName((subjP2pOut && subjP2pOut[1]) || (bodyP2pOut && bodyP2pOut[1]) || (subjP2pOutZh && subjP2pOutZh[1]) || (bodyP2pOutZh && bodyP2pOutZh[1]) || (legacyPaid && legacyPaid[1]));
+      const amtMatch = paymeSignedAmount(cleanBody, '-') || extractCurrencyAmount(full);
       const amount = amtMatch
-        ? (typeof amtMatch.amount === 'number' ? amtMatch.amount : parseFloat(amtMatch[1].replace(/,/g, '')))
+        ? (typeof amtMatch === 'number' ? amtMatch : amtMatch.amount)
         : 0;
       if (!amount || amount <= 0) return null;
 
-      let p2pNote = '';
-      const noteAfterAmt = cleanBody.match(/-\s*(?:HKD|HK\$|\$)\s*[\d,]+(?:\.\d{1,2})?\s*\n+([^\n]+)/i);
-      if (noteAfterAmt && !/^\d{2}:\d{2}\s+\d{2}\/\d{2}\/\d{4}$/.test(noteAfterAmt[1].trim())) {
-        p2pNote = noteAfterAmt[1].trim();
-      }
+      const p2pNote = paymeNoteAfterSignedAmount(cleanBody, '-');
 
       return {
         source: 'payme',

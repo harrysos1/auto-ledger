@@ -85,6 +85,12 @@ function applyBootstrapData(data, { showCleanupToasts = false } = {}) {
   if (octopusAccessCleanupCount > 0) {
     showToast(`已軟刪除 ${octopusAccessCleanupCount} 筆入屋苑拍卡誤入紀錄，可喺回收桶還原`);
   }
+  const paymeChineseReprocessCount = Number(data.paymeChineseReprocess && data.paymeChineseReprocess.count) || 0;
+  if (paymeChineseReprocessCount > 0) {
+    showToast(paymeChineseReprocessCount > 1
+      ? `已補返 ${paymeChineseReprocessCount} 筆 PayMe 俾第三者支出`
+      : '已補返 PayMe 俾第三者支出');
+  }
 }
 
 function renderLiveLoadingSkeleton() {
